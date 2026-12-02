@@ -31,6 +31,11 @@
     <Compile Remove="overlay/**" />
     <Compile Remove="injector/**" />
     <Compile Remove="hooktest/**" />
+    <!-- added after this list was written: the Avalonia launcher and its shared library (own projects) -->
+    <Compile Remove="ava/**" />
+    <None Remove="ava/**" />
+    <AvaloniaXaml Remove="ava/**" />
+    <Compile Remove="shared/**" />
   </ItemGroup>
 
   <ItemGroup>
