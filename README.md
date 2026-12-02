@@ -13,7 +13,9 @@ Source for the C# side of a Mini Ninjas (PC, 2009) modding project:
 | `mini ninjas studio/src/ava/` | **Mod Studio** (Avalonia): model browser, reskins, model import, Level Editor, animation viewer, mod export |
 | `mini ninjas server/src/` | **Co-op session server** — see its [README](mini%20ninjas%20server/README.md) |
 
-`src/app/` folders are older WebView2 builds, kept for reference.
+`src/app/` folders are older WebView2 builds, kept for reference. Two projects don't build at the
+moment: the old WebView2 launcher (`mini ninjas launcher/src/app`, its page was retired) and
+`src/hooktest` (an old hook test harness). Everything listed above does.
 
 ## Building
 
