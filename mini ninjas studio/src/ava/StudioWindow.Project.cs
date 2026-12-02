@@ -145,6 +145,10 @@ public partial class StudioWindow
         }
         catch (Exception e) { Toast("could not read it: " + e.Message); return false; }
 
+        // ⚠ the project's levels load INTO the Level Editor: build it first, or opening a project from
+        // another tab (before the Level Editor was ever shown) died on its not-yet-made controls
+        // (the "can't open the test levels" NullReferenceException, 2026-12-02).
+        _levelView ??= BuildLevel();
         _entityBasis = null;
         _projRoot = root; _projPath = path; _projLevels.Clear(); _projCur = -1;
         _levelName = null; _level.Clear(); _sel = null;

@@ -46,6 +46,19 @@ public partial class StudioWindow : Window, IStudioHost
         Opened += (_, _) => DarkTitleBar();
         this.FindControl<ContentControl>("Root")!.Content = BuildShell();
         ShowMode(Program.Has("--anim") ? "anim" : Program.StartLevel || Program.StartEditor || Program.Has("--new-level") ? "level" : "model");
+        // test: --open-project <file> opens a project the way the toolbar's Open does, from whatever tab is up
+        if (Program.Arg("--open-project") is { } op)
+            Dispatcher.UIThread.Post(async () =>
+            {
+                await Task.Delay(1500);
+                try
+                {
+                    bool ok = await OpenProject(op);
+                    if (Program.Has("--then-level")) { await Task.Delay(500); ShowMode("level"); await Task.Delay(1500); }
+                    App.Log("open-project test", new Exception(ok ? "opened: " + _projLevels.Count + " level(s) [" + string.Join(", ", _projLevels.Select(l => l["name"]?.ToString())) + "], current " + (_levelName ?? "none") + ", " + _level.Count + " pieces" : "refused"));
+                }
+                catch (Exception e) { App.Log("open-project test", e); }
+            });
         // no game yet: Settings first, as the Python studio does
         var s = Call(_api.settings());
         if (s["game_valid"]?.GetValue<bool>() != true) Dispatcher.UIThread.Post(OpenSettings);

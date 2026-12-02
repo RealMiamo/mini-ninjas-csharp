@@ -292,7 +292,7 @@ public partial class StudioWindow
 
     void ShowLevelState()
     {
-        _emptyCard!.IsVisible = _levelName is null;
+        if (_emptyCard is not null) _emptyCard.IsVisible = _levelName is null;
         Project(ProjTitle, (_levelDirty ? "UNSAVED" : _projRoot is null ? "LEVEL EDITOR" : "SAVED") + (_levelName is null ? "" : " · " + _levelName + " · " + _level.Count + " PIECES"));
         Status(level: _levelName ?? "—", selected: _sel?.P.Label ?? "—");
     }

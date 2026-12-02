@@ -113,7 +113,11 @@ static class Program
                 // --look <terrain.json>: the terrain's dress (ground, tint, uv, paint layers, paths) as the editor saves it
                 var lookObj = Array.IndexOf(args, "--look") is var li && li >= 0 && li + 1 < args.Length && args[li + 1] is { } lk ? System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(lk)) as System.Text.Json.Nodes.JsonObject : null;
                 var lookLevels = lookObj is null ? null : MiniNinjas.Studio.IO.PlaceAsset.ShippedLevels(@"F:\SteamLibrary\steamapps\common\Mini Ninjas");
-                steps.AddRange(MiniNinjas.Studio.IO.TerrainPass.Install(lv, 14219, [-11542.3, 2105.1, 1054.37], 5000, 5000, 40, hs, 32, out int builtPrim, out _, out _, lookObj, lookLevels));
+                // --size <cm> --cells <n>: a bigger grid than the Python comparison's 50 m / 32 (heights must then be (n+1)²)
+                double tsize = Arg("--size") is { } sz ? double.Parse(sz, System.Globalization.CultureInfo.InvariantCulture) : 5000;
+                int tcells = Arg("--cells") is { } cz ? int.Parse(cz) : 32;
+                steps.AddRange(MiniNinjas.Studio.IO.TerrainPass.Install(lv, 14219, [-11542.3, 2105.1, 1054.37], tsize, tsize, 40, hs, tcells, out int builtPrim, out var usedH, out int usedN, lookObj, lookLevels));
+                steps.Add($"grid built: {usedN}×{usedN} cells");
                 // --grass <patches.json>: grass grown as scatter.install_grass does, right after the terrain
                 if (Array.IndexOf(args, "--grass") is var gi && gi >= 0 && gi + 1 < args.Length && System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(args[gi + 1])) is System.Text.Json.Nodes.JsonArray gp)
                     steps.AddRange(MiniNinjas.Studio.IO.GrassPass.Install(lv, gp, builtPrim, [-11542.3, 2105.1, 1054.37], 5000, 5000, hs!, 32,

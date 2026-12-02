@@ -78,7 +78,10 @@ sealed class LevelFile
 /// </remarks>
 static class TerrainPass
 {
-    public const int Stride = 40, Cells = 32, MaxCells = 112;
+    // MaxCells: was 112, when a band's rows were bounded by its donor record's slots. With records of
+    // their own, the real ceiling is bands × rows a band's 16-bit mesh holds: the TES template's 20
+    // static hosts carry about 320 a side (SolidCells works it out for the level actually used).
+    public const int Stride = 40, Cells = 32, MaxCells = 320;
     const double Thickness = 800.0, TargetTrisPerMu2 = 30.0;
     public const double DefaultTileUnits = 400.0;
     static readonly int[] GrassTint = [75, 93, 33];
@@ -142,13 +145,30 @@ static class TerrainPass
         return [.. outl.OrderBy(h => !h.Takeover).ThenBy(h => !h.Static).ThenBy(h => !h.Active).ThenBy(h => h.Distance)];
     }
 
-    /// <summary>How many grid rows these hosts can carry for an n-cell grid (Bands' own arithmetic).</summary>
-    static int SolidRows(List<Host> hs, int n) => hs.Sum(h => Math.Min(n, Math.Max(0, h.Objects * 32 / (2 * n))));
+    /// <summary>
+    /// The most grid rows ONE band can hold: a band is one mesh, and a mesh's vertex numbers and its
+    /// index count are 16-bit. (top + underside = 4·n·r triangles, the end skirts 2n each, the side
+    /// skirts 4 per row; the vertices are the top and the underside rows.) Collision is no limit any
+    /// more: each band gets a record of its own sized to it (Coll.OwnRecord), where the old rule gave
+    /// a band only as many rows as its host's donor record had slots.
+    /// </summary>
+    public static int RowsPerBand(int n)
+    {
+        int r = n;
+        while (r > 1 && (3L * (4L * n * r + 4L * n + 4L * r) > 0xFFFF || 2L * (n + 1) * (r + 1) > 0xFFFF)) r--;
+        return r;
+    }
+
+    /// <summary>How many grid rows these hosts can carry for an n-cell grid.</summary>
+    static int SolidRows(List<Host> hs, int n) => (int)Math.Min(n, (long)hs.Count * RowsPerBand(n));
+
+    /// <summary>A host a band can go on: the static collision trees know it (so its ground is walked on), its prim is its own, and it has a record to shape the band's after.</summary>
+    static bool BandHost(Host c) => c.Static && c.SoleUser && c.Objects > 0;
 
     /// <summary>The biggest grid (cells a side) this level can build so every cell can be walked on.</summary>
     public static int SolidCells(LevelFile lv, int terrainPrim, double[] pos)
     {
-        var solid = FreeHosts(lv, terrainPrim, pos).Where(c => c.SoleUser && c.Objects > 0 && c.Static).ToList();
+        var solid = FreeHosts(lv, terrainPrim, pos).Where(BandHost).ToList();
         int n = MaxCells;
         while (n > 8 && SolidRows(solid, n) < n) n--;
         return n;
@@ -164,12 +184,11 @@ static class TerrainPass
     static List<(Host H, int R0, int R1)> Bands(int n, List<Host> hosts)
     {
         var outl = new List<(Host, int, int)>();
-        int row = 0;
-        foreach (var h in hosts.OrderBy(h => -h.Objects))
+        int row = 0, per = RowsPerBand(n);
+        foreach (var h in hosts)                                  // FreeHosts' ranking: nearest first
         {
             if (row >= n) break;
-            int rows = Math.Min(n - row, Math.Max(0, h.Objects * 32 / (2 * n)));
-            if (rows <= 0) continue;
+            int rows = Math.Min(n - row, per);
             outl.Add((h, row, row + rows));
             row += rows;
         }
@@ -278,26 +297,22 @@ static class TerrainPass
         if (old.Count == 0) throw new InvalidOperationException("the terrain's mesh could not be read");
         var tmpl = old[0].Verts[..Stride];
         var ins = lv.ParsedPrp().Ins;
-        var hosts = FreeHosts(lv, terrainPrim, pos).Where(c => c.SoleUser && c.Objects > 0).ToList();
+        // ⚠ only hosts the STATIC collision trees know can carry ground you can stand on: a band on
+        // any other host is drawn but never tested (GetStaticGeomsInBound does not find it). So the
+        // bands go on those hosts only. Each band now gets a collision record of its own, sized to it,
+        // so a host's slot count no longer limits anything: the TES template's 20 static hosts carry
+        // a MaxCells grid with bands to spare (the old donor-slot rule stopped at 69×69).
+        var hosts = FreeHosts(lv, terrainPrim, pos).Where(BandHost).ToList();
+        if (hosts.Count == 0) throw new InvalidOperationException("this scene has no static collision host to build the terrain on");
         var mats0 = Bounds.Matrices(ins);
         var authored = new Dictionary<int, double[]>();
         foreach (var c in hosts) try { authored[c.PrimIdx] = Oct.WorldBox(ins, c.PosIdx, c.PrimIdx, prm, c.Prim, mats0); } catch { }
-        int capacity = hosts.Sum(c => c.Objects) * 16;
         // a grid that was EDITED at a resolution is built at it (expanding keeps the cell size, and
         // re-gridding it here would blur the shape); only an unedited one gets the size rule
         int n = heights is not null && heights.Length == (cells + 1) * (cells + 1) && cells >= 8 && cells <= MaxCells ? cells : Math.Max(cells, CellsFor(w, d));
-        if (n * n > capacity) n = Math.Max(8, (int)Math.Sqrt(capacity));
-        // ⚠ only hosts the STATIC collision trees know can carry ground you can stand on: a band on
-        // any other host is drawn but never tested (GetStaticGeomsInBound does not find it). So the
-        // bands go on those hosts only, and the grid is cut to what they can carry -- the TES
-        // template has 20 of them, room for a 69x69 grid (EPIC2 at 71x71 spilled onto the others).
-        var solid = hosts.Where(c => c.Static).ToList();
-        if (solid.Count > 0)
         {
             int asked = n;
-            while (n > 8 && SolidRows(solid, n) < n) n--;
-            if (SolidRows(solid, n) >= n) hosts = solid;
-            else n = asked;
+            while (n > 8 && SolidRows(hosts, n) < n) n--;
             if (n < asked) steps.Add($"⚠ the grid is {asked}×{asked}, but this level's solid hosts carry at most {n}×{n} — built at {n}×{n} (the shape resampled) so all of it can be walked on");
         }
         if (heights is not null && heights.Length != (n + 1) * (n + 1))
@@ -350,8 +365,7 @@ static class TerrainPass
             LE32.PutU(prm, po + 5 * 4, (uint)parts.Count);
             LE32.PutU(prm, po + 6 * 4, (uint)app.List);
             for (int a = 0; a < 6; a++) LE32.PutF(prm, po + (8 + a) * 4, (float)bbox[a]);
-            uint w7 = LE32.U(prm, po + 7 * 4);
-            Coll.TakeOver(prm, oct, host.Prim, app.Descs[0], w7);
+            oct = Coll.OwnRecord(prm, oct, host.Prim, [app.Descs[0]]);       // every strip of the band, no slot limit
             built.Add((host, bbox));
             lv.ReservedPrims.Add(host.Prim);
             totalTris += LE32.H(idx, 2) / 3;

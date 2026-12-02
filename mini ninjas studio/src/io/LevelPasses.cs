@@ -886,6 +886,66 @@ static class Coll
         return outl;
     }
 
+    /// <summary>
+    /// A record of the prim's OWN, sized to its collision mesh: one object per 32-triangle strip, so a
+    /// mesh is never cut to a donor's slot count (the author 2026-12-02: "remove the max sizing for terrain").
+    /// The host's current record is the template for the header and tree header only (field +4 is a
+    /// constant, +0x18 a saved runtime address, nothing depends on the object count); its root node is
+    /// made FLAT -- every object under it, no children -- the shape the proven terrain and well records
+    /// have. Inserted before the records' sentinel, its strip entries appended at the end of the file:
+    /// strip refs are offsets from the records' end, so the entries already there keep theirs. The
+    /// host's word7 is pointed at it; its old record stays where it is, unused.
+    /// </summary>
+    public static byte[] OwnRecord(byte[] prm, byte[] oct, int ourPrim, List<int> collDescs)
+    {
+        var (toc, _) = Prm.Toc(prm);
+        int po = Prm.Chunk(prm, toc, ourPrim, 64) ?? throw new InvalidOperationException($"prim {ourPrim} has no header");
+        int w7 = (int)LE32.U(prm, po + 28);
+        if (w7 == 0) throw new InvalidOperationException($"prim {ourPrim} has no collision record to shape ours after");
+        int tOff = w7 - 5, tSize = (int)LE32.U(oct, tOff);
+        int tObjOff = (int)LE32.U(oct, tOff + 0x20);
+        int head = 0x20 + tObjOff;                                   // header + tree header + its nodes
+        if (tSize < 0x40 || head > tSize || tObjOff < 26) throw new InvalidOperationException("the host's record is not usable as a template");
+        int bas = RecordsEnd(prm, oct) ?? throw new InvalidOperationException("this level has no collision records");
+        int sentinel = bas - 4;
+        if (LE32.U(oct, sentinel) != 0xFFFFFFFF) throw new InvalidOperationException("the collision records have no end marker");
+
+        var strips = collDescs.SelectMany(d => Strips(prm, toc, d)).Where(s => s.Verts.Count > 0).ToList();
+        if (strips.Count == 0) throw new InvalidOperationException("no vertices resolved from the collision mesh");
+        if (strips.Count > 0xFFF) throw new InvalidOperationException($"{strips.Count} collision strips is more than one record holds (4095)");
+        var allv = strips.SelectMany(s => s.Verts).ToList();
+        double minx = allv.Min(v => v.X), maxx = allv.Max(v => v.X), miny = allv.Min(v => v.Y), maxy = allv.Max(v => v.Y), minz = allv.Min(v => v.Z), maxz = allv.Max(v => v.Z);
+        double[] org = [(minx + maxx) / 2.0, (miny + maxy) / 2.0, (minz + maxz) / 2.0];
+        double span = Math.Max(Math.Max(maxx - minx, maxy - miny), Math.Max(maxz - minz, 1e-3));
+        double scale = 65536.0 / (span * 1.10);
+        int Q(double v, int a) => Math.Max(0, Math.Min(65535, LE32.Round((v - org[a]) * scale) + 32768));
+
+        int n = strips.Count;
+        var rec = new byte[head + n * 16];
+        oct.AsSpan(tOff, head).CopyTo(rec);
+        LE32.PutU(rec, 0, (uint)rec.Length);
+        foreach (var at in new[] { 0x08, 0x24 }) { LE32.PutF(rec, at, (float)org[0]); LE32.PutF(rec, at + 4, (float)org[1]); LE32.PutF(rec, at + 8, (float)org[2]); LE32.PutF(rec, at + 12, (float)scale); }
+        LE32.PutH(rec, 0x34, (ushort)((n << 3) | 0x8000)); LE32.PutH(rec, 0x36, 0); LE32.PutH(rec, 0x38, 0);
+        int oldEntries = (oct.Length - bas) / 8;
+        var sub = new byte[n * 8];
+        for (int i = 0; i < n; i++)
+        {
+            var vv = strips[i].Verts;
+            int o = head + i * 16;
+            LE32.PutU(rec, o, (uint)((oldEntries + i) * 8));
+            int[] qs = [Q(vv.Min(v => v.X), 0), Q(vv.Min(v => v.Y), 1), Q(vv.Min(v => v.Z), 2), Q(vv.Max(v => v.X), 0), Q(vv.Max(v => v.Y), 1), Q(vv.Max(v => v.Z), 2)];
+            for (int k = 0; k < 6; k++) LE32.PutH(rec, o + 4 + k * 2, (ushort)qs[k]);
+            LE32.PutU(sub, i * 8, (uint)strips[i].Start); LE32.PutU(sub, i * 8 + 4, (uint)strips[i].Desc);
+        }
+        var outb = new byte[oct.Length + rec.Length + sub.Length];
+        oct.AsSpan(0, sentinel).CopyTo(outb);
+        rec.CopyTo(outb, sentinel);
+        oct.AsSpan(sentinel).CopyTo(outb.AsSpan(sentinel + rec.Length));
+        sub.CopyTo(outb, oct.Length + rec.Length);
+        LE32.PutU(prm, po + 28, (uint)(sentinel + 5));
+        return outb;
+    }
+
     /// <summary>Rewrite an existing record for our collision mesh (take_over_collision). Edits prm and oct in place.</summary>
     public static void TakeOver(byte[] prm, byte[] oct, int ourPrim, int collDesc, uint donorWord7) => TakeOverMany(prm, oct, ourPrim, [collDesc], donorWord7);
 
