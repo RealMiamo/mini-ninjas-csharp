@@ -1,0 +1,120 @@
+using System.Runtime.InteropServices;
+
+namespace MiniNinjas.Overlay;
+
+/// <summary>
+/// What the injector calls once the dll is inside ninja.exe.
+/// </summary>
+public static unsafe class Entry
+{
+    static int _started;
+
+    /// <summary>
+    /// Arm the overlay. Safe to call more than once; only the first call does anything.
+    /// </summary>
+    /// <param name="soundPathW">
+    /// UTF-16 path to the unlock sound, or null for silence. The literal <c>-nopopup</c> means the
+    /// person has turned achievement popups off: no sound AND no watcher, while everything else
+    /// the overlay does — the console, the camera hooks, the fast-input fix — still goes in.
+    /// <para>
+    /// ⚠ IT IS A SENTINEL IN THIS ARGUMENT ON PURPOSE. Not injecting at all was the old way of
+    /// honouring that setting, and it silently removed the console and the input fix too (a ~40s
+    /// launch in a release, where there is no Python worker to fall back to). Carrying the flag in
+    /// the one string the injector already forwards avoids changing the exported signature and the
+    /// injector's argument order, which the suspended-spawn sequence depends on.
+    /// </para>
+    /// </param>
+    [UnmanagedCallersOnly(EntryPoint = "OverlayStart",
+                          CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    public static int OverlayStart(char* soundPathW)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0) return 1;
+        try
+        {
+            Win32.Log($"--- overlay starting in pid {Win32.GetCurrentProcessId()} ---");
+            // ⚠ EVERYTHING THIS COPY WAS TOLD TO BE ARRIVES IN THIS ONE STRING. See Options for
+            // why, and for the two older spellings that still have to work.
+            Options.Parse(soundPathW != null ? Marshal.PtrToStringUni((IntPtr)soundPathW) : null);
+            bool popups = Options.Popups;
+            Win32.Log("options: " + Options.Describe());
+            if (Options.Sound is not null) Sound.Configure(Options.Sound);
+
+            // ⚠ THE NAMED-OBJECT RENAME HAS TO BE IN BEFORE THE GAME TAKES ITS LOCK, which it
+            // does within the first instructions of its own startup. We are called from the
+            // injector while the process is still suspended, so this is the one piece that must
+            // NOT be moved onto the hook thread below.
+            if (Options.SecondInstance) SecondInstance.Install();
+
+            // ⚠ THE HOOK GOES IN ON ITS OWN THREAD. The injector calls this from a remote thread
+            // created inside the loader lock; making D3D calls there can deadlock the game. A
+            // fresh thread is outside that lock and can take as long as it needs.
+            new Thread(() =>
+            {
+                try
+                {
+                    Win32.Log("thread: running");
+                    // the game creates its DirectInput devices early, so the hook has to be in
+                    // before then or there is nothing to patch (seen as "dinput devices=0")
+                    Console.InputBlock.Install();
+                    // ⚠ CAMERA HOOKS GO IN ONCE THE GAME IS RUNNING, not at load. They detour
+                    // engine functions, so ninja.exe has to be mapped and past its own init first.
+                    Console.Camera.Install();
+                    Console.CherryBombDamage.Install();
+                    Console.CaltropsDamage.Install();
+                    // a crash in the SHIPPED game, not ours: see CaptainFix for the whole chain
+                    Console.CaptainFix.Install();
+                    // the same shape of bug a few bytes away: a captain in a level with no squad
+                    Console.SquadBackPointer.Install();
+                    // the game menu's Servers button talks to us through a scene name, and the
+                    // page's rows are kept up to date in place while the menu is up
+                    // every slow-down and time stop in the game goes through one setter
+                    Console.TimeScale.Install();
+                    Console.MenuHook.Install();
+                    Console.ServersMenuPage.Start();
+                    // the second player: a ZLNKOBJ body we build, placed and animated from the
+                    // remote player's snapshots. The watches must be in before a level loads --
+                    // the draw assigner only runs then.
+                    Mp.P2Body.Install();
+                    // the superseded borrowed-actor path; its Install() returns immediately
+                    Mp.MpBodies.Install();
+                    // ⚠ READ THE SAVE FILE AFTER THE HOOKS, BEFORE RESTORING. Restoring fov sets
+                    // a field the probe hook re-asserts; with no hook in place it would be dropped
+                    // on the first frame the engine rewrote the register.
+                    Console.UserSave.Load();
+                    Console.Camera.LoadSaved();
+                    Console.Binds.LoadSaved();
+                    Console.ShurikenSpeed.LoadSaved();
+                    Console.Slowdown.LoadSaved();
+                    // asked for by the launcher or the server, as opposed to by the person: a
+                    // copy in a session must not stop when another window is clicked.
+                    if (Options.BackgroundPlay)
+                        Win32.Log(Console.BackgroundPlay.Enable(out var bgWhy)
+                            ? "background play: on"
+                            : "background play: " + bgWhy);
+                    // ⚠ JOINED FROM THE START WHEN THE LAUNCHER SAID SO, because a copy opened by
+                    // the server window has nobody to type `join` into it. A copy sitting in the
+                    // menu keeps its slot (see MpClient.SendPos) so this is safe long before a
+                    // level is loaded.
+                    if (Options.Session.Length > 0)
+                        Mp.MpClient.Start(Options.Session, Options.PlayerName, Win32.Log);
+                    Console.Commands.Announce();
+                    if (!D3D9Hook.Install()) { Win32.Log("overlay: hook failed, nothing will draw"); return; }
+                    if (popups) AchievementWatch.Run();
+                }
+                catch (Exception e) { Win32.Log("overlay thread died: " + e); }
+            })
+            { IsBackground = true, Name = "mn-overlay" }.Start();
+            return 0;
+        }
+        catch (Exception e) { Win32.Log("OverlayStart failed: " + e); return -1; }
+    }
+
+    /// <summary>Show a popup now, so the injection can be proven without earning anything.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "OverlayTest",
+                          CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    public static int OverlayTest()
+    {
+        try { Renderer.Show("eBEARWITHME", "Bear With Me", "Defeat 10 enemies as the bear"); return 0; }
+        catch { return -1; }
+    }
+}

@@ -1,0 +1,560 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace MiniNinjas.Mods;
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+//  The mod file format, as the Mod Studio writes it today ("studio-declarative-1").
+//  Read, not invented: this mirrors mod.json from a real exported mod.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+public sealed class ModManifest
+{
+    public string? name { get; set; }
+    public string? version { get; set; }
+    public string? description { get; set; }
+    public string? author { get; set; }
+    public string? format { get; set; }
+    public ModChanges? changes { get; set; }
+}
+
+public sealed class ModChanges
+{
+    /// <summary>target slot -> mesh asset path inside the mod zip.</summary>
+    public Dictionary<string, JsonElement>? meshes { get; set; }
+    public List<TextureChange>? textures { get; set; }
+    public string? console_script { get; set; }
+    public List<JsonElement>? levels { get; set; }
+}
+
+public sealed record TextureChange(string slot, string file);
+
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(ModManifest))]
+[JsonSerializable(typeof(CacheIndex))]
+internal partial class ModJson : JsonSerializerContext;
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+public enum ModKind
+{
+    /// <summary>Carries intent (textures/meshes) that must be compiled into archive entries.</summary>
+    Declarative,
+    /// <summary>Carries already-patched level archives; installing is a file copy.</summary>
+    Legacy,
+}
+
+/// <summary>One mod on disk, opened lazily.</summary>
+public sealed class ModPackage : IDisposable
+{
+    readonly ZipArchive _zip;
+    public string Path { get; }
+    public string Id { get; }
+    public string ContentHash { get; }
+    public ModKind Kind { get; }
+    public ModManifest? Manifest { get; }
+
+    ModPackage(string path, ZipArchive zip, string hash, ModKind kind, ModManifest? m)
+    { Path = path; _zip = zip; ContentHash = hash; Kind = kind; Manifest = m;
+      Id = System.IO.Path.GetFileNameWithoutExtension(path); }
+
+    public static ModPackage Open(string path)
+    {
+        // ⚠ hashed by CONTENT, not mtime. The Python launcher keys its reinstall check on
+        // os.path.getmtime, so touching a file forces a full re-bake and an identical rebuild of a
+        // mod gets a different key for no reason. Content hashing makes the compile cache hit
+        // whenever the bytes are the same, whatever the timestamps say.
+        string hash;
+        using (var fs = File.OpenRead(path))
+            hash = Convert.ToHexString(SHA256.HashData(fs), 0, 12);
+
+        var zip = ZipFile.OpenRead(path);
+        ModManifest? man = null;
+        var mj = zip.GetEntry("mod.json");
+        if (mj is not null)
+        {
+            using var s = mj.Open();
+            using var sr = new StreamReader(s);
+            man = JsonSerializer.Deserialize(sr.ReadToEnd(), ModJson.Default.ModManifest);
+        }
+        var kind = man?.format is not null && man.format.StartsWith("studio-declarative")
+                 ? ModKind.Declarative : ModKind.Legacy;
+        return new ModPackage(path, zip, hash, kind, man);
+    }
+
+    public byte[] Read(string entry)
+    {
+        var e = _zip.GetEntry(entry) ?? throw new FileNotFoundException($"{entry} not in {Id}");
+        using var s = e.Open();
+        using var ms = new MemoryStream((int)e.Length);
+        s.CopyTo(ms);
+        return ms.ToArray();
+    }
+
+    public IEnumerable<string> Entries => _zip.Entries.Select(e => e.FullName);
+
+    /// <summary>Custom levels this mod ships, as <c>levels/&lt;CODE&gt;/&lt;file&gt;</c>.</summary>
+    public IEnumerable<string> LevelFiles =>
+        Entries.Where(n => n.StartsWith("levels/", StringComparison.OrdinalIgnoreCase));
+
+    public void Dispose() => _zip.Dispose();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// <summary>
+/// Every level archive the game currently has, including custom levels.
+/// <para>
+/// ⚠ THIS IS WHY MODS REACH CUSTOM LEVELS. A mod's change is "this asset, wherever it appears",
+/// and the set of places it appears is whatever is installed right now. Resolving against a list
+/// captured when the mod was built means a custom level added later silently has no mods in it.
+/// The inventory is fingerprinted, so installing or removing a level changes the fingerprint and
+/// the affected mods re-resolve on the next apply.
+/// </para>
+/// </summary>
+public sealed class ArchiveInventory
+{
+    public string Root { get; }
+    public List<string> Archives { get; }      // game-root-relative, forward slashes
+    public string Fingerprint { get; }
+
+    ArchiveInventory(string root, List<string> archives, string fp)
+    { Root = root; Archives = archives; Fingerprint = fp; }
+
+    public static ArchiveInventory Scan(string gameRoot)
+    {
+        var scenes = Path.Combine(gameRoot, "Scenes");
+        var list = new List<string>();
+        if (Directory.Exists(scenes))
+            foreach (var f in Directory.EnumerateFiles(scenes, "*.zip", SearchOption.AllDirectories))
+                list.Add(Path.GetRelativePath(gameRoot, f).Replace(Path.DirectorySeparatorChar, '/'));
+        list.Sort(StringComparer.OrdinalIgnoreCase);
+
+        // size is in the fingerprint as well as the name: a custom level rebuilt in place keeps
+        // its path, and a mod resolved against the old contents would be stale
+        var sb = new StringBuilder();
+        foreach (var rel in list)
+        {
+            var fi = new FileInfo(Path.Combine(gameRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
+            sb.Append(rel).Append(':').Append(fi.Exists ? fi.Length : -1).Append('|');
+        }
+        var fp = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())), 0, 10);
+        return new ArchiveInventory(gameRoot, list, fp);
+    }
+
+    /// <summary>Is this one of the shipped C## chapters, or a custom level?</summary>
+    public static bool IsCustom(string archiveRel)
+    {
+        var parts = archiveRel.Split('/');
+        var code = parts.Length >= 3 ? parts[^2] : "";
+        return !(code.Length == 3 && code[0] == 'C' && char.IsDigit(code[1]) && char.IsDigit(code[2]));
+    }
+
+    public IEnumerable<string> CustomLevels =>
+        Archives.Where(a => a.Contains("/Locations/", StringComparison.OrdinalIgnoreCase) && IsCustom(a));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// <summary>Turns a mod into archive-entry replacements. The expensive half of the pipeline.</summary>
+public interface IModCompiler
+{
+    /// <summary>Bumped whenever output could change, so stale cache entries are ignored.</summary>
+    int Version { get; }
+    ModOverrides Compile(ModPackage mod, ArchiveInventory inv, Action<string>? log = null);
+}
+
+/// <summary>Raised for a change this port cannot build yet, naming what is missing.</summary>
+public sealed class NotPortedException(string what)
+    : NotSupportedException($"{what} is still only in the Python baker (scripts/python/import_studio_mod.py)");
+
+/// <summary>
+/// What is portable today: mods that ship finished archives, custom levels, console scripts.
+/// Texture and mesh compilation still lives in the Python baker and is reported, not guessed —
+/// a launcher that silently skipped a change would look like a mod that does nothing.
+/// </summary>
+public sealed class ModCompiler : IModCompiler
+{
+    public int Version => 4;   // textures + meshes ported; cache stores edits where it can
+
+    public ModOverrides Compile(ModPackage mod, ArchiveInventory inv, Action<string>? log = null)
+    {
+        var items = new Dictionary<OverrideKey, Ovr>();
+
+        if (mod.Kind == ModKind.Legacy)
+        {
+            // a legacy mod's zip mirrors the game folder: every entry replaces that whole file
+            foreach (var e in mod.Entries)
+            {
+                if (e.EndsWith('/') || e.Equals("mod.json", StringComparison.OrdinalIgnoreCase)) continue;
+                items[new OverrideKey(e.Replace('\\', '/'), WholeFile)] = new Ovr(mod.Read(e), mod.Id);
+            }
+            log?.Invoke($"  {mod.Id}: legacy, {items.Count} whole file(s)");
+            return new ModOverrides { ModId = mod.Id, Items = items };
+        }
+
+        var ch = mod.Manifest?.changes;
+        if (ch?.console_script is { Length: > 0 } cs)
+        {
+            items[new OverrideKey("console_autoexec.txt", WholeFile)] = new Ovr(mod.Read(cs), mod.Id);
+            log?.Invoke($"  {mod.Id}: console script");
+        }
+
+        // custom levels travel as whole files and land in Scenes/Locations/<CODE>/
+        int lv = 0;
+        foreach (var e in mod.LevelFiles)
+        {
+            if (e.EndsWith('/')) continue;
+            var rel = "Scenes/Locations/" + e["levels/".Length..];
+            items[new OverrideKey(rel, WholeFile)] = new Ovr(mod.Read(e), mod.Id);
+            lv++;
+        }
+        if (lv > 0) log?.Invoke($"  {mod.Id}: {lv} custom-level file(s)");
+
+        if (ch?.textures is { Count: > 0 } texes)
+            CompileTextures(mod, inv, texes, items, log);
+
+        if (ch?.meshes is { Count: > 0 } meshes)
+            CompileMeshes(mod, inv, meshes, items, log);
+
+        return new ModOverrides { ModId = mod.Id, Items = items };
+    }
+
+    /// <summary>⚠ 3*tris must stay under the u16 index-count field.</summary>
+    public const int MaxTris = 21500;
+
+    /// <summary>Shun's bow is NOT uniformly bone 0, unlike the backpack.</summary>
+    public const int ShunBowBone = 6;
+
+    static readonly double[][] HammerAffine =
+        [[0.34103, 0.0, -0.0], [0.0, 0.341029, 0.0], [0.0, 0.0, 0.341031],
+         [-7.778398, -28.649205, -0.153522]];
+    static readonly double[][] FluteAffine =
+        [[-0.1736059, 0.6961182, 0.6966421], [0.9848123, 0.1227489, 0.1228342],
+         [-0.0000023, -0.7073911, 0.7067868], [12.181647, -2.596693, -5.316688]];
+    static readonly double[][] SpearAffine =
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+
+    /// <summary>
+    /// A mesh swap: the OBJ replaces the target's geometry in every level that carries it.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ Each target needs its OWN chunk-space transform. Reusing the sword's (which is
+    /// chunk-307-specific) for the hammer and flute is what put imported models at the wrong place
+    /// and size in game, even though they looked right in the studio.
+    /// </remarks>
+    static void CompileMeshes(ModPackage mod, ArchiveInventory inv,
+                              Dictionary<string, JsonElement> meshes,
+                              Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        // load + decimate once, not once per level
+        var geo = new Dictionary<string, (List<ObjVert> V, List<int> T)>();
+        foreach (var (target, entry) in meshes)
+        {
+            string? objArc = entry.ValueKind == JsonValueKind.Object &&
+                             entry.TryGetProperty("obj", out var o) ? o.GetString() : null;
+            if (objArc is null) throw new NotPortedException($"{mod.Id}: mesh target \"{target}\" has no obj");
+            var (v, t) = Prm.LoadObj(Encoding.UTF8.GetString(mod.Read(objArc)));
+            // ⚠ a double-sided target emits every triangle in BOTH windings at bake time, so its
+            // index count doubles — halve the budget going in rather than overflow the u16 field
+            int budget = target == "hammer" ? MaxTris / 2 : MaxTris;
+            (v, t) = Prm.Decimate(v, t, budget);
+            geo[target] = (v, t);
+            log?.Invoke($"  {mod.Id}: {target} {v.Count}v / {t.Count / 3}t");
+        }
+
+        var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
+
+        Parallel.ForEach(inv.Archives, rel =>
+        {
+            string full = Path.Combine(inv.Root, rel.Replace('/', Path.DirectorySeparatorChar));
+            byte[]? prm = null; string? prmEntry = null;
+            try
+            {
+                using var zip = ZipFile.OpenRead(full);
+                var pe = zip.Entries.FirstOrDefault(e => e.FullName.EndsWith(".prm", StringComparison.OrdinalIgnoreCase));
+                if (pe is null) return;
+                prmEntry = pe.FullName;
+                using var s = pe.Open(); using var ms = new MemoryStream();
+                s.CopyTo(ms); prm = ms.ToArray();
+            }
+            catch { return; }
+
+            var chunks = ChunkFinder.Locate(prm);
+            bool touched = false;
+
+            foreach (var (target, g) in geo)
+            {
+                try
+                {
+                    switch (target)
+                    {
+                        case "sword":
+                            if (chunks.Blade is null || chunks.SheathVertex is null) continue;
+                            // ⚠ the game swaps to a SEPARATE flat "glow blade" card during attack
+                            // frames; patching only the blade leaves it vanilla and the weapon
+                            // appears to revert mid-swing
+                            var swTargets = new List<(int, int)> { Pair(chunks.Blade.Value) };
+                            if (chunks.Glow is not null) swTargets.Add(Pair(chunks.Glow.Value));
+                            prm = Prm.PatchPrm(prm!, g.V, g.T, swTargets, [chunks.SheathVertex.Value]);
+                            break;
+                        case "pack":
+                            if (chunks.Pack is null) continue;
+                            prm = Prm.PatchPrmPack(prm!, g.V, g.T, [Pair(chunks.Pack.Value)]);
+                            break;
+                        case "hammer":
+                            if (chunks.Hammer is null) continue;
+                            prm = Prm.PatchPrm(prm!, g.V, g.T, [Pair(chunks.Hammer.Value.Head)],
+                                               chunks.Hammer.Value.Hide,
+                                               Prm.MakeToChunk(HammerAffine), doubleSided: true);
+                            break;
+                        case "suzumeweapon":
+                            if (chunks.Flute is null) continue;
+                            prm = Prm.PatchPrm(prm!, g.V, g.T, [Pair(chunks.Flute.Value)], null,
+                                               Prm.MakeToChunk(FluteAffine));
+                            break;
+                        case "kunoichispear":
+                            if (chunks.KunoichiSpear is null) continue;
+                            var ks = chunks.KunoichiSpear.Value;
+                            prm = Prm.PatchPrm(prm!, g.V, g.T, [Pair(ks.Blade)],
+                                               ks.Handle is null ? null : [ks.Handle.Value.Vertex],
+                                               Prm.MakeToChunk(SpearAffine));
+                            break;
+                        case "shunbow":
+                            if (chunks.ShunBow is null) continue;
+                            var sb = chunks.ShunBow.Value;
+                            prm = Prm.PatchPrmPack(prm!, g.V, g.T, [Pair(sb.Main)],
+                                                   sb.Piece2 is null ? null : [sb.Piece2.Value.Vertex],
+                                                   ShunBowBone);
+                            break;
+                        default:
+                            throw new NotPortedException($"{mod.Id}: unknown mesh target \"{target}\"");
+                    }
+                    touched = true;
+                    log?.Invoke($"    {rel} :: {target}");
+                }
+                catch (NotPortedException) { throw; }
+                catch (Exception ex) { log?.Invoke($"    {rel} :: {target} skipped ({ex.Message})"); }
+            }
+
+            // ⚠ a whole new PRM, not edits: PatchPrm APPENDS buffers and rewrites the TOC, so
+            // offsets move and the edit form (which assumes fixed offsets) cannot express it
+            if (touched) found.Add((new OverrideKey(rel, prmEntry!), new Ovr(prm!, mod.Id)));
+        });
+
+        foreach (var (k, v) in found) items[k] = v;
+        log?.Invoke($"  {mod.Id}: {found.Count} level PRM(s) patched");
+
+        static (int, int) Pair(ChunkPair p) => (p.Vertex, p.Index);
+    }
+
+    /// <summary>
+    /// A reskin: the PNG becomes DXT1 mips spliced into the level's TEX blob, in every level that
+    /// carries that texture — which is the whole shape of the problem, since the engine compiles a
+    /// shared asset per level.
+    /// </summary>
+    static void CompileTextures(ModPackage mod, ArchiveInventory inv, List<TextureChange> texes,
+                                Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        var wanted = new List<(string resource, Rgba img, string slot)>();
+        foreach (var t in texes)
+        {
+            if (!SlotTex.TryGetValue(t.slot, out var resource))
+                throw new NotPortedException($"{mod.Id}: unknown reskin slot \"{t.slot}\"");
+            wanted.Add((resource, Png.Decode(mod.Read(t.file)), t.slot));
+        }
+
+        // ⚠ THE DOMINANT COST, CACHED ONCE. The same reskin is compiled into every level's TEX, so
+        // without this the identical mip pyramid is DXT-encoded ~22 times. The Python baker calls
+        // this out as the single biggest bake expense. Keyed by slot and mip size, shared across
+        // every level archive, and thread-safe because the archives are done in parallel.
+        var mips = new System.Collections.Concurrent.ConcurrentDictionary<(string, int, int), byte[]>();
+        byte[] Mip(string slot, Rgba img, int w, int h) =>
+            mips.GetOrAdd((slot, w, h), _ => Tex.EncodeDxt1(img.Resize(w, h)));
+
+        var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
+        int scanned = 0;
+
+        Parallel.ForEach(inv.Archives, rel =>
+        {
+            string full = Path.Combine(inv.Root, rel.Replace('/', Path.DirectorySeparatorChar));
+            List<ZipArchiveEntry> texEntries;
+            ZipArchive zip;
+            try { zip = ZipFile.OpenRead(full); } catch { return; }
+            using (zip)
+            {
+                texEntries = zip.Entries
+                    .Where(e => e.FullName.EndsWith(".TEX", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                foreach (var te in texEntries)
+                {
+                    byte[] data;
+                    using (var s = te.Open())
+                    using (var ms = new MemoryStream((int)te.Length)) { s.CopyTo(ms); data = ms.ToArray(); }
+                    Interlocked.Increment(ref scanned);
+
+                    // parsed ONCE per blob, not once per slot: this is a 78 MB scan
+                    var records = Tex.Parse(data);
+                    var edits = new List<Edit>();
+                    foreach (var (resource, img, slot) in wanted)
+                    {
+                        // a level that does not carry this asset is skipped, exactly as the Python
+                        // baker skips it — most levels have no Shun in them
+                        if (!records.Any(e => e.Name.Contains(resource, StringComparison.Ordinal)
+                                           && e.Format == "DXT1")) continue;
+                        var (ed, n, _) = Tex.PlanDxt1(data, resource, img, (w, h) => Mip(slot, img, w, h));
+                        edits.AddRange(ed);
+                        log?.Invoke($"    {rel} :: {te.FullName} — {slot} -> {resource}, {n} mip(s)");
+                    }
+                    // the edits, not the 78 MB result: see Ovr and Tex.PlanDxt1
+                    if (edits.Count > 0)
+                        found.Add((new OverrideKey(rel, te.FullName), new Ovr(edits.ToArray(), mod.Id)));
+                }
+            }
+        });
+
+        foreach (var (k, v) in found) items[k] = v;
+        log?.Invoke($"  {mod.Id}: {found.Count} archive TEX blob(s) patched " +
+                    $"(of {scanned} scanned), {mips.Count} distinct mip(s) encoded, " +
+                    $"{found.Sum(f => f.Item2.Weight) / 1024} KB of edits");
+    }
+
+    /// <summary>Entry name meaning "this override replaces the whole file, not an entry in it".</summary>
+    public const string WholeFile = "*";
+
+    /// <summary>
+    /// Reskin slot (what Mod Studio offers) to the game's own texture resource name.
+    /// Ported from the Python baker's SLOT_TEX, including the notes that were paid for:
+    /// <list type="bullet">
+    /// <item>⚠ Shun is <c>Sniper_01</c> internally — the in-game name and the texture name differ.</item>
+    /// <item>⚠ Hammer2 genuinely shares a ground texture in the shipped data. Odd, but that is what
+    /// the game uses.</item>
+    /// <item>Blowpipe and Hammer have private per-character clones (see NewFluteTexName) so a
+    /// reskin does not bleed onto other characters sharing the base prop.</item>
+    /// </list>
+    /// </summary>
+    public static readonly Dictionary<string, string> SlotTex = new(StringComparer.Ordinal)
+    {
+        ["Hiro"]                = "Characters/Ninja/MiniNinja01",
+        ["Sword"]               = "Weapons/Sword_Ninja_01_WPN_LN",
+        ["Hat"]                 = "Characters/Ninja/Hat_01",
+        ["Pack"]                = "Characters/Ninja/Hiro_Scroll_01",
+        ["Blowpipe"]            = "Weapons/Blowpipe_Ninja_01_WPN",
+        ["Hammer"]              = "Weapons/Club_Samurai_Large_01_WPN_LN",
+        ["KunoichiSpear"]       = "Weapons/Sword_Ninja_01_WPN_LN",
+        ["KunoichiSpearHandle"] = "Weapons/Bow_Ninja_WPN_LN",
+        ["ShunBow"]             = "Weapons/Bow_Ninja_WPN_LN",
+        ["ShunBow2"]            = "Weapons/Sword_Ninja_01_WPN_LN",
+        ["Master"]              = "Characters/Ninja/Master",
+        ["Futo"]                = "Characters/Ninja/Futo_01",
+        ["Suzume"]              = "Characters/Ninja/Suzume",
+        ["Tora"]                = "Characters/Ninja/Tora",
+        ["Kunoichi"]            = "Characters/Ninja/Kunoichi_01",
+        ["Shun"]                = "Characters/Ninja/Sniper_01",
+        ["Holster"]             = "Weapons/Sword_Ninja_01_WPN_LN",
+        ["HatSign"]             = "Characters/Ninja/Hat_Sign_01",
+        ["Hammer2"]             = "Locations/All_Levels/Dirt/Dirt_Ground_02_ALL",
+    };
+
+    public const string NewFluteTexName = "Weapons/Blowpipe_Suzume_WPN";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+internal sealed class CacheIndex
+{
+    public Dictionary<string, string> Keys { get; set; } = new();   // cacheKey -> file name
+}
+
+/// <summary>
+/// Compiled mods, kept on disk and keyed by content.
+/// <para>
+/// ⚠ THIS IS WHAT MAKES "ENABLE TEN MODS" CHEAP. The expensive work is per mod and does not depend
+/// on which other mods are on, so it is done once ever and then read back. The key includes the
+/// archive-inventory fingerprint, so installing a custom level correctly invalidates only what has
+/// to be rebuilt rather than everything.
+/// </para>
+/// </summary>
+public sealed class CompileCache(string dir, IModCompiler compiler)
+{
+    string Key(ModPackage m, ArchiveInventory inv) =>
+        $"{m.Id}.{m.ContentHash}.{inv.Fingerprint}.v{compiler.Version}";
+
+    string PathFor(ModPackage m, ArchiveInventory inv) => Path.Combine(dir, Key(m, inv) + ".ovr");
+
+    public bool IsCached(ModPackage m, ArchiveInventory inv) => File.Exists(PathFor(m, inv));
+
+    public ModOverrides Get(ModPackage m, ArchiveInventory inv, Action<string>? log = null)
+    {
+        var p = PathFor(m, inv);
+        if (File.Exists(p))
+        {
+            try { var o = ReadFile(p, m.Id); log?.Invoke($"  {m.Id}: cache hit ({o.Items.Count} override(s))"); return o; }
+            catch { try { File.Delete(p); } catch { } }    // corrupt entry: rebuild rather than fail
+        }
+        var ovr = compiler.Compile(m, inv, log);
+        Directory.CreateDirectory(dir);
+        WriteFile(p + ".part", ovr);
+        File.Move(p + ".part", p, true);
+        return ovr;
+    }
+
+    /// <summary>Drop cache files for mods or inventories that no longer exist.</summary>
+    public int Prune(IEnumerable<string> liveKeys)
+    {
+        if (!Directory.Exists(dir)) return 0;
+        var live = liveKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int n = 0;
+        foreach (var f in Directory.EnumerateFiles(dir, "*.ovr"))
+            if (!live.Contains(Path.GetFileNameWithoutExtension(f)))
+            { try { File.Delete(f); n++; } catch { } }
+        return n;
+    }
+
+    public string KeyOf(ModPackage m, ArchiveInventory inv) => Key(m, inv);
+
+    // a flat binary form: count, then (archive, entry, length, bytes). No JSON — these hold
+    // multi-MB payloads and base64 in a text file would cost more than the compile it is caching.
+    static void WriteFile(string path, ModOverrides o)
+    {
+        using var fs = File.Create(path);
+        using var w = new BinaryWriter(fs, Encoding.UTF8);
+        w.Write(2);                     // format version
+        w.Write(o.Items.Count);
+        foreach (var (k, v) in o.Items)
+        {
+            w.Write(k.Archive); w.Write(k.Entry);
+            if (v.IsWholeContent) { w.Write((byte)0); w.Write(v.Bytes!.Length); w.Write(v.Bytes!); }
+            else
+            {
+                w.Write((byte)1); w.Write(v.Edits!.Length);
+                foreach (var e in v.Edits!) { w.Write(e.Offset); w.Write(e.Data.Length); w.Write(e.Data); }
+            }
+        }
+    }
+
+    static ModOverrides ReadFile(string path, string modId)
+    {
+        using var fs = File.OpenRead(path);
+        using var r = new BinaryReader(fs, Encoding.UTF8);
+        if (r.ReadInt32() != 2) throw new InvalidDataException("cache format");
+        int n = r.ReadInt32();
+        var items = new Dictionary<OverrideKey, Ovr>(n);
+        for (int i = 0; i < n; i++)
+        {
+            string a = r.ReadString(), e = r.ReadString();
+            if (r.ReadByte() == 0) { int len = r.ReadInt32(); items[new OverrideKey(a, e)] = new Ovr(r.ReadBytes(len), modId); }
+            else
+            {
+                int ne = r.ReadInt32();
+                var ed = new Edit[ne];
+                for (int j = 0; j < ne; j++) { int off = r.ReadInt32(); int l = r.ReadInt32(); ed[j] = new Edit(off, r.ReadBytes(l)); }
+                items[new OverrideKey(a, e)] = new Ovr(ed, modId);
+            }
+        }
+        return new ModOverrides { ModId = modId, Items = items };
+    }
+}

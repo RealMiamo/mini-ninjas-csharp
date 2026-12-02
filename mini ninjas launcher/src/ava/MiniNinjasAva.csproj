@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The launcher interface, rebuilt in Avalonia.
+
+    ⚠ WHY THIS EXISTS. The HTML interface needs a browser engine to draw it, and that engine is the
+    one part of the launcher that fails on other people's machines — two of the author's PCs run it and a
+    playtester's will not, with no way to reproduce the cause. Avalonia draws with Skia, which is
+    compiled into this exe: there is nothing on the machine to be missing, and the same code runs
+    on Linux, where Edge cannot go at all.
+
+    This project is the interface only. The backend (Api, the mod pipeline, the overlay) is shared
+    and does not know which window it is behind - see ILauncherHost.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Mini Ninjas Magic Mod Launcher</AssemblyName>
+    <RootNamespace>MiniNinjas.Ava</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- the logo ON THE EXE (Explorer, the taskbar, a desktop shortcut); the Edge build had it, this one did not -->
+    <ApplicationIcon>../../logo/logo.ico</ApplicationIcon>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+
+    <!-- ⚠ ONE FILE, SELF-CONTAINED, AND PUBLISHED BESIDE THE ASSETS. Api.AppDir is the folder the
+         running exe sits in, so a build run from bin/ sees no mods, no config and no wallpaper and
+         looks broken while being perfectly fine. Publishing here is also the deployment the player
+         gets: a single exe with the .NET runtime and Skia inside it, and nothing to install.
+         Native libraries are bundled too, or Avalonia's own .dlls land loose in the folder. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <PublishDir>$(MSBuildThisFileDirectory)../../</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- the same backend the other two windows use; no WinForms, no WebView2 -->
+    <ProjectReference Include="../shared/MiniNinjas.Launcher.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.*" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.*" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.*" />
+    <PackageReference Include="Avalonia.Diagnostics" Version="11.3.*" Condition="'$(Configuration)'=='Debug'" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The in-game overlay, as a 32-bit NATIVE dll built from C#.
+
+    ⚠ THIS IS WHY IT CAN BE C# AT ALL. ninja.exe is x86, and a normal .NET assembly cannot be
+    injected into a native 32-bit process. NativeAOT compiles this project ahead of time into a
+    standalone native dll with no runtime to load, so it injects exactly like a C++ one would —
+    which is what lets the Frida/Python console be replaced without changing language.
+
+    Needs the MSVC x86 linker (link.exe) on PATH, which the build script arranges via vswhere.
+  -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MiniNinjasOverlay</AssemblyName>
+    <!-- no reflection, no stack traces: keep the payload small and predictable inside the game -->
+    <IlcDisableReflection>false</IlcDisableReflection>
+    <StackTraceSupport>false</StackTraceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- ⚠ ONE PAGE GENERATOR, TWO BINARIES. The launcher writes the Servers page at launch and
+         the overlay rewrites it on Refresh; if each had its own copy of the layout they would
+         drift, and the drift would only show as a row behaving oddly. The file has no
+         dependencies, so it compiles into the native build unchanged. -->
+    <Compile Include="../shared/ServersPage.cs" />
+    <Compile Include="../shared/ZipWrite.cs" />
+  </ItemGroup>
+
+  <!-- a RELEASE overlay: `dotnet publish -c Release -p:ShipBuild=true` drops the dev-only diagnostic hooks -->
+  <PropertyGroup Condition="'$(ShipBuild)'=='true'">
+    <DefineConstants>$(DefineConstants);SHIP_BUILD</DefineConstants>
+  </PropertyGroup>
+
+</Project>

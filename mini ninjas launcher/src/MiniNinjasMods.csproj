@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Console for now: this is the mod PIPELINE, built and benchmarked before any window exists,
+         because the whole point of the rewrite is that enabling and disabling mods gets fast. The
+         WinForms UI absorbs this project later; keeping it headless means the speed claims can be
+         measured in a test instead of felt in a GUI. -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MiniNinjas.Mods</RootNamespace>
+    <AssemblyName>mnmods</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- no reflection-driven UI in here, so trimming is safe (unlike the server, see its csproj) -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <ServerGarbageCollector>true</ServerGarbageCollector>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- ⚠ the launcher lives in app/ beside these sources and has its own Program.cs, so without
+         this the headless tool compiles two entry points — and picks up app/obj's generated
+         AssemblyInfo, which declares every assembly attribute a second time. -->
+    <Compile Remove="app/**" />
+    <None Remove="app/**" />
+    <!-- the other apps in this tree have their own projects; this one is just the pipeline CLI -->
+    <Compile Remove="overlay/**" />
+    <Compile Remove="injector/**" />
+    <Compile Remove="hooktest/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../core/MiniNinjas.Core.csproj" />
+  </ItemGroup>
+
+</Project>

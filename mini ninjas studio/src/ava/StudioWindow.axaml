@@ -1,0 +1,359 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="MiniNinjas.Studio.Ava.StudioWindow"
+        Title="Mini Ninjas Mod Studio"
+        Width="1400" Height="860"
+        MinWidth="1000" MinHeight="600"
+        Background="#15120D"
+        Foreground="#ECE4D5"
+        FontFamily="Segoe UI Variable, Segoe UI"
+        FontSize="13"
+        WindowStartupLocation="CenterScreen"
+        RequestedThemeVariant="Dark">
+
+  <!--
+    ⚠ THE PYTHON STUDIO'S LOOK, value for value (mod_studio.html :root, dark theme):
+      ground #15120d  panel #1c1811  raised #272016  raised2 #2f2718
+      line #392f22    line-soft #2b2318
+      ink #ece4d5     muted #9c8c74  faint #6f6350
+      accent #d24b2c  accent-ink #f3a488  jade #4fa085  amber #d69a34  sky #5a86a8
+    Top bar 48px with a raised->panel gradient, mode pills in a ground-coloured tray, side columns
+    264px / 320px, 10px uppercase labels at .14em, 6px-radius buttons that light their border in
+    the accent on hover. (the author 2026-11-30: "can we make the ui look like python mod studios?")
+  -->
+  <Window.Styles>
+    <!-- ── top bar ── -->
+    <Style Selector="Border.topbar">
+      <Setter Property="Height" Value="48"/>
+      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="0,0,0,1"/>
+      <Setter Property="Background">
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
+          <GradientStop Offset="0" Color="#272016"/>
+          <GradientStop Offset="1" Color="#1C1811"/>
+        </LinearGradientBrush>
+      </Setter>
+    </Style>
+    <Style Selector="Border.seal">
+      <Setter Property="Width" Value="30"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="Background" Value="#D24B2C"/>
+      <Setter Property="BorderBrush" Value="#59FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1.5"/>
+    </Style>
+    <Style Selector="Border.modes">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="9"/>
+      <Setter Property="Padding" Value="3"/>
+    </Style>
+    <Style Selector="Button.mode">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="#9C8C74"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="13,6"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Margin" Value="0,0,2,0"/>
+    </Style>
+    <Style Selector="Button.mode /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Button.mode:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1F1A12"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.mode.on /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2F2718"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.mode.soon">
+      <Setter Property="Opacity" Value="0.5"/>
+    </Style>
+
+    <!-- ── buttons ── -->
+    <Style Selector="Button.sbtn">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="13,8"/>
+    </Style>
+    <Style Selector="Button.sbtn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.sbtn:pressed /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1F1A12"/>
+    </Style>
+    <Style Selector="Button.sbtn:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="Opacity" Value="0.5"/>
+    </Style>
+    <Style Selector="Button.small">
+      <Setter Property="Padding" Value="10,5"/>
+      <Setter Property="FontSize" Value="11.5"/>
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#D24B2C"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="16,8"/>
+    </Style>
+    <Style Selector="Button.primary /template/ ContentPresenter">
+      <Setter Property="Background" Value="#D24B2C"/>
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#E05434"/>
+      <Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style Selector="Button.primary:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="#D24B2C"/>
+      <Setter Property="Opacity" Value="0.5"/>
+    </Style>
+    <Style Selector="Button.chip">
+      <Setter Property="Background" Value="#1C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="20"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="Padding" Value="9,3"/>
+      <Setter Property="Margin" Value="0,0,5,6"/>
+    </Style>
+    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.chip.on /template/ ContentPresenter">
+      <Setter Property="Background" Value="#3A1B12"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+      <Setter Property="Foreground" Value="#F3A488"/>
+    </Style>
+    <!-- a target card (the Python studio's .card: big glyph over a caption) -->
+    <Style Selector="Button.card">
+      <Setter Property="Background" Value="#1C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="9"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Width" Value="110"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    </Style>
+    <Style Selector="Button.card:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#9C8C74"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.card.on /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2A1710"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+    </Style>
+    <Style Selector="Button.chip.soon">
+      <Setter Property="Opacity" Value="0.45"/>
+    </Style>
+    <Style Selector="Button.tool">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="#9C8C74"/>
+      <Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="Width" Value="32"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.tool /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Button.tool:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="Button.tool.on /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2F2718"/>
+      <Setter Property="Foreground" Value="#F3A488"/>
+    </Style>
+    <Style Selector="Button.tool.soon">
+      <Setter Property="Opacity" Value="0.4"/>
+    </Style>
+    <Style Selector="Button.iconbtn">
+      <Setter Property="Width" Value="32"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9C8C74"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.iconbtn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+
+    <!-- ── text ── -->
+    <Style Selector="TextBlock.lab">
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="LetterSpacing" Value="1.4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#9C8C74"/>
+    </Style>
+    <Style Selector="TextBlock.hint">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="#9C8C74"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="LineHeight" Value="16.5"/>
+    </Style>
+    <Style Selector="TextBlock.hint.ok"><Setter Property="Foreground" Value="#4FA085"/></Style>
+    <Style Selector="TextBlock.hint.warn"><Setter Property="Foreground" Value="#D69A34"/></Style>
+    <Style Selector="TextBlock.hint.bad"><Setter Property="Foreground" Value="#F3A488"/></Style>
+    <Style Selector="TextBlock.mono">
+      <Setter Property="FontFamily" Value="Cascadia Code, Consolas, monospace"/>
+    </Style>
+
+    <!-- ── inputs ── -->
+    <Style Selector="TextBox.inp">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="MinHeight" Value="30"/>
+    </Style>
+    <Style Selector="TextBox.inp.mono">
+      <Setter Property="FontFamily" Value="Consolas, monospace"/>
+    </Style>
+    <Style Selector="TextBox.inp:pointerover /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#4A3D2C"/>
+    </Style>
+    <Style Selector="TextBox.inp:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#D24B2C"/>
+    </Style>
+    <Style Selector="ComboBox.inp">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+
+    <!-- ── the side columns, panels, floating cards ── -->
+    <Style Selector="Border.side">
+      <Setter Property="Background" Value="#1C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+    </Style>
+    <Style Selector="Border.float">
+      <Setter Property="Background" Value="#E61C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="5"/>
+    </Style>
+    <Style Selector="Border.stats">
+      <Setter Property="Background" Value="#E61C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="12,9"/>
+    </Style>
+    <Style Selector="Border.status">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Background" Value="#1C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="0,1,0,0"/>
+      <Setter Property="Padding" Value="14,0"/>
+    </Style>
+    <Style Selector="Border.overlay">
+      <Setter Property="Background" Value="#80000000"/>
+    </Style>
+    <Style Selector="Border.dialog">
+      <Setter Property="Background" Value="#1C1811"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Padding" Value="26"/>
+      <Setter Property="Width" Value="580"/>
+      <Setter Property="BoxShadow" Value="0 24 60 -20 #000000"/>
+    </Style>
+    <Style Selector="Border.empty">
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="60,22"/>
+      <Setter Property="Background" Value="#991C1811"/>
+    </Style>
+
+    <!-- ── lists: the studio's selection, never Fluent's system accent ── -->
+    <Style Selector="ListBox">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+    </Style>
+    <Style Selector="ListBoxItem">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="10,6"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+      <Setter Property="CornerRadius" Value="6"/>
+    </Style>
+    <!-- the palette's picture tiles: tight, three to a row -->
+    <Style Selector="ListBox.tiles ListBoxItem">
+      <Setter Property="Padding" Value="4"/>
+      <Setter Property="Margin" Value="0,0,1,2"/>
+    </Style>
+    <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#272016"/>
+      <Setter Property="Foreground" Value="#ECE4D5"/>
+    </Style>
+    <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#3A1B12"/>
+      <Setter Property="Foreground" Value="#F3A488"/>
+    </Style>
+    <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#47221A"/>
+      <Setter Property="Foreground" Value="#F3A488"/>
+    </Style>
+    <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#3A1B12"/>
+    </Style>
+    <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#2F2718"/>
+    </Style>
+
+    <Style Selector="ProgressBar.bar">
+      <Setter Property="Height" Value="6"/>
+      <Setter Property="MinHeight" Value="6"/>
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="Foreground" Value="#D24B2C"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Margin" Value="0,10,0,0"/>
+    </Style>
+    <Style Selector="NumericUpDown.num">
+      <Setter Property="Background" Value="#15120D"/>
+      <Setter Property="BorderBrush" Value="#392F22"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="CornerRadius" Value="6"/>
+    </Style>
+  </Window.Styles>
+
+  <ContentControl x:Name="Root"/>
+</Window>

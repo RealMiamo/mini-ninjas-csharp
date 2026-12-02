@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- a window needs the Windows desktop flavour of the framework -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MiniNinjas.Mp</RootNamespace>
+    <AssemblyName>MiniNinjasServer</AssemblyName>
+    <!-- one file, no runtime to install: it is copied into the game folder and run from there -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- ⚠ NEVER trim this: WinForms resolves controls reflectively and a trimmed build starts,
+         shows nothing and exits. The exe is bigger; that is the correct trade. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <!-- an untrimmed WinForms single file is ~107MB; compressed it is a third of that, and it
+         lives in the game folder, so the unpack cost on first run is the better trade -->
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <!-- ⚠ THE SAME SOURCE AS THE LAUNCHER WRITES, not a copy of it. The in-game Servers page has
+       to be written by whoever starts the game, and this window starts game copies of its own —
+       so it compiles the launcher's own page writer rather than growing a second one that would
+       drift. These are links; the files live in the launcher and are edited there. -->
+  <ItemGroup>
+    <Compile Include="../../mini ninjas launcher/src/shared/ServersPage.cs" Link="shared/ServersPage.cs" />
+    <Compile Include="../../mini ninjas launcher/src/shared/ServersPageRewrite.cs" Link="shared/ServersPageRewrite.cs" />
+    <Compile Include="../../mini ninjas launcher/src/shared/ZipWrite.cs" Link="shared/ZipWrite.cs" />
+  </ItemGroup>
+
+</Project>

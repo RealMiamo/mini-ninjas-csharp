@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The shared layer: the game's FILE FORMATS and the mod pipeline. Everything in here is pure
+    data — no window, no WebView, no game process — which is why it can be referenced by the
+    launcher, the headless mod tool and Mod Studio alike.
+
+    ⚠ THIS EXISTS BECAUSE THE SAME NINE FILES WERE BEING PULLED IN BY `<Compile Include="../X.cs">`
+    IN EVERY CONSUMER. Two apps made that merely repetitive; a third (Mod Studio) makes it a real
+    hazard — a file added here has to be remembered in three unrelated .csproj files, and the one
+    that forgets fails at link time with a missing type rather than anything that names the cause.
+    A project reference is one list, in one place.
+
+    ⚠ NOTHING UI-SHAPED BELONGS IN HERE. The reason Mod Studio's level editor and its exporter can
+    disagree about a transform is that each grew its own copy of the maths. Shared RULES (formats,
+    transforms, terrain, materials) live here so there is only ever one answer; shared WIDGETS do
+    not live anywhere.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MiniNinjas</RootNamespace>
+    <AssemblyName>MiniNinjas.Core</AssemblyName>
+    <!-- A library, so no RuntimeIdentifier: each consumer decides whether it is x64, x86 or AOT. -->
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="bin/**;obj/**" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- x86, like the game: the decoder and the detour are only ever used in a 32-bit process. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>hooktest</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="MpTests.cs" />
+    <Compile Include="../overlay/Options.cs" />
+    <Compile Include="../overlay/Mp/Json.cs" />
+    <Compile Include="../overlay/Hooking/Ldasm.cs" />
+    <Compile Include="../overlay/Hooking/Detour.cs" />
+    <Compile Include="../overlay/Hooking/Mem.cs" />
+    <Compile Include="../overlay/Hooking/CtxHook.cs" />
+    <Compile Include="../overlay/Win32.cs" />
+    <Compile Include="../overlay/Console/UserSave.cs" />
+    <Compile Include="../overlay/Tpf/TpfFile.cs" />
+    <Compile Include="../overlay/Tpf/Png.cs" />
+    <Compile Include="../overlay/Tpf/Encode.cs" />
+  </ItemGroup>
+</Project>

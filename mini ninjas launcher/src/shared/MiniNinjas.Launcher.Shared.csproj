@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The launcher's backend, with no window in it.
+
+    ⚠ THIS EXISTS SO THE INTERFACE CAN BE REPLACED WITHOUT TOUCHING ANY OF IT. The same Api serves
+    the HTML interface in Edge, the WinForms window, and the Avalonia one — see ILauncherHost. It
+    was always UI-agnostic code; it just lived in the WinForms project, which meant a second window
+    could not use it and Linux was out of the question.
+
+    ⚠ net10.0, NOT net10.0-windows, ON PURPOSE. The moment this targets Windows it can quietly take
+    a Windows-only dependency again (System.Drawing.Common was the last one) and the Linux build
+    fails somewhere far from the cause. If something in here will not compile for plain net10.0, it
+    belongs in a window, not in the backend.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MiniNinjas.Launcher.Shared</AssemblyName>
+    <RootNamespace>MiniNinjas.Launcher</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- shared with the overlay: the launcher reads a .tpf to say how many textures it replaces -->
+    <Compile Include="../overlay/Tpf/TpfFile.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../core/MiniNinjas.Core.csproj" />
+  </ItemGroup>
+
+</Project>

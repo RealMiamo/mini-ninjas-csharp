@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Mod Studio: WinForms host + WebView2, the same shape as the launcher so there is one shell to
+    learn. No Python, no PyInstaller, no pywebview.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MiniNinjas.Studio</RootNamespace>
+    <!-- ⚠ "(edge)": the Avalonia build (src/ava) is THE studio and owns the plain name, which the
+         updater, the release script and the launcher find it by, as the launcher's own switch did -->
+    <AssemblyName>Mini Ninjas Mod Studio (edge)</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- ⚠ NO PublishTrimmed. The bridge dispatches API calls by REFLECTION, so trimming removes
+         the very methods the page calls and every button fails with "no such method" in a build
+         that compiled perfectly. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- lands beside the studio's own folders (game assets/, levels/, mods/), as the Python did -->
+    <PublishDir>$(MSBuildThisFileDirectory)../../</PublishDir>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Exclude is not optional with EnableDefaultCompileItems off: the glob otherwise picks up
+         the AssemblyInfo the build generates into obj/ and declares every attribute twice. -->
+    <Compile Include="**/*.cs" Exclude="obj/**/*.cs;bin/**/*.cs" />
+    <Compile Include="../domain/**/*.cs" />
+    <Compile Include="../io/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the shared formats + mod pipeline, the same library the launcher uses -->
+    <ProjectReference Include="../../../core/MiniNinjas.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the interface, baked in so there is nothing loose beside the exe to go missing -->
+    <EmbeddedResource Include="../../ui/index.html" Link="index.html" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+</Project>

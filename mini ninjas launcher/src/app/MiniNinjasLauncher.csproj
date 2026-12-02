@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MiniNinjas.Launcher</RootNamespace>
+    <AssemblyName>Mini Ninjas Magic Mod Launcher (edge)</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- ⚠ NEVER trim this, for the same reason the server is not trimmed: WinForms resolves
+         controls reflectively and a trimmed build starts, shows nothing and exits. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- the exe's icon in Explorer and on the taskbar; the form loads the same file at
+         runtime because WinForms does not inherit this one -->
+    <ApplicationIcon>../../logo/logo.ico</ApplicationIcon>
+    <!-- the pipeline's sources are shared with the headless mnmods tool rather than duplicated;
+         its Program.cs is excluded so there is only one entry point -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- publish beside its assets (background/, logo/, mods/), the way the Python launcher
+         keeps everything in one folder. The headless mnmods tool lives in tools/ so the only
+         exe at the top of this folder is the one with the window. -->
+    <PublishDir>$(MSBuildThisFileDirectory)../../</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Shared with the overlay: the launcher reads a .tpf to say how many textures it replaces. -->
+    <Compile Include="../overlay/Tpf/TpfFile.cs" />
+
+    <!-- Exclude is not optional with EnableDefaultCompileItems off: the glob otherwise picks up
+         the AssemblyInfo the build generates into obj/ and every attribute is declared twice. -->
+    <Compile Include="**/*.cs" Exclude="obj/**/*.cs;bin/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the shared formats + mod pipeline; see ../../../core/MiniNinjas.Core.csproj -->
+    <ProjectReference Include="../../../core/MiniNinjas.Core.csproj" />
+    <!-- the backend, which no longer lives in here: see src/shared -->
+    <ProjectReference Include="../shared/MiniNinjas.Launcher.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the only third-party dependency in the whole launcher: the Edge WebView2 control, which is
+         how the EXISTING HTML/CSS/JS interface is shown unchanged. Pinned, Microsoft-published. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the UI, lifted verbatim out of HiroInvisMod.py -->
+    <EmbeddedResource Include="../../ui/index.html" Link="index.html" />
+  </ItemGroup>
+
+</Project>

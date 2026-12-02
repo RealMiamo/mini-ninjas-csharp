@@ -1,0 +1,26 @@
+# build output
+bin/
+obj/
+.vs/
+*.user
+
+# never commit game files or built programs
+*.exe
+*.dll
+*.pdb
+*.zip
+*.prm
+*.tex
+*.anm
+*.gms
+*.prp
+
+# per-machine settings and logs
+*.log
+config.json
+server-settings.json
+mod_studio_settings.json
+staged_levels.json
+ModdedGame/
+mods/
+game assets/

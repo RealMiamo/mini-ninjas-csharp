@@ -1,0 +1,412 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Platform.Storage;
+using Avalonia.Markup.Xaml;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+using MiniNinjas.Launcher;
+
+namespace MiniNinjas.Ava;
+
+/// <summary>
+/// The launcher interface, rebuilt from <c>ui/index.html</c> with no display engine under it.
+/// </summary>
+/// <remarks>
+/// ⚠ THE BACKEND IS NOT TOUCHED. Every button calls the same <see cref="Api"/> method the page
+/// called — <c>get_init</c>, <c>save_cfg</c>, <c>launch</c> — so this is a second face on the
+/// same launcher, not a second launcher.
+/// <para>
+/// ⚠ get_init IS THE WHOLE STATE, deliberately: config, mods, wallpapers, logo and version in one
+/// call, exactly what the page is handed on load. Reading the same thing the page reads is what
+/// keeps the two honest about being the same interface.
+/// </para>
+/// </remarks>
+public partial class MainWindow : Window
+{
+    /// <summary>The tab row, in the page's order.</summary>
+    internal static readonly string[] TabNames =
+        ["MODS", "BROWSE", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS"];
+
+    internal readonly Api Api = new();
+    internal JsonObject Config = new();
+    internal JsonArray Mods = [];
+    readonly List<Button> _tabs = [];
+    int _active;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Opened += (_, _) => DarkTitleBar();
+        Api.Host = new LauncherHost(this);
+
+        BuildTabs();
+        LoadState();
+        ShowTab(Math.Max(0, Array.IndexOf(TabNames, Program.StartTab.ToUpperInvariant())));
+
+        if (this.FindControl<Button>("LaunchButton") is { } go) go.Click += async (_, _) => await Launch();
+        if (this.FindControl<Button>("Gear") is { } gear)
+            gear.Click += async (_, _) => await new SettingsDialog(this).ShowDialog(this);
+
+        // ⚠ "drag a .zip here" is what the empty list says, so it has to be true of the window
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, (_, e) =>
+        {
+            e.DragEffects = e.Data.Contains(DataFormats.Files) ? DragDropEffects.Copy : DragDropEffects.None;
+        });
+        AddHandler(DragDrop.DropEvent, (_, e) =>
+        {
+            foreach (var f in e.Data.GetFiles() ?? [])
+                if (f.TryGetLocalPath() is { } p &&
+                    (p.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                     p.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase)))
+                    AddModFile(p);
+        });
+
+        Closed += (_, _) => Api.StopAchievementWatch();
+        Api.StartAchievementWatch();
+        StartWatching();
+    }
+
+    void InitializeComponent() => AvaloniaXamlLoader.Load(this);
+
+    /// <summary>
+    /// The title bar, dark, the same four attributes the WinForms window sets.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ A DARK APP DOES NOT GET A DARK CAPTION FOR FREE, whatever draws the inside of the window:
+    /// the caption belongs to Windows. Left alone it is light and Mica samples the desktop through
+    /// it. Windows-only by nature, so on Linux the call simply never happens.
+    /// </remarks>
+    void DarkTitleBar()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            if (TryGetPlatformHandle() is not { } h || h.Handle == IntPtr.Zero) return;
+            void Set(int attr, int value) { DwmSetWindowAttribute(h.Handle, attr, ref value, sizeof(int)); }
+            Set(20, 1);                                   // immersive dark mode
+            Set(38, 1);                                   // backdrop: none
+            Set(35, (0x1a << 16) | (0x16 << 8) | 0x14);   // caption, COLORREF = 0x00BBGGRR
+            Set(36, (0xef << 16) | (0xe9 << 8) | 0xe6);   // caption text
+        }
+        catch { }
+    }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    // ── tabs ────────────────────────────────────────────────────────────────────────────────
+    void BuildTabs()
+    {
+        if (this.FindControl<ItemsControl>("Tabs") is not { } host) return;
+        for (int i = 0; i < TabNames.Length; i++)
+        {
+            int which = i;
+            // ⚠ the content is a TextBlock so it can carry the page's letter-spacing (.07em on
+            // a 12px tab = 0.84px); a Button has no such property of its own.
+            var b = new Button
+            {
+                Content = new TextBlock { Text = TabNames[i], LetterSpacing = 0.84 },
+            };
+            b.Classes.Add("tab");
+            b.Click += (_, _) => ShowTab(which);
+            _tabs.Add(b);
+        }
+        host.ItemsSource = _tabs;
+    }
+
+    internal void ShowTab(int which)
+    {
+        if (which < 0 || which >= _tabs.Count) which = 0;
+        _active = which;
+        for (int i = 0; i < _tabs.Count; i++)
+            _tabs[i].Classes.Set("active", i == which);
+        if (this.FindControl<ContentControl>("PanelHost") is { } host)
+            host.Content = Panels.Build(this, which);
+    }
+
+    /// <summary>Rebuild the panel that is showing, after something changed underneath it.</summary>
+    internal void RefreshTab() => ShowTab(_active);
+
+    // ── state ───────────────────────────────────────────────────────────────────────────────
+    internal void LoadState()
+    {
+        try
+        {
+            var init = JsonSerializer.SerializeToNode(Api.get_init())!.AsObject();
+            Config = init["config"]?.AsObject() ?? new JsonObject();
+            Mods = init["mods"]?.AsArray() ?? [];
+
+            // ⚠ THE LOGO COMES FROM THE BACKEND, NOT FROM logo.png: Api.LogoUri knocks the white
+            // box out of the artwork and scales it, which is why the page's logo sits on the dark
+            // bar with no rectangle around it. Loading the file directly brings the box back.
+            if (init["logo"]?.ToString() is { Length: > 0 } logo &&
+                Decode(logo) is { } logoBmp && this.FindControl<Image>("Logo") is { } lg)
+                lg.Source = logoBmp;
+
+            // ⚠ ALL OF THEM, NOT THE FIRST. The page cycles the wallpapers every so often and
+            // that rotation is half of what the launcher looks like; one still image is a
+            // different interface wearing the same colours.
+            _wallpapers.Clear();
+            foreach (var u in init["bg_uris"]?.AsArray() ?? [])
+                if (u?.ToString() is { Length: > 0 } uri && Decode(uri) is { } bmp) _wallpapers.Add(bmp);
+            _wallIndex = 0;
+            ApplyAppearance();
+            ShowWallpaper();
+            StartSlideshow();
+
+            // the window's own icon (title bar, Alt+Tab): the logo beside the exe
+            try
+            {
+                var ico = System.IO.Path.Combine(AppContext.BaseDirectory, "logo", "logo.ico");
+                if (System.IO.File.Exists(ico)) Icon = new WindowIcon(ico);
+            }
+            catch { }
+
+            if (init["version"]?.ToString() is { Length: > 0 } ver)
+            {
+                Title = "Mini Ninjas Magic Mod Launcher v" + ver;
+                if (this.FindControl<TextBlock>("VersionChip") is { } chip) chip.Text = "v" + ver;
+            }
+
+            if (Config["author_name"]?.ToString() is { Length: > 0 } who &&
+                this.FindControl<TextBlock>("WhoAmI") is { } w) w.Text = who;
+        }
+        catch (Exception e) { SetStatus("Could not read the launcher's settings: " + e.Message); }
+    }
+
+    // ── the wallpaper, as the page draws it ────────────────────────────────────────────────
+    readonly List<Bitmap> _wallpapers = [];
+    int _wallIndex;
+    DispatcherTimer? _slideshow;
+
+    /// <summary>
+    /// The blur, dim and zoom the person has set, read from the same config keys as the page.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE BLUR NUMBER IS NOT THE SAME UNIT. The page's `ui_bg_blur` is CSS pixels; Avalonia's
+    /// BlurEffect radius is a Gaussian radius, and 26 of one is nothing like 26 of the other — 26
+    /// left the photograph perfectly legible where the page has it as a wash. Matched by eye at
+    /// the default and scaled from there, which is the only honest way to convert between them.
+    /// </remarks>
+    void ApplyAppearance()
+    {
+        double blur = Num("ui_bg_blur", 26), dim = Num("ui_bg_dim", 55), zoom = Num("ui_bg_zoom", 125);
+        if (this.FindControl<Image>("Wallpaper") is { } img)
+        {
+            img.Effect = new Avalonia.Media.BlurEffect { Radius = Math.Clamp(blur * 2.8, 0, 200) };
+            img.RenderTransform = new Avalonia.Media.ScaleTransform(zoom / 100.0, zoom / 100.0);
+        }
+        if (this.FindControl<Panel>("Dim") is { } d)
+            d.Background = new Avalonia.Media.SolidColorBrush(Avalonia.Media.Colors.Black,
+                Math.Clamp(dim / 100.0 + 0.10, 0, 1));
+    }
+
+    double Num(string key, double fallback) =>
+        Config[key] is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
+
+    void ShowWallpaper()
+    {
+        if (_wallpapers.Count == 0) return;
+        if (this.FindControl<Image>("Wallpaper") is { } img)
+            img.Source = _wallpapers[_wallIndex % _wallpapers.Count];
+    }
+
+    /// <remarks>⚠ ONE TIMER, replaced rather than added to: LoadState runs again on every
+    /// refresh, and a second timer per refresh means the wallpaper flickering faster and faster.
+    /// </remarks>
+    void StartSlideshow()
+    {
+        _slideshow?.Stop();
+        if (_wallpapers.Count < 2) return;
+        _slideshow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(18) };
+        _slideshow.Tick += (_, _) => { _wallIndex++; ShowWallpaper(); };
+        _slideshow.Start();
+    }
+
+    /// <summary>Write the config back the way the page does — eagerly, on every change.</summary>
+    internal void SaveConfig()
+    {
+        try { Api.save_cfg(Config.DeepClone()); }
+        catch (Exception e) { SetStatus("Could not save: " + e.Message); }
+    }
+
+    internal JsonObject Shader
+    {
+        get
+        {
+            if (Config["shader"] is not JsonObject sh) { sh = new JsonObject(); Config["shader"] = sh; }
+            return sh;
+        }
+    }
+
+    internal string GamePath
+    {
+        get => Config["game_path"]?.ToString() ?? "";
+        set { Config["game_path"] = value; SaveConfig(); }
+    }
+
+    internal HashSet<string> EnabledMods()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in Config["enabled_mods"]?.AsArray() ?? [])
+            if (e is not null) set.Add(e.ToString());
+        return set;
+    }
+
+    internal void SetEnabled(string filename, bool on)
+    {
+        var set = EnabledMods();
+        if (on) set.Add(filename); else set.Remove(filename);
+        var arr = new JsonArray();
+        foreach (var m in Mods)
+        {
+            var fn = m?["filename"]?.ToString() ?? "";
+            if (fn.Length > 0 && set.Contains(fn)) arr.Add(fn);
+        }
+        Config["enabled_mods"] = arr;
+        SaveConfig();
+    }
+
+    /// <summary>
+    /// Move a mod up or down the list, and keep the ENABLED order in step.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE ORDER THAT MATTERS IS THE ENABLED ONE. The page's own `move()` reorders its local
+    /// list and then writes `enabled_mods` in that new order — nothing else is persisted — and
+    /// that array is what reaches `launch()`, so a mod later in it overrides an earlier one. The
+    /// visible order of DISABLED mods is cosmetic until they are switched on.
+    /// <para>
+    /// ⚠ The array is rebuilt from clones rather than shuffled in place: a JsonNode belongs to one
+    /// parent, so removing and re-inserting the same node throws.
+    /// </para>
+    /// </remarks>
+    internal void MoveMod(int from, int to)
+    {
+        if (from < 0 || from >= Mods.Count || to < 0 || to >= Mods.Count || from == to) return;
+        var items = Mods.Select(n => n?.DeepClone()).ToList();
+        var moved = items[from];
+        items.RemoveAt(from);
+        items.Insert(to, moved);
+
+        var rebuilt = new JsonArray();
+        foreach (var n in items) if (n is not null) rebuilt.Add(n);
+        Mods = rebuilt;
+
+        var on = EnabledMods();
+        var order = new JsonArray();
+        foreach (var m in Mods)
+        {
+            var fn = m?["filename"]?.ToString() ?? "";
+            if (fn.Length > 0 && on.Contains(fn)) order.Add(fn);
+        }
+        Config["enabled_mods"] = order;
+        SaveConfig();
+        RefreshTab();
+    }
+
+    /// <summary>Add a mod file to the mods folder, the way the page's "add" does.</summary>
+    internal void AddModFile(string path)
+    {
+        try
+        {
+            var b64 = Convert.ToBase64String(File.ReadAllBytes(path));
+            var r = JsonSerializer.SerializeToNode(Api.add_mod(Path.GetFileName(path), b64))?.AsObject();
+            bool ok = r?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+            SetStatus(ok ? "Added " + Path.GetFileName(path)
+                         : r?["error"]?.ToString() ?? "That file could not be added.");
+            LoadState();
+            RefreshTab();
+        }
+        catch (Exception e) { SetStatus("That file could not be added: " + e.Message); }
+    }
+
+    // ── noticing changes made outside the launcher ──────────────────────────────────────────
+    //
+    // ⚠ THE PAGE POLLS, AND SO MUST THIS. Mods arrive in the folder from Mod Studio, from a
+    // download, or by being dragged in — with no poll the list is a snapshot of whenever the
+    // window opened, and a mod that is plainly in the folder appears not to exist.
+    DispatcherTimer? _watch;
+    string _modsSig = "";
+
+    void StartWatching()
+    {
+        _modsSig = Sig();
+        _watch = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _watch.Tick += (_, _) =>
+        {
+            var now = Sig();
+            if (now == _modsSig) return;
+            _modsSig = now;
+            LoadState();
+            RefreshTab();
+            SetStatus("The mods folder changed — list refreshed.");
+        };
+        _watch.Start();
+    }
+
+    string Sig()
+    {
+        try { return JsonSerializer.SerializeToNode(Api.mods_sig())?.ToJsonString() ?? ""; }
+        catch { return ""; }
+    }
+
+    // ── launching ───────────────────────────────────────────────────────────────────────────
+    async Task Launch()
+    {
+        if (this.FindControl<Button>("LaunchButton") is not { } go) return;
+        var game = GamePath;
+        if (game.Length == 0 || !File.Exists(Path.Combine(game, "ninja.exe")))
+        {
+            SetStatus("Set the game folder first — Settings, or the Features tab.");
+            return;
+        }
+        go.IsEnabled = false;
+        go.Content = new TextBlock { Text = "Working…", LetterSpacing = 0.42 };
+        try
+        {
+            var enabled = EnabledMods();
+            var paths = new List<string>();
+            foreach (var m in Mods)
+            {
+                var fn = m?["filename"]?.ToString() ?? "";
+                var path = m?["path"]?.ToString() ?? "";
+                if (fn.Length > 0 && path.Length > 0 && enabled.Contains(fn)) paths.Add(path);
+            }
+            var result = await Api.launch(game, [.. paths], Config["install_hash"]?.ToString(), Config["shader"]);
+            var node = JsonSerializer.SerializeToNode(result)?.AsObject();
+            bool ok = node?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+            if (!ok) SetStatus(node?["error"]?.ToString() ?? "The launch did not start.");
+        }
+        catch (Exception e) { SetStatus("The launch failed: " + e.Message); }
+        finally { EnableLaunch(); }
+    }
+
+    internal void EnableLaunch()
+    {
+        if (this.FindControl<Button>("LaunchButton") is not { } go) return;
+        go.IsEnabled = true;
+        go.Content = new TextBlock { Text = "Launch", LetterSpacing = 0.42 };
+    }
+
+    internal void SetStatus(string msg)
+    {
+        if (this.FindControl<TextBlock>("StatusLine") is { } s) s.Text = msg;
+    }
+
+    /// <summary>A <c>data:</c> URI from the backend as a bitmap. Null for anything unreadable.</summary>
+    internal static Bitmap? Decode(string dataUri)
+    {
+        try
+        {
+            int comma = dataUri.IndexOf(',');
+            if (comma < 0) return null;
+            using var ms = new MemoryStream(Convert.FromBase64String(dataUri[(comma + 1)..]));
+            return new Bitmap(ms);
+        }
+        catch { return null; }
+    }
+}

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini Ninjas Mod Studio</title>
+<style>
+  :root{
+    --bg:#14161a; --panel:#1b1e24; --line:#272b33; --text:#e6e9ef; --dim:#9aa0a6;
+    --accent:#8ab4f8; --ok:#7fb069; --bad:#d98a80;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{background:var(--bg);color:var(--text);font:13px/1.5 "Segoe UI",system-ui,sans-serif;
+       display:flex;flex-direction:column;overflow:hidden}
+  header{display:flex;align-items:center;gap:14px;padding:12px 16px;border-bottom:1px solid var(--line)}
+  header h1{margin:0;font-size:14px;font-weight:600;letter-spacing:.2px}
+  header .ver{color:var(--dim);font-size:11px}
+  main{flex:1;display:grid;grid-template-columns:minmax(360px,420px) 1fr;min-height:0}
+  .col{padding:16px;overflow-y:auto;min-height:0}
+  .col+.col{border-left:1px solid var(--line)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px}
+  .card h2{margin:0 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--accent)}
+  .card p{margin:0 0 10px;color:var(--dim);font-size:12px}
+  label{display:block;font-size:11px;color:var(--dim);margin-bottom:4px}
+  input[type=text]{width:100%;background:#101216;border:1px solid var(--line);border-radius:5px;
+       color:var(--text);padding:7px 9px;font:12px/1.4 ui-monospace,Consolas,monospace}
+  .row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  button{background:#242933;border:1px solid var(--line);color:var(--text);border-radius:5px;
+       padding:7px 12px;font-size:12px;cursor:pointer}
+  button:hover:not(:disabled){border-color:#3a414e}
+  button:disabled{opacity:.45;cursor:default}
+  button.primary{background:#2d4a6b;border-color:#39618c}
+  .state{font-size:12px;margin-top:8px}
+  .state.ok{color:var(--ok)} .state.bad{color:var(--bad)} .state.dim{color:var(--dim)}
+  .bar{height:6px;background:#101216;border:1px solid var(--line);border-radius:4px;overflow:hidden;margin-top:10px}
+  .bar i{display:block;height:100%;background:var(--accent);width:0%;transition:width .15s linear}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:500;font-size:11px}
+  td.num{text-align:right;color:var(--dim);font-variant-numeric:tabular-nums}
+  .empty{color:var(--dim);font-size:12px;padding:10px 0}
+  code{background:#101216;border:1px solid var(--line);border-radius:3px;padding:1px 5px;font-size:11px}
+  .phase{color:var(--dim);font-size:11px;margin-top:10px;line-height:1.7}
+  .phase b{color:var(--text)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mini Ninjas Mod Studio</h1>
+  <span class="ver" id="ver"></span>
+</header>
+
+<main>
+  <div class="col">
+    <div class="card">
+      <h2>Game</h2>
+      <p>Where Mini Ninjas is installed. The studio only ever reads from here.</p>
+      <label for="gp">Game folder</label>
+      <input type="text" id="gp" spellcheck="false" placeholder="…\steamapps\common\Mini Ninjas">
+      <div class="row">
+        <button id="browse">Browse…</button>
+        <button id="savegp">Use this folder</button>
+      </div>
+      <div class="state dim" id="gpstate">checking…</div>
+    </div>
+
+    <div class="card">
+      <h2>Import assets</h2>
+      <p>Copies the game's level archives into the studio's own
+         <code>game assets</code> folder. Everything else reads from that copy, so this runs once.</p>
+      <div class="row">
+        <button class="primary" id="imp">Import assets</button>
+        <button id="cancel" disabled>Cancel</button>
+        <button id="openassets">Open folder</button>
+      </div>
+      <div class="bar"><i id="barfill"></i></div>
+      <div class="state dim" id="impstate">—</div>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="card">
+      <h2>Imported</h2>
+      <div id="assetbox"><div class="empty">Nothing imported yet.</div></div>
+    </div>
+    <div class="card">
+      <h2>Next</h2>
+      <div class="phase">
+        <b>1 · Shell and assets</b> — launching, finding the game, importing its archives. <i>You are here.</i><br>
+        <b>2 · Asset library and viewport</b> — read props and textures out of the archives, render and place them.<br>
+        <b>3 · Terrain</b> — a flat grid by default, sculpting, and painting on the second pass.<br>
+        <b>4 · Export</b> — write a mod the launcher installs, and round-trip one level end to end.<br>
+        <b>5 · The rest</b> — triggers, water, scatter, breakables, bounds.
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let polling = null;
+
+function setState(el, text, kind) {
+  el.textContent = text;
+  el.className = 'state ' + (kind || 'dim');
+}
+
+async function refreshSettings() {
+  const s = await pywebview.api.settings();
+  if (!s || !s.ok) return;
+  $('ver').textContent = 'v' + s.version;
+  if (document.activeElement !== $('gp')) $('gp').value = s.game_path || '';
+  if (!s.game_path) setState($('gpstate'), 'No game folder set yet.', 'dim');
+  else if (s.game_valid) setState($('gpstate'), '✓ ninja.exe found', 'ok');
+  else setState($('gpstate'), 'ninja.exe is not in that folder', 'bad');
+  $('imp').disabled = !s.game_valid;
+}
+
+async function refreshAssets() {
+  const a = await pywebview.api.assets();
+  const box = $('assetbox');
+  if (!a || !a.ok) { box.innerHTML = '<div class="empty">Could not read the assets folder.</div>'; return; }
+  if (!a.scenes.length) {
+    box.innerHTML = '<div class="empty">Nothing imported yet'
+      + (a.available ? ' — ' + a.available + ' archive(s) are available to import.' : '.')
+      + '</div>';
+    return;
+  }
+  box.innerHTML =
+    '<table><thead><tr><th>Scene</th><th class="num">Archives</th></tr></thead><tbody>'
+    + a.scenes.map(s => `<tr><td>${s.code}</td><td class="num">${s.archives}</td></tr>`).join('')
+    + '</tbody></table>'
+    + `<div class="phase">${a.archives} archive(s) in ${a.scenes.length} scene(s)`
+    + (a.available && a.archives < a.available
+        ? ` · ${a.available - a.archives} not imported yet` : '')
+    + '</div>';
+}
+
+async function pollImport() {
+  const p = await pywebview.api.import_progress();
+  if (!p || !p.ok) return;
+  const pct = p.total ? Math.round(p.done / p.total * 100) : 0;
+  $('barfill').style.width = pct + '%';
+  if (!p.finished) {
+    setState($('impstate'), `${p.done} / ${p.total} · ${p.current}`, 'dim');
+    return;
+  }
+  clearInterval(polling); polling = null;
+  $('imp').disabled = false; $('cancel').disabled = true;
+  if (p.error) setState($('impstate'), p.error, 'bad');
+  else setState($('impstate'), `✓ ${p.done} archive(s) · ${p.current}`, 'ok');
+  await refreshAssets();
+  await refreshSettings();
+}
+
+$('browse').addEventListener('click', async () => {
+  const r = await pywebview.api.browse_game_path();
+  if (r && !r.ok && r.error !== 'cancelled') setState($('gpstate'), r.error, 'bad');
+  await refreshSettings(); await refreshAssets();
+});
+
+$('savegp').addEventListener('click', async () => {
+  const r = await pywebview.api.set_game_path($('gp').value);
+  if (r && !r.ok) setState($('gpstate'), r.error, 'bad');
+  await refreshSettings(); await refreshAssets();
+});
+
+$('imp').addEventListener('click', async () => {
+  const r = await pywebview.api.import_assets();
+  if (!r || !r.ok) { setState($('impstate'), (r && r.error) || 'could not start', 'bad'); return; }
+  $('imp').disabled = true; $('cancel').disabled = false;
+  setState($('impstate'), 'starting…', 'dim');
+  if (!polling) polling = setInterval(pollImport, 200);
+});
+
+$('cancel').addEventListener('click', () => pywebview.api.cancel_import());
+$('openassets').addEventListener('click', () => pywebview.api.open_assets_folder());
+
+async function init() {
+  await refreshSettings();
+  await refreshAssets();
+  // an import left running from a previous window would still be going
+  const p = await pywebview.api.import_progress();
+  if (p && p.ok && !p.finished && !polling) {
+    $('imp').disabled = true; $('cancel').disabled = false;
+    polling = setInterval(pollImport, 200);
+  }
+}
+window.addEventListener('pywebviewready', init);
+</script>
+</body>
+</html>

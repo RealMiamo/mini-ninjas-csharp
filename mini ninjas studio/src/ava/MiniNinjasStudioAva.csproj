@@ -1,0 +1,62 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Mod Studio, drawn by Avalonia (Skia): the same engine as the Magic Mod Launcher.
+
+    ⚠ WHY. The Edge build needs a browser engine on the machine to draw anything, and that engine
+    is what failed on a playtester's PC for the launcher with no way to reproduce it. Avalonia draws
+    with Skia, which is compiled into this exe: nothing on the machine can be missing.
+    (the author 2026-11-30: "can we make it use the same rendering engine as our C# mod launcher".)
+
+    The backend is the SAME files the Edge build compiles (Api, domain, io, the Core library); only
+    the window differs. See IStudioHost in Api.cs.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Mini Ninjas Mod Studio</AssemblyName>
+    <RootNamespace>MiniNinjas.Studio.Ava</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+
+    <!-- one self-contained file beside the studio's own folders (game assets/, ...), as the launcher -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- ⚠ no trimming: the dump option dispatches API calls by reflection -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- the viewport hands vertex and matrix pointers to OpenGL -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishDir>$(MSBuildThisFileDirectory)../../</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="**/*.cs" Exclude="obj/**/*.cs;bin/**/*.cs" />
+    <!-- the backend: the very files the Edge build compiles -->
+    <Compile Include="../app/Api.cs" Link="backend/Api.cs" />
+    <Compile Include="../domain/**/*.cs" />
+    <Compile Include="../io/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Hiro's animation rig: per-bone constants solved live against the game (2026-07-13), the
+         engine's bone routing, and his two palettes' slot maps -->
+    <EmbeddedResource Include="../io/data/*.json" LogicalName="anim/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../core/MiniNinjas.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.*" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.*" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.*" />
+  </ItemGroup>
+
+</Project>

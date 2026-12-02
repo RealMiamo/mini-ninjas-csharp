@@ -1,0 +1,2185 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using MiniNinjas.Mods;
+
+namespace MiniNinjas.Launcher;
+
+/// <summary>
+/// Everything the page can call. Method names match the Python <c>Api</c> class exactly, because
+/// the interface is the same file and calls them by name.
+/// <para>
+/// ⚠ Config is handled as OPAQUE JSON. The Python launcher's config.json grew organically and the
+/// page reads keys this class never needs to know about (appearance, shader blocks, per-mod
+/// options). Round-tripping it as a JsonObject means the same file keeps working in both launchers
+/// and no key can be silently dropped by a C# model that forgot about it.
+/// </para>
+/// </summary>
+public sealed class Api
+{
+    // Continues the Python launcher's series (it shipped 2.1), rather than restarting at 3.0:
+    // the updater compares versions numerically, and users see one continuous history.
+    public const string CurrentVersion = "2.4";
+
+    /// <summary>
+    /// The window this backend is behind — the Edge interface or the native one.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ AN INTERFACE, NOT A FORM. Typing this as MainForm tied the whole backend to the HTML
+    /// interface for no reason: nothing in here draws anything, it only reports progress and asks
+    /// for a folder now and then. See ILauncherHost.
+    /// </remarks>
+    public ILauncherHost? Host { get; set; }
+
+    public static string AppDir { get; } =
+        Path.GetDirectoryName(Environment.ProcessPath ?? Assembly.GetExecutingAssembly().Location)!;
+    static string ModsDir     => Path.Combine(AppDir, "mods");
+    static string ShadersDir  => Path.Combine(AppDir, "shaders");
+    static string ChangelogDir=> Path.Combine(AppDir, "changelog");
+    static string ConfigPath  => Path.Combine(AppDir, "config.json");
+    static string ModdedGame  => Path.Combine(AppDir, "ModdedGame");
+    static string AchvIconDir => Path.Combine(AppDir, "achievements");
+    static string CacheDir    => Path.Combine(AppDir, "cache", "compiled");
+    static string StatePath   => Path.Combine(AppDir, "cache", "applied.json");
+
+    // ── the interface itself ────────────────────────────────────────────────────────────────
+    public static string LoadUiHtml()
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        var name = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("index.html"));
+        if (name is not null)
+        {
+            using var s = asm.GetManifestResourceStream(name)!;
+            using var r = new StreamReader(s);
+            return r.ReadToEnd();
+        }
+        // running from source: the file sits beside the project
+        var dev = Path.Combine(AppDir, "..", "..", "..", "..", "ui", "index.html");
+        if (File.Exists(dev)) return File.ReadAllText(dev);
+        return "<h1 style='font:14px sans-serif;color:#fff'>ui/index.html was not bundled</h1>";
+    }
+
+    // ── config ──────────────────────────────────────────────────────────────────────────────
+    static JsonObject LoadConfig()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath) &&
+                JsonNode.Parse(File.ReadAllText(ConfigPath)) is JsonObject o) return o;
+        }
+        catch { }
+        return new JsonObject
+        {
+            ["game_path"] = "", ["enabled_mods"] = new JsonArray(), ["install_hash"] = ""
+        };
+    }
+
+    /// <summary>
+    /// The look a fresh install opens with — the "Cinematic" appearance preset.
+    /// ⚠ Applied only where a setting is ABSENT, so someone who has tuned their own values keeps
+    /// them. The page reads these directly (ui_bg_blur, ui_bg_zoom, ui_glass, ui_bg_dim) and a
+    /// missing key leaves the background unstyled.
+    /// </summary>
+    static readonly (string Key, int Value)[] AppearanceDefaults =
+        [("ui_glass", 90), ("ui_bg_blur", 26), ("ui_bg_dim", 55), ("ui_bg_zoom", 125)];
+
+    static JsonObject WithAppearance(JsonObject cfg)
+    {
+        bool added = false;
+        foreach (var (k, v) in AppearanceDefaults)
+            if (cfg[k] is null) { cfg[k] = v; added = true; }
+        if (added) { try { SaveConfig(cfg); } catch { } }
+        return cfg;
+    }
+
+    static void SaveConfig(JsonObject cfg) =>
+        File.WriteAllText(ConfigPath, cfg.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+    public object get_init() => new
+    {
+        config  = WithAppearance(LoadConfig()),
+        mods    = DiscoverMods(),
+        bg_uris = BackgroundUris(),
+        logo    = LogoUri(),
+        has_hbm = Directory.Exists(Path.Combine(AppDir, "..", "..", "..", "scripts", "python", "HBM_GMSTool")),
+        version = CurrentVersion,
+    };
+
+    static readonly string[] ImgExt = [".jpg", ".jpeg", ".png", ".bmp", ".webp"];
+
+    /// <summary>
+    /// The wallpapers behind the interface, as data URIs.
+    /// <para>
+    /// ⚠ Passed through UNCHANGED rather than re-encoded. The Python version decodes each one and
+    /// re-saves it as JPEG at quality 85 to cap the payload, which needs an image library; these
+    /// files are a tenth of a megabyte each, so handing the browser the original bytes is both
+    /// simpler and better quality. Top level only, matching the Python, so the subfolders
+    /// ("origins pack", "extra", ...) stay as collections the user picks from by hand.
+    /// </para>
+    /// </summary>
+    static List<string> BackgroundUris()
+    {
+        var outp = new List<string>();
+        var dir = Path.Combine(AppDir, "background");
+        if (!Directory.Exists(dir)) return outp;
+        foreach (var f in Directory.GetFiles(dir).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            var ext = Path.GetExtension(f).ToLowerInvariant();
+            if (!ImgExt.Contains(ext)) continue;
+            try
+            {
+                var mime = ext is ".jpg" or ".jpeg" ? "image/jpeg"
+                         : ext == ".png" ? "image/png"
+                         : ext == ".webp" ? "image/webp" : "image/bmp";
+                outp.Add($"data:{mime};base64," + Convert.ToBase64String(File.ReadAllBytes(f)));
+            }
+            catch { }
+        }
+        return outp;
+    }
+
+    /// <summary>
+    /// The logo, with its white background knocked out and scaled to 170px wide — the same two
+    /// steps the Python version does, because the artwork has an opaque white box around it that
+    /// would otherwise sit on the dark interface as a bright rectangle.
+    /// </summary>
+    static string LogoUri()
+    {
+        var p = Path.Combine(AppDir, "logo", "logo.png");
+        if (!File.Exists(p)) return "";
+        try
+        {
+            var img = Png.Decode(File.ReadAllBytes(p));
+            for (int i = 0; i < img.Pixels.Length; i += 4)
+                if (img.Pixels[i] > 245 && img.Pixels[i + 1] > 245 && img.Pixels[i + 2] > 245)
+                    img.Pixels[i + 3] = 0;
+            int nw = 170, nh = Math.Max(1, img.Height * 170 / img.Width);
+            return "data:image/png;base64," + Convert.ToBase64String(Png.Encode(img.Resize(nw, nh)));
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>
+    /// Has the person asked for the native window? (`"native_ui": true` in config.json.)
+    /// </summary>
+    /// <remarks>
+    /// Read before any window exists, so it cannot go through the usual config object. A missing
+    /// key means no: the HTML interface is still the complete one.
+    /// </remarks>
+    public static bool NativeUiWanted()
+    {
+        try
+        {
+            var cfg = LoadConfig();
+            if (cfg["native_ui"] is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+            if (cfg["shader"] is JsonObject sh && sh["native_ui"] is JsonValue sv
+                && sv.TryGetValue<bool>(out var sb)) return sb;
+        }
+        catch { }
+        return false;
+    }
+
+    public object save_cfg(JsonNode? cfg)
+    {
+        if (cfg is JsonObject o) SaveConfig(o);
+        // the achievement toggle takes effect immediately rather than at the next launch
+        try { if (_achvWatch is null) StartAchievementWatch(); else StartOrStopAchievementWatch(); } catch { }
+        return new { ok = true };
+    }
+
+    void StartOrStopAchievementWatch()
+    {
+        if (!AchvPopupOn()) StopAchievementWatch();
+    }
+
+    // ⚠ PLAIN VALUES, not {ok,...}. The page does `cfg.game_path = await auto_detect()`, so an
+    // object here is stored verbatim as the path and nothing downstream can find ninja.exe.
+    public object is_valid_game(string? path) => IsGame(path);
+
+    static bool IsGame(string? p) =>
+        !string.IsNullOrWhiteSpace(p) && File.Exists(Path.Combine(p, "ninja.exe"));
+
+    public object? auto_detect() => SteamFind.FindGame();
+
+    public object? browse_folder() =>
+        Host?.PickFolder("Pick the Mini Ninjas folder (the one with ninja.exe)");
+
+    public object input_scan_ms() => new { ms = (int?)null };
+
+    // ── mods ────────────────────────────────────────────────────────────────────────────────
+    /// <summary>
+    /// Every mod file in the mods folder.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ .tpf FILES COUNT AS MODS. This globbed only *.zip, so Texmod texture mods never
+    /// appeared in the list at all - which is the real reason they stopped working in this build,
+    /// before anything about injecting them came into it. A .tpf carries no manifest, so it simply
+    /// shows up under its own file name.
+    /// </remarks>
+    static string[] ModFiles() =>
+        !Directory.Exists(ModsDir)
+            ? []
+            : [.. Directory.GetFiles(ModsDir, "*.zip")
+                  .Concat(Directory.GetFiles(ModsDir, "*.tpf"))
+                  .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary>
+    /// Is this a Texmod texture mod — a bare .tpf, or a .zip that wraps one?
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE ZIP CASE IS THE COMMON ONE, NOT THE EDGE CASE. Checking only the extension looks
+    /// right until you install from Browse: GameBanana serves these as .zip (the real "Hiro Gray
+    /// Camo" download is a zip containing "Hiro Gray Camo/Hiro Gray Camo.tpf"), so an
+    /// extension-only test would file every downloaded texture mod as an ordinary zip mod and the
+    /// injector would never be told about it. The reader unwraps such a zip transparently.
+    /// <para>
+    /// Results are cached by path, size and write time, because this is called for every mod on
+    /// every listing and opening each zip each time would make the Mods tab crawl.
+    /// </para>
+    /// </remarks>
+    static readonly Dictionary<string, bool> _tpfCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsTpf(string path)
+    {
+        if (path.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return false;
+            var key = $"{path}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            lock (_tpfCache)
+            {
+                if (_tpfCache.TryGetValue(key, out var hit)) return hit;
+                bool found;
+                using (var z = System.IO.Compression.ZipFile.OpenRead(path))
+                    found = z.Entries.Any(e =>
+                        e.FullName.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase));
+                _tpfCache[key] = found;
+                return found;
+            }
+        }
+        catch { return false; }
+    }
+
+    static List<object> DiscoverMods()
+    {
+        var list = new List<object>();
+        if (!Directory.Exists(ModsDir)) return list;
+        // read once for the whole listing, not per mod
+        _gbLinks = LoadGbLinks();
+        foreach (var p in ModFiles())
+        {
+            string fn = Path.GetFileName(p), name = Path.GetFileNameWithoutExtension(p);
+            string desc = "", author = "", version = "", studio = "", madeWith = "", minL = "";
+            bool hasConsole = false;
+            int levels = 0;
+            // ⚠ A .tpf IS NOT A ZIP. It is XOR-obfuscated, so reading it as a mod package fails and
+            // would leave every field blank. They carry no manifest at all, so they are described
+            // here rather than shown as an unexplained bare filename.
+            bool tpf = IsTpf(p);
+            string category = "";
+            // ⚠ THIS IS WHAT MAKES A MOD "COMMUNITY" IN THE INTERFACE. The page treats a non-empty
+            // gb_profile_url as the marker for "installed through Browse", and uses it to credit
+            // the author and link back to the submission - so a mod with no link recorded shows no
+            // attribution at all, which is what was happening to everything installed from Browse.
+            var gbLink = _gbLinks.GetValueOrDefault(fn);
+            string gbUrl = gbLink?.profile_url ?? "";
+            if (gbLink is not null)
+            {
+                if (gbLink.name.Length > 0) name = gbLink.name;
+                if (gbLink.author.Length > 0) author = gbLink.author;
+            }
+            if (tpf)
+            {
+                int n = TpfTargetCount(p);
+                desc = n > 0
+                    ? $"Texmod texture pack — replaces {n} texture{(n == 1 ? "" : "s")}, live while the game runs."
+                    : "Texmod texture pack — applied live while the game runs.";
+                category = "texture";
+                // ⚠ NOT OVER A NAME WE ALREADY KNOW. A zip wrapping a .tpf has no manifest, so the
+                // filename is the best guess - but a mod downloaded from GameBanana already told
+                // us its real name, and this line was throwing it away ("hiro_gray_camo").
+                if (!p.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase) &&
+                    (gbLink?.name ?? "").Length == 0)
+                    name = Path.GetFileNameWithoutExtension(p);
+            }
+            else
+            {
+                try
+                {
+                    using var m = ModPackage.Open(p);
+                    var man = m.Manifest;
+                    if (man is not null)
+                    {
+                        name     = man.name ?? name;
+                        desc     = man.description ?? "";
+                        author   = man.author ?? "";
+                        version  = man.version ?? "";
+                        hasConsole = !string.IsNullOrEmpty(man.changes?.console_script);
+                        levels   = man.changes?.levels?.Count ?? 0;
+                    }
+                    studio = ReadRaw(p, "studio_version"); madeWith = ReadRaw(p, "made_with_launcher");
+                    minL   = ReadRaw(p, "min_launcher");
+                }
+                catch { }
+            }
+            list.Add(new
+            {
+                path = p, filename = fn, id = fn, name, desc, author, version,
+                category = "", levels, has_console = hasConsole, console_enabled = false,
+                has_bake = false, studio_version = studio, made_with_launcher = madeWith,
+                // ⚠ THE PAGE KEYS THE "Texmod" BADGE OFF `format`, not off the category or the
+                // extension: `m.format === 'texmod-tpf'`. Nothing emitted this field at all, which
+                // is why a .tpf showed up as an ordinary mod with no tag on it.
+                format = tpf ? "texmod-tpf" : "",
+                min_launcher = minL, needs_newer = false, thumb = (string?)null,
+                // the row leaves a 28px gap only for a mod that has a picture to put in it
+                has_thumb = HasThumb(p),
+                gb_profile_url = gbUrl, gb_author_url = gbLink?.submitter_url ?? "",
+                views = 0, likes = 0, submitter_subscribers = 0,
+            });
+        }
+        return list;
+    }
+
+    /// <summary>The game's own main.ini, beside its saves — the one its display settings live in.</summary>
+    static IEnumerable<string> UserInis()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        foreach (var root in new[]
+                 {
+                     Path.Combine(home, "Saved Games", "Eidos", "Mini Ninjas"),
+                     Path.Combine(docs, "Eidos", "Mini Ninjas"),
+                 })
+        {
+            var p = Path.Combine(root, "main.ini");
+            if (File.Exists(p)) yield return p;
+        }
+    }
+
+    /// <summary>Take any windowed-mode lines out of a main.ini, leaving everything else alone.</summary>
+    static void StripWindowMode(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            var text = File.ReadAllText(path);
+            var kept = new List<string>();
+            bool found = false;
+            foreach (var line in text.Split('\n'))
+            {
+                var low = line.Trim().ToLowerInvariant();
+                if (low == "window" || low.StartsWith("resolution")) { found = true; continue; }
+                kept.Add(line.TrimEnd('\r'));
+            }
+            if (!found) return;
+            File.WriteAllText(path, string.Join(Environment.NewLine, kept).TrimEnd() + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    static string ReadRaw(string zip, string key)
+    {
+        try
+        {
+            using var m = ModPackage.Open(zip);
+            var j = JsonNode.Parse(Encoding.UTF8.GetString(m.Read("mod.json")));
+            return j?[key]?.ToString() ?? "";
+        }
+        catch { return ""; }
+    }
+
+    public object list_mods() => DiscoverMods();
+
+    public object mods_sig()
+    {
+        var sb = new StringBuilder();
+        foreach (var p in ModFiles())
+            sb.Append(Path.GetFileName(p)).Append(':').Append(new FileInfo(p).Length).Append('|');
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())), 0, 8);
+    }
+
+    public object add_mod(string? filename, string? b64)
+    {
+        try
+        {
+            var safe = Path.GetFileName((filename ?? "").Trim());
+            if (!safe.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                !safe.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase))
+                return new { ok = false, error = "only .zip or .tpf mods can be added" };
+            var raw = (b64 ?? "").Contains(',') ? (b64 ?? "").Split(',', 2)[1] : (b64 ?? "");
+            Directory.CreateDirectory(ModsDir);
+            File.WriteAllBytes(Path.Combine(ModsDir, safe), Convert.FromBase64String(raw));
+            return new { ok = true, filename = safe };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+
+    // ── which installed mods came from Browse ────────────────────────────────────────────────
+
+    /// <summary>
+    /// <c>gamebanana_links.json</c>: installed filename -> the submission it came from.
+    /// </summary>
+    /// <remarks>
+    /// This is the only record connecting a file in mods/ to a GameBanana submission, and it earns
+    /// its keep twice: Browse uses it to show a mod as already installed (and so to offer Delete
+    /// instead of Install), and the Mods tab uses it to credit the author and link back to the
+    /// page. Without it Browse offers Install forever, however many times you install.
+    /// <para>
+    /// ⚠ IT IS USER DATA. It lives beside config.json and the updater refuses to touch it, so it
+    /// survives a launcher update - the mods it describes do too.
+    /// </para>
+    /// </remarks>
+    sealed class GbLink
+    {
+        public int id { get; set; }
+        public string profile_url { get; set; } = "";
+        public string name { get; set; } = "";
+        public string author { get; set; } = "";
+        public string submitter_url { get; set; } = "";
+    }
+
+    static Dictionary<string, GbLink> _gbLinks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// How many textures a .tpf replaces, for the mod's description.
+    /// </summary>
+    /// <remarks>
+    /// Cached by path, size and write time: decoding a .tpf means decrypting and inflating every
+    /// entry in it, which is far too much to repeat for each mod on every listing.
+    /// </remarks>
+    static readonly Dictionary<string, int> _tpfCount = [];
+
+    static int TpfTargetCount(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return 0;
+            var key = $"{path}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            lock (_tpfCount)
+            {
+                if (_tpfCount.TryGetValue(key, out var hit)) return hit;
+                int n = MiniNinjas.Overlay.Tpf.TpfFile.Read(path).Count;
+                _tpfCount[key] = n;
+                return n;
+            }
+        }
+        catch { return 0; }
+    }
+
+    static string GbLinksPath => Path.Combine(AppDir, "gamebanana_links.json");
+
+    static Dictionary<string, GbLink> LoadGbLinks()
+    {
+        try
+        {
+            if (!File.Exists(GbLinksPath)) return new(StringComparer.OrdinalIgnoreCase);
+            var node = JsonNode.Parse(File.ReadAllText(GbLinksPath)) as JsonObject;
+            var outv = new Dictionary<string, GbLink>(StringComparer.OrdinalIgnoreCase);
+            if (node is null) return outv;
+            foreach (var kv in node)
+            {
+                if (kv.Value is not JsonObject o) continue;
+                outv[kv.Key] = new GbLink
+                {
+                    id = (o["id"] as JsonValue)?.TryGetValue<int>(out var i) == true ? i : 0,
+                    profile_url = o["profile_url"]?.ToString() ?? "",
+                    name = o["name"]?.ToString() ?? "",
+                    author = o["author"]?.ToString() ?? "",
+                    submitter_url = o["submitter_url"]?.ToString() ?? "",
+                };
+            }
+            return outv;
+        }
+        catch { return new(StringComparer.OrdinalIgnoreCase); }
+    }
+
+    static void SaveGbLinks(Dictionary<string, GbLink> links)
+    {
+        try
+        {
+            var o = new JsonObject();
+            foreach (var kv in links)
+                o[kv.Key] = new JsonObject
+                {
+                    ["id"] = kv.Value.id,
+                    ["profile_url"] = kv.Value.profile_url,
+                    ["name"] = kv.Value.name,
+                    ["author"] = kv.Value.author,
+                    ["submitter_url"] = kv.Value.submitter_url,
+                };
+            File.WriteAllText(GbLinksPath, o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    public object delete_mod(string? filename)
+    {
+        try
+        {
+            var fn = Path.GetFileName(filename ?? "");
+            var p = Path.Combine(ModsDir, fn);
+            if (File.Exists(p)) File.Delete(p);
+            // ⚠ FORGET THE LINK TOO, or Browse would keep showing the mod as installed and offering
+            // a Delete button for a file that is no longer there.
+            var links = LoadGbLinks();
+            if (links.Remove(fn)) SaveGbLinks(links);
+            return new { ok = true };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+    /// <summary>The names a mod's picture can have, most wanted first.</summary>
+    /// <remarks>
+    /// `gamebanana_thumb` is written in by the download; `preview` is what Mod Studio exports, so
+    /// a mod you made yourself still gets a picture. Matched on the BASENAME, because a
+    /// declarative mod nests its files in folders.
+    /// </remarks>
+    const string GbThumbPrefix = "gamebanana_thumb";
+    static readonly string[] ThumbExt = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
+
+    static string? ThumbEntry(ZipArchive z)
+    {
+        var names = z.Entries.Select(e => e.FullName).ToList();
+        var gb = names.FirstOrDefault(n => Path.GetFileName(n).StartsWith(GbThumbPrefix, StringComparison.OrdinalIgnoreCase));
+        if (gb is not null) return gb;
+        return names.FirstOrDefault(n =>
+            Path.GetFileNameWithoutExtension(n).Equals("preview", StringComparison.OrdinalIgnoreCase) &&
+            ThumbExt.Contains(Path.GetExtension(n).ToLowerInvariant()));
+    }
+
+    /// <summary>Does this mod have a picture, without reading the picture itself?</summary>
+    /// <remarks>
+    /// Only the zip's directory is read, so this stays cheap enough to answer for every mod in
+    /// the list. A .tpf is not a zip and never carries one.
+    /// </remarks>
+    static bool HasThumb(string path)
+    {
+        // ⚠ DO NOT SKIP A TEXMOD PACK BY ITS FORMAT. A .tpf downloaded as a zip is still a zip
+        // and can still hold a picture - checking IsTpf first hid the picture of every texture
+        // mod in the list, including the one that came from GameBanana.
+        if (File.Exists(ThumbCachePath(Path.GetFileName(path)))) return true;
+        try
+        {
+            using var z = ZipFile.OpenRead(path);
+            return ThumbEntry(z) is not null;
+        }
+        catch { return false; }   // a bare .tpf is not a zip: nothing to look inside
+    }
+
+    /// <summary>Where a picture goes when the mod file itself cannot hold one.</summary>
+    /// <remarks>
+    /// A bare .tpf is XOR-obfuscated, not an archive, so a downloaded texture pack has nowhere to
+    /// keep its thumbnail. Without this it would be fetched again on every start.
+    /// </remarks>
+    static string ThumbCachePath(string filename) =>
+        Path.Combine(AppDir, "cache", "thumbs", filename + ".img");
+
+    static string ThumbDataUri(string entry, byte[] raw)
+    {
+        var mime = Path.GetExtension(entry).ToLowerInvariant() switch
+        {
+            ".png" => "png",
+            ".gif" => "gif",
+            ".webp" => "webp",
+            _ => "jpeg",
+        };
+        return "data:image/" + mime + ";base64," + Convert.ToBase64String(raw);
+    }
+
+    /// <summary>One mod's picture, as a data URI.</summary>
+    /// <remarks>
+    /// A mod downloaded before the picture was stored at install time has none inside it, so the
+    /// first time its row is drawn the picture is fetched and written INTO the zip. That happens
+    /// once per mod ever; after that this is a local read. A failure is silent and simply means
+    /// no picture — nothing about a mod depends on having one.
+    /// </remarks>
+    public async Task<object> get_mod_thumb(string? filename)
+    {
+        var fn = Path.GetFileName(filename ?? "");
+        if (fn.Length == 0) return new { ok = false };
+        var path = Path.Combine(ModsDir, fn);
+        if (!File.Exists(path)) return new { ok = false, error = "no such mod" };
+
+        try
+        {
+            using (var z = ZipFile.OpenRead(path))
+            {
+                if (ThumbEntry(z) is { } entry)
+                {
+                    using var ms = new MemoryStream();
+                    using (var st = z.GetEntry(entry)!.Open()) st.CopyTo(ms);
+                    return new { ok = true, data_uri = ThumbDataUri(entry, ms.ToArray()) };
+                }
+            }
+        }
+        catch { }   // not an archive (a bare .tpf), or unreadable: fall through
+
+        var cached = ThumbCachePath(fn);
+        if (File.Exists(cached))
+            try { return new { ok = true, data_uri = ThumbDataUri(".jpg", File.ReadAllBytes(cached)) }; }
+            catch { }
+
+        // nothing inside: if we know where it came from, ask GameBanana once and keep the answer
+        //
+        // ⚠ READ THE LINKS FILE, DON'T TRUST THE CACHED COPY. _gbLinks is only filled when the
+        // mod list is built, so anything calling this first - a script, a dump - would see no
+        // links at all and conclude the mod never came from anywhere.
+        if (_gbLinks.Count == 0) _gbLinks = LoadGbLinks();
+        var link = _gbLinks.GetValueOrDefault(fn);
+        if (link is null || link.id <= 0) return new { ok = false, error = "no picture inside, and this mod is not recorded as a download" };
+        var (got, why) = await FetchGbThumb(link.id);
+        if (got is null) return new { ok = false, error = why };
+        var (ext, raw) = got.Value;
+        try
+        {
+            using var zw = ZipFile.Open(path, ZipArchiveMode.Update);
+            var e = zw.CreateEntry(GbThumbPrefix + ext);
+            using var dst = e.Open();
+            dst.Write(raw, 0, raw.Length);
+        }
+        catch
+        {
+            // not an archive: keep it beside the launcher instead, so this is still asked once
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(ThumbCachePath(fn))!);
+                File.WriteAllBytes(ThumbCachePath(fn), raw);
+            }
+            catch { }
+        }
+        return new { ok = true, data_uri = ThumbDataUri(ext, raw) };
+    }
+
+    /// <summary>A submission's own thumbnail image: (extension, bytes), or null.</summary>
+    static async Task<((string Ext, byte[] Raw)? Shot, string Why)> FetchGbThumb(int modId)
+    {
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, $"{GameBananaApi}/Mod/{modId}/ProfilePage");
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+            using var resp = await Http.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            return await FetchGbThumb(doc.RootElement);
+        }
+        catch (Exception e) { return (null, "GameBanana could not be reached: " + e.Message); }
+    }
+
+    static async Task<((string Ext, byte[] Raw)? Shot, string Why)> FetchGbThumb(JsonElement profile)
+    {
+        try
+        {
+            if (!profile.TryGetProperty("_aPreviewMedia", out var pm) ||
+                !pm.TryGetProperty("_aImages", out var imgs) ||
+                imgs.ValueKind != JsonValueKind.Array || imgs.GetArrayLength() == 0)
+                return (null, "the submission has no preview image");
+
+            var im = imgs[0];
+            static string? S(JsonElement e, string k) =>
+                e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) &&
+                v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            var baseUrl = S(im, "_sBaseUrl");
+            var file = S(im, "_sFile220") ?? S(im, "_sFile100") ?? S(im, "_sFile");
+            if (baseUrl is null || file is null) return (null, "the preview image has no address");
+
+            var req = new HttpRequestMessage(HttpMethod.Get, baseUrl.TrimEnd('/') + "/" + file);
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+            using var resp = await Http.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+            var raw = await resp.Content.ReadAsByteArrayAsync();
+            if (raw.Length == 0) return (null, "the preview image was empty");
+            var ext = Path.GetExtension(file).ToLowerInvariant();
+            return ((ThumbExt.Contains(ext) ? ext : ".jpg", raw), "");
+        }
+        catch (Exception e) { return (null, "the preview image did not download: " + e.Message); }
+    }
+    public object get_mod_console(string? filename) => new { ok = true, has = false, enabled = false, text = "" };
+    public object set_mod_console(string? filename, string? text, bool enabled = false) => new { ok = true };
+    public object delete_mod_bake(string? filename) => new { ok = true };
+    public object bake_mod(string? filename) => new { ok = false, error = "pre-baking is not needed in this launcher: mods are compiled once and cached automatically" };
+
+    // ── launch: compile, deliver, then hand off to the hook worker ──────────────────────────
+    public async Task<object> launch(string? gamePath, string[]? modPaths, string? installHash, JsonNode? shader)
+    {
+        try
+        {
+            if (!IsGame(gamePath)) return Fail("that folder has no ninja.exe in it");
+
+            // ⚠ A RUNNING GAME HOLDS THE LEVEL ARCHIVES OPEN. Rewriting them then fails with
+            // "Access to the path is denied", once per archive, which says nothing about the real
+            // cause. The game is never killed here — it is the player's window, and closing it is
+            // their call; this just refuses early and says what to do.
+            var running = RunningFromModdedGame();
+            if (running.Count > 0)
+                return Fail($"Mini Ninjas is already running ({running.Count} window(s)) and is holding " +
+                            "the level files open. Close the game, then press Launch again.");
+
+            Host?.Status("Reading the game's levels…");
+            var inv = ArchiveInventory.Scan(gamePath!);
+            var cache = new CompileCache(CacheDir, new ModCompiler());
+
+            var compiled = new List<ModOverrides>();
+            int liveTextureMods = 0;
+            foreach (var mp in modPaths ?? [])
+            {
+                if (!File.Exists(mp)) continue;
+
+                // ⚠ A TEXMOD PACK NEVER GOES THROUGH THE INSTALL PIPELINE. It patches no game
+                // file at all — it is injected live into the running game by the overlay — and a
+                // bare .tpf is XOR-obfuscated rather than a zip, so ModPackage.Open THROWS on it
+                // and took the whole launch down with it. That is why enabling one .tpf alongside
+                // a zip appeared to work (that zip really is a zip) and adding a second broke
+                // launching entirely. The enabled set reaches the overlay through
+                // overlay_tpf.txt instead; see WriteTpfList.
+                if (IsTpf(mp)) { liveTextureMods++; continue; }
+
+                using var pkg = ModPackage.Open(mp);
+                Host?.Status($"Preparing {pkg.Id}…");
+                compiled.Add(await Task.Run(() => cache.Get(pkg, inv)));
+            }
+            if (liveTextureMods > 0)
+                Host?.Status($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
+
+            Host?.Status("Working out what changed…");
+            var composed = Composer.Compose(compiled);
+            foreach (var c in composed.Conflicts)
+                Host?.Status($"note: {c.WinnerMod} overrides {c.LosesMod} on {c.Key}");
+
+            // ⚠ the game copy is mirrored from the install, as before, so the player's own
+            // installation is never modded in place
+            Host?.Status("Updating the game files…");
+            var state = DeliveryState.Load(StatePath);
+            var (copied, invalidated) = await Task.Run(() => GameMirror.Sync(gamePath!, ModdedGame, state));
+            if (invalidated > 0)
+                Host?.Status($"{invalidated} file(s) were refreshed from the game and will be re-patched.");
+            var deliverer = new FileDeliverer(gamePath!, ModdedGame);
+            var plan = await Task.Run(() => deliverer.Apply(composed, state, s => Host?.Status(s)));
+            state.Save(StatePath);
+            Host?.Status(plan.Touches == 0 ? "Already up to date." : $"Updated {plan.Touches} file(s).");
+
+            // ⚠ THE MENU IS REBUILT EVERY LAUNCH, INCLUDING WHEN NOTHING IS ENABLED. The levels
+            // are delivered as files, but reaching them needs a button in the game's own menu - and
+            // a menu left patched from an earlier run lists levels no enabled mod provides. It is
+            // always rebuilt from the pristine copy, so "no level mods enabled" restores the
+            // shipped menu rather than leaving a stale one.
+            // ⚠ ONE SWITCH PER BUTTON. They are separate features that happen to share a file,
+            // and the Servers one defaults ON the way the levels one does.
+            var sh = LoadConfig()["shader"] as JsonObject;
+            bool Switch(string key) => sh?[key] is not JsonValue v
+                                       || !v.TryGetValue<bool>(out var b) || b;
+            var menuNote = CustomLevelsMenu.Apply(
+                ModdedGame,
+                Switch("enable_custom_levels_menu"),
+                (modPaths ?? []).Where(File.Exists),
+                Switch("enable_servers_menu"));
+            if (menuNote.Length > 0) Host?.Status(menuNote);
+
+            Host?.Status("Starting the game…");
+            StartGame();
+            Host?.CallJs("window.__launchEnable && window.__launchEnable()");
+            return new { ok = true };
+        }
+        catch (NotPortedException e) { return Fail(e.Message); }
+        catch (Exception e) { return Fail(Explain(e)); }
+    }
+
+    /// <summary>
+    /// Game processes running out of our own ModdedGame copy. Matched by PATH, not by name: the
+    /// player may well have the retail game open from Steam at the same time, and that one is none
+    /// of our business.
+    /// </summary>
+    static List<Process> RunningFromModdedGame()
+    {
+        var outp = new List<Process>();
+        foreach (var p in Process.GetProcessesByName("ninja"))
+        {
+            try
+            {
+                var path = p.MainModule?.FileName;
+                if (path is not null &&
+                    path.StartsWith(ModdedGame, StringComparison.OrdinalIgnoreCase)) outp.Add(p);
+            }
+            catch { /* a process we cannot inspect is not ours to worry about */ }
+        }
+        return outp;
+    }
+
+    /// <summary>Flatten an aggregate into something a person can act on.</summary>
+    static string Explain(Exception e)
+    {
+        if (e is AggregateException agg)
+        {
+            var msgs = agg.InnerExceptions.Select(x => x.Message).Distinct().Take(3).ToList();
+            var more = agg.InnerExceptions.Count - msgs.Count;
+            return string.Join("; ", msgs) + (more > 0 ? $" (+{more} more)" : "");
+        }
+        return e.Message;
+    }
+
+    object Fail(string msg)
+    {
+        Host?.Status(msg);
+        Host?.CallJs("window.__launchEnable && window.__launchEnable()");
+        return new { ok = false, error = msg };
+    }
+
+    /// <summary>
+    /// ⚠ The Frida runtime worker stays in Python on purpose — runtime_hooks.py and the 17k-line
+    /// dev_console.js are the live reverse-engineering instrument, and freezing them into a
+    /// compiled DLL would mean rebuilding to change a hook. It is launched as a subprocess, the
+    /// same way the session server's CopyLauncher does it.
+    /// </summary>
+    /// <summary>
+    /// Start the game through the Python hook worker.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ --fast-input IS NOT OPTIONAL. Without it the window takes about forty seconds while
+    /// DirectInput asks every HID device its name, and it looks exactly like the game never
+    /// started. It is a flag for the WORKER, not for ninja.exe, so starting the game directly
+    /// cannot supply it — which is why a bare fallback is a last resort that says so.
+    /// <para>
+    /// ⚠ The worker is found by PATH, never by name: this launcher has the same filename as the
+    /// Python one, so an "is it me?" check that compares names excludes the real worker and
+    /// silently falls through to the bare path.
+    /// </para>
+    /// </remarks>
+    /// <summary>
+    /// The Features tab, turned into hook-worker flags.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE TOGGLES DID NOTHING BEFORE THIS. `--run-hooks` strips its own flag and hands the rest
+    /// of argv straight to runtime_hooks.py, and this launcher was passing a hardcoded string — so
+    /// every switch on the Features tab wrote itself into config.json and was then thrown away.
+    /// The mapping is the one the Python launcher uses, kept in step with it.
+    /// </remarks>
+    /// <summary>
+    /// Tell the overlay which .tpf texture mods are switched on.
+    /// </summary>
+    /// <remarks>
+    /// A plain list of paths beside the game, rather than command-line arguments: the overlay is a
+    /// DLL injected into ninja.exe and never sees the launcher's argv, and the list can change
+    /// between launches without touching how the injector is invoked.
+    /// <para>
+    /// ⚠ WRITTEN EVERY LAUNCH, EVEN WHEN EMPTY. Otherwise disabling the last .tpf mod would leave
+    /// the previous run's list in place and the textures would still be replaced.
+    /// </para>
+    /// </remarks>
+    void WriteTpfList()
+    {
+        try
+        {
+            var enabled = (LoadConfig()["enabled_mods"] as JsonArray)?
+                .Select(n => n?.ToString() ?? "").Where(n => n.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                ?? [];
+            var paths = ModFiles().Where(p => IsTpf(p) && enabled.Contains(Path.GetFileName(p))).ToList();
+            Directory.CreateDirectory(ModdedGame);
+            File.WriteAllLines(Path.Combine(ModdedGame, "overlay_tpf.txt"), paths);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// What the Features tab turns into, now that there is nothing to send it to.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THIS USED TO BE COMMAND-LINE FLAGS FOR THE PYTHON WORKER, and the whole list has gone the
+    /// same way one at a time: --nohud, --c01-followers-display and --hiro-futo were only ever in
+    /// the worker (and a release never shipped it, so the switches did nothing and were taken out
+    /// of the interface); --fov moved into the overlay; --two-tables never existed at all and was
+    /// silently discarded by the worker's own argument parser. The last one standing was
+    /// --fast-input, and the overlay does that itself — unconditionally, because a 41-second
+    /// window is not a preference.
+    /// <para>
+    /// Kept as a diagnostic only, so `--dump` can still answer "what would this launch be", and
+    /// so the one toggle that remains in config.json has somewhere to be read and reported.
+    /// </para>
+    /// </remarks>
+    static string FeatureFlags()
+    {
+        var sh = LoadConfig()["shader"] as JsonObject ?? new JsonObject();
+        bool On(string key, bool dflt = false)
+        {
+            if (sh[key] is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+            return dflt;
+        }
+        var f = new List<string> { "overlay (C#, injected)" };
+        f.Add(On("fast_input", true) ? "fast-input (in the overlay)" : "fast-input OFF in config");
+        return string.Join(", ", f);
+    }
+
+    /// <summary>What a launch would consist of. Diagnostic, via --dump.</summary>
+    /// <summary>
+    /// Which display engine the launcher would use, and whether anything is missing.
+    /// </summary>
+    /// <remarks>
+    /// Exposed so the About page can state it and so `--dump engine` can answer it without opening
+    /// a window — the missing-engine case is precisely the one where no window appears.
+    /// </remarks>
+    /// <summary>
+    /// Which display engine a launch would use, when there is one.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE BACKEND MUST NOT KNOW WHAT EDGE IS. WebViewRuntime lives with the window that needs
+    /// it; a build whose interface needs no engine (Avalonia, and Linux) must not drag a WebView2
+    /// package in to answer a question about itself. So the window that HAS an engine installs
+    /// this at startup, and without one the honest answer is that none is needed.
+    /// </remarks>
+    public static Func<object>? EngineReport;
+
+    public object engine() => EngineReport?.Invoke()
+        ?? new { ok = true, source = "none", detail = "this interface needs no display engine" };
+
+    public object hook_flags() => new { ok = true, flags = FeatureFlags() };
+
+    // ── In-game achievement popup ─────────────────────────────────────────────────────────────
+    // Done entirely here: the watcher reads the running game's memory from outside, and the toast
+    // is one of our own windows drawn over it. No injection, no hook worker, and because we draw
+    // it ourselves it can show the real artwork — which an in-game text overlay never could.
+    AchievementWatcher? _achvWatch;
+
+    /// <summary>On unless she has turned it off — an absent key means "never touched".</summary>
+    static bool AchvPopupOn() =>
+        (LoadConfig()["shader"] as JsonObject)?["enable_achievement_popup"] is not JsonValue v
+        || !v.TryGetValue<bool>(out var b) || b;
+
+    public void StartAchievementWatch()
+    {
+        if (!AchvPopupOn()) { StopAchievementWatch(); return; }
+        if (_achvWatch is not null) return;
+        // the overlay inside the game reads this file and draws the popup
+        _achvWatch = new AchievementWatcher(Path.Combine(ModdedGame, "overlay_popup.txt"));
+        _achvWatch.Unlocked += a =>
+        {
+            // ⚠ THE SOUND MUST NOT DEPEND ON THE LAUNCHER'S WINDOW. This began with
+            // `if (Host is null) return;`, which guards the TOAST (it needs a parent window) but
+            // was silently swallowing the sound as well. The in-game popup comes from the watcher's
+            // trigger file and does not go through here at all, so whenever Host was null the
+            // popup appeared with no sound - exactly the symptom. Only the toast needs Host.
+            bool inGame = RunningFromModdedGame().Count > 0;
+            if (inGame || Host is null)
+            {
+                // ⚠ with no window there is nobody to play it either; the overlay's own popup
+                // carries the sound in that case. Host is checked rather than assumed.
+                // the overlay draws the popup itself, so this is only the sound - and it has to
+                // come from the launcher, because MCI refuses the file inside the game process
+                Host?.PlayUnlockSound(AchvSoundFile(), AchvVolume());
+            }
+            else Host.Achievement(a, AchvIconUri(a.Enum), AchvSoundFile());
+        };
+        _achvWatch.Start();
+    }
+
+    public void StopAchievementWatch()
+    {
+        _achvWatch?.Dispose();
+        _achvWatch = null;
+    }
+
+    /// <summary>
+    /// How loud the unlock sound should be, 0-100.
+    /// </summary>
+    /// <remarks>
+    /// Read from <c>shader.achv_volume</c> so it can be changed without a rebuild. ⚠ It does NOT
+    /// yet follow the game's own volume slider: that value lives on ZDllSound
+    /// (<c>m_fMasterVolume</c> at +20424, from the prototype PDB) and the instance has not been
+    /// located in the retail build, nor is it in main.ini or identifiable in playerprofiles.bin
+    /// from the saves available. Until then this is an independent level.
+    /// </remarks>
+    static int AchvVolume()
+    {
+        var sh = LoadConfig()["shader"] as JsonObject;
+        if (sh?["achv_volume"] is JsonValue v && v.TryGetValue<int>(out var n)) return Math.Clamp(n, 0, 100);
+        return 70;
+    }
+
+    /// <summary>The unlock sound, if one has been dropped beside the launcher.</summary>
+    static string? AchvSoundFile()
+    {
+        // ⚠ tools/ IS WHERE A RELEASE PUTS IT. prototypes/ is a dev folder and is not part of
+        // the shipped launcher (the updater refuses to write there), so without tools/ in this list
+        // the unlock sound would work in the dev tree and be silently missing in every release.
+        foreach (var dir in new[] { AchvIconDir, AppDir, Path.Combine(AppDir, "tools"),
+                                    Path.Combine(AppDir, "prototypes") })
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (var f in Directory.EnumerateFiles(dir, "*.mp3")) return f;
+            foreach (var f in Directory.EnumerateFiles(dir, "*.wav")) return f;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The artwork for one achievement as a <c>data:</c> URI, or null when none was dropped in.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOT A DECODED IMAGE. This used to hand back a System.Drawing Image and cache it, which
+    /// tied the whole backend to Windows for the sake of one popup. The window decodes it with
+    /// whatever image type it draws with; AchvIcons already caches the encoding work.
+    /// </remarks>
+    public static string? AchvIconUri(string en) =>
+        AchvIcons(Achievements.Table()).GetValueOrDefault(en);
+
+    /// <summary>The artwork for one achievement, for the build-time preview.</summary>
+    public static string? PreviewIcon(string en) => AchvIconUri(en);
+
+    /// <summary>The unlock sound, for diagnostics.</summary>
+    public static string? PreviewSound() => AchvSoundFile();
+
+    /// <summary>Fire a popup now, so the look can be checked without earning anything.</summary>
+    public object achievement_test(int index = 1)
+    {
+        var table = Achievements.Table();
+        if (index < 0 || index >= table.Count) index = 1;
+        if (Host is null) return new { ok = false, error = "the launcher window is not ready yet" };
+        var a = table[index];
+        var uri = AchvIconUri(a.Enum);
+        Host.Achievement(a, uri, AchvSoundFile());
+        return new
+        {
+            ok = Host.LastAchievementError is null,
+            shown = a.Title,
+            icon = uri is not null,
+            sound = Host.AchievementSoundStatus,
+            watching = _achvWatch?.Status ?? "off",
+            error = Host.LastAchievementError,
+        };
+    }
+
+    /// <summary>
+    /// Start the game with the in-game overlay hooked in.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE GAME MUST BE SPAWNED SUSPENDED. The overlay patches ninja.exe's Direct3DCreate9
+    /// IMPORT, which only works if it is in place before the game calls it — injecting into an
+    /// already-running game is too late, the device exists and its creation can never be caught.
+    /// mninject is a separate 32-bit exe because a 64-bit process cannot inject this way: its
+    /// kernel32 is the 64-bit one, at a different base than the WOW64 kernel32 the game uses.
+    /// </remarks>
+    bool StartWithOverlay(string exe)
+    {
+        try
+        {
+            var inject = Path.Combine(AppDir, "tools", "mninject.exe");
+            var dll = Path.Combine(AppDir, "tools", "MiniNinjasOverlay.dll");
+            if (!File.Exists(inject) || !File.Exists(dll)) return false;
+            // ⚠ THE ACHIEVEMENT SETTING MUST NOT DECIDE WHETHER THE OVERLAY GOES IN. It used to
+            // `return false` here when popups were off, which silently took the in-game console AND
+            // the fast-input fix with it — and in a release, where there is no Python worker to fall
+            // back to, that means a plain start and a window that takes ~40 seconds to appear. One
+            // unticked checkbox, three unrelated things broken. Popups off now only means no sound
+            // and no watcher; everything else the overlay does still happens.
+            // "-nopopup" is the overlay's sentinel for "popups off"; see Entry.OverlayStart.
+            var snd = AchvPopupOn() ? AchvSoundFile() ?? "-" : "-nopopup";
+            var psi = new ProcessStartInfo(inject)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = ModdedGame,
+            };
+            foreach (var a in new[] { "--spawn", dll, snd, exe, "--resume-delay", "2500" })
+                psi.ArgumentList.Add(a);
+
+            // ⚠ ORDINARY PLAY IS FULLSCREEN AT THE GAME'S OWN RESOLUTION. The session server
+            // writes `Window` + `Resolution 1280 720` into main.ini so two copies can share the
+            // screen with their movies laid out correctly; a copy of that left behind would make
+            // this launch render 720p on a 1080p screen, which looks zoomed in. Stripping both
+            // lines here means a normal launch can never inherit it.
+            StripWindowMode(Path.Combine(ModdedGame, "main.ini"));
+            // ⚠ AND THE GAME'S OWN COPY, which is the one that actually decides. The game writes
+            // its display settings beside its saves, and a `Window` line there outlives the game
+            // folder entirely — one windowed session and every later launch is windowed, with
+            // nothing in the game folder to explain why.
+            foreach (var p2 in UserInis()) StripWindowMode(p2);
+
+            WriteTpfList();
+
+            // ⚠ NO PYTHON WORKER ANY MORE, AND THAT IS A REMOVAL, NOT AN OVERSIGHT. It used to be
+            // started here (attach-only) for two things, and the overlay now does both:
+            //   * the input fix — InputBlock.InstallFastInput does the HID name-lookup stub, so
+            //     the window comes up in ~3.6s instead of ~41s with nothing else running;
+            //   * the in-game Servers page — which this build deliberately does NOT have:
+            //     CustomLevelsMenu strips that button, so the worker's own menu writer was adding
+            //     a page back that the launcher then removed, and whichever ran last won.
+            // Sessions are reached from the console instead (`servers`, then `join 1`).
+            Process.Start(psi);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Start the game.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THERE IS NO PYTHON FALLBACK ANY MORE. This used to hand the whole launch to the Python
+    /// Frida worker when the overlay could not be injected, which meant the launcher silently
+    /// depended on a second app being present in a dev tree — exactly the kind of hidden
+    /// dependency nothing we ship may have. If the overlay is missing, the game still starts and
+    /// the person is told what they are missing and that it is worth reporting.
+    /// </remarks>
+    void StartGame()
+    {
+        var exe = Path.Combine(ModdedGame, "ninja.exe");
+        if (StartWithOverlay(exe)) return;
+
+        Host?.Status("The in-game overlay could not be started, so there is no console and no " +
+                     "input fix — the window may take ~40 seconds to appear. tools\\mninject.exe " +
+                     "and tools\\MiniNinjasOverlay.dll are what is missing; please report this.");
+        Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = ModdedGame });
+    }
+
+    // ── shell helpers ───────────────────────────────────────────────────────────────────────
+    public static void OpenExternal(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+    }
+    public object open_url(string? url) { if (!string.IsNullOrWhiteSpace(url)) OpenExternal(url!); return new { ok = true }; }
+    public object open_mods_folder()      => OpenFolder(ModsDir);
+    public object open_shaders_folder()   => OpenFolder(ShadersDir);
+    public object open_changelog_folder() => OpenFolder(ChangelogDir);
+    public object open_fix_tool()         => new { ok = false };
+    static object OpenFolder(string p) { Directory.CreateDirectory(p); OpenExternal(p); return new { ok = true }; }
+
+    /// <summary>
+    /// The release notes, newest first, parsed out of <c>changelog/*.md</c>.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE PAGE WANTS GROUPS AND ITEMS, NOT MARKDOWN. It renders `e.groups[].items[]` with a bold
+    /// lead and the rest as text; handing it a raw `body` string threw inside the renderer and the
+    /// Updates tab came out EMPTY, with no error anywhere - which is exactly how this looked.
+    /// The markdown is therefore parsed here, the same way the Python launcher parsed it, so the
+    /// notes written for one render in the other.
+    /// </remarks>
+    public object changelog()
+    {
+        var entries = new List<object>();
+        if (Directory.Exists(ChangelogDir))
+        {
+            var files = Directory.GetFiles(ChangelogDir, "*.md")
+                .Concat(Directory.GetFiles(ChangelogDir, "*.txt"))
+                .ToList();
+            var parsed = new List<(string Ver, object Entry)>();
+            foreach (var f in files)
+            {
+                try
+                {
+                    var groups = ParseChangelog(File.ReadAllText(f));
+                    if (groups.Count == 0) continue;
+                    var ver = Path.GetFileNameWithoutExtension(f);
+                    parsed.Add((ver, new { version = ver, groups }));
+                }
+                catch { }
+            }
+            // ⚠ SORT NUMERICALLY. By name, "1.9" sorts above "1.10" and the newest note is not at
+            // the top - the same trap the updater's own version_key exists to avoid.
+            entries.AddRange(parsed
+                .OrderByDescending(e => VerKey(e.Ver), Comparer<int[]>.Create(CompareParts))
+                .Select(e => e.Entry));
+        }
+        return new { ok = true, entries, dir = ChangelogDir };
+    }
+
+    static int[] VerKey(string v)
+    {
+        var parts = new List<int>();
+        foreach (var bit in (v ?? "").Split('.', '-', '_'))
+            parts.Add(int.TryParse(bit, out var n) ? n : 0);
+        return [.. parts];
+    }
+
+    static int CompareParts(int[]? a, int[]? b)
+    {
+        a ??= []; b ??= [];
+        for (int i = 0; i < Math.Max(a.Length, b.Length); i++)
+        {
+            int x = i < a.Length ? a[i] : 0, y = i < b.Length ? b[i] : 0;
+            if (x != y) return x.CompareTo(y);
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// <c>## Heading</c> starts a group; <c>- **lead** rest</c> is an item.
+    /// </summary>
+    /// <remarks>
+    /// A heading that is only digits and dots is skipped: a note beginning <c># 2.2</c> repeats the
+    /// version the filename already carries, and it would otherwise show as an empty group.
+    /// Bullets appearing before any heading still show, under a group with no name.
+    /// </remarks>
+    static List<object> ParseChangelog(string text)
+    {
+        var groups = new List<object>();
+        List<object>? items = null;
+
+        void StartGroup(string name)
+        {
+            items = [];
+            groups.Add(new { group = name, items });
+        }
+
+        foreach (var raw in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+
+            if (line.StartsWith('#'))
+            {
+                var name = line.TrimStart('#').Trim();
+                if (name.Length > 0 && !name.Replace(".", "").All(char.IsDigit)) StartGroup(name);
+                continue;
+            }
+
+            if (line[0] is not ('-' or '*')) continue;
+
+            var body = line[1..].Trim();
+            var lead = "";
+            if (body.StartsWith("**"))
+            {
+                int end = body.IndexOf("**", 2, StringComparison.Ordinal);
+                if (end > 0)
+                {
+                    lead = body[2..end].Trim();
+                    body = body[(end + 2)..].Trim();
+                }
+            }
+            if (items is null) StartGroup("");
+            items.Add(new { lead, text = body });
+        }
+        return groups;
+    }
+
+    // ── not ported yet: shaped so the page degrades instead of throwing ──────────────────────
+    // Each returns the fields the interface reads, with nothing in them. These are the remaining
+    // work, and they are listed in docs/launcher_speed.md.
+    /// <summary>
+    /// The shading presets, for the Shaders tab.
+    /// </summary>
+    /// <remarks>
+    /// Read from <c>globalUserSaveFile</c>'s <c>entity_presets</c>, which is where the in-game
+    /// shading panel saves them — so a preset made with the panel appears here on Refresh, and one
+    /// made by the Python console appears too.
+    /// <para>
+    /// ⚠ THIS IS NOT THE FULL shaders/ STORE. The Python launcher also keeps one zip per preset in
+    /// `shaders/` with preview images and GameBanana metadata; that is a separate feature and is
+    /// still unimplemented. The page copes: it reads values from `p.values ?? p`, and a preset with
+    /// no author or `gb` block simply shows no byline and counts as local.
+    /// </para>
+    /// </remarks>
+    public object shader_presets(bool force = false)
+    {
+        var presets = new JsonObject();
+        var names = new List<string>();
+        try
+        {
+            var save = UserSaveJson();
+            if (save?["entity_presets"] is JsonObject all)
+                foreach (var kv in all)
+                {
+                    if (kv.Value is not JsonObject vals) continue;
+                    var copy = new JsonObject();
+                    foreach (var v in vals)
+                        if (v.Value is JsonValue jv && jv.TryGetValue<double>(out var d))
+                            copy[v.Key] = d;
+                    // the page reads values from `p.values ?? p`, so wrapping lets the credit ride
+                    // alongside without the in-game panel ever seeing it
+                    var row = new JsonObject { ["values"] = copy };
+                    if (save["entity_preset_authors"] is JsonObject auth
+                        && auth[kv.Key] is JsonObject c)
+                    {
+                        row["author"] = (c["author"] as JsonValue)?.ToString() ?? "";
+                        row["modified_by"] = (c["modified_by"] as JsonValue)?.ToString() ?? "";
+                        var src = (c["source"] as JsonValue)?.ToString() ?? "";
+                        if (src.Length > 0) row["source"] = src;
+                    }
+                    presets[kv.Key] = row;
+                    names.Add(kv.Key);
+                }
+        }
+        catch { }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+
+        string? active = null;
+        try
+        {
+            if (UserSaveJson()?["entity_preset_active"] is JsonValue av &&
+                av.TryGetValue<string>(out var a) && a.Length > 0 && a != "null") active = a;
+        }
+        catch { }
+
+        return new
+        {
+            ok = true, presets, names, active,
+            me = (LoadConfig()["author_name"] as JsonValue)?.ToString() ?? "",
+        };
+    }
+
+    /// <summary>
+    /// The console's own save file, shared with the in-game overlay.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ READ IT FRESH EVERY TIME. The overlay writes it while the game runs, so a cached copy
+    /// would make Refresh show whatever was there when the launcher started — which is exactly the
+    /// "I saved a preset and it is not in the list" case.
+    /// </remarks>
+    static JsonObject? UserSaveJson()
+    {
+        try
+        {
+            var p = Path.Combine(AppDir, "globalUserSaveFile");
+            return File.Exists(p) ? JsonNode.Parse(File.ReadAllText(p)) as JsonObject : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Remove a preset from the shared save file.</summary>
+    public object delete_shader_preset(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return new { ok = false, error = "no preset named" };
+        try
+        {
+            var save = UserSaveJson() ?? [];
+            if (save["entity_presets"] is not JsonObject all || !all.ContainsKey(id))
+                return new { ok = false, error = $"no preset called \"{id}\"" };
+            all.Remove(id);
+            if (save["entity_preset_active"]?.ToString() == id) save["entity_preset_active"] = null;
+            SaveUserSaveJson(save);
+            return new { ok = true };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+    /// <summary>
+    /// Select a preset.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ IT APPLIES ON THE NEXT LAUNCH, not instantly. The overlay reads the active preset when it
+    /// starts; there is no channel for telling a running game to change it, so saying otherwise
+    /// would be a lie. Selecting it while the game runs still records the choice.
+    /// </remarks>
+    public object set_shader_preset(string? id)
+    {
+        try
+        {
+            var save = UserSaveJson() ?? [];
+            save["entity_preset_active"] = string.IsNullOrWhiteSpace(id) ? null : id;
+            if (!string.IsNullOrWhiteSpace(id)) save["shading_on"] = true;
+            SaveUserSaveJson(save);
+            return new { ok = true };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+    static void SaveUserSaveJson(JsonObject o)
+    {
+        var p = Path.Combine(AppDir, "globalUserSaveFile");
+        var tmp = p + ".tmp";
+        File.WriteAllText(tmp, o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(tmp, p, overwrite: true);
+    }
+    /// <summary>Which presets came from which GameBanana submission.</summary>
+    static Dictionary<int, List<string>> PresetsByGbId()
+    {
+        var outv = new Dictionary<int, List<string>>();
+        try
+        {
+            if (UserSaveJson()?["entity_preset_authors"] is not JsonObject auth) return outv;
+            if (UserSaveJson()?["entity_presets"] is not JsonObject all) return outv;
+            foreach (var kv in auth)
+            {
+                // ⚠ ONLY A PRESET THAT IS STILL THERE COUNTS. A credit left behind for a deleted
+                // preset would keep a row saying "In Shaders" with a Delete button that does
+                // nothing - the same trap the mod list guards against.
+                if (!all.ContainsKey(kv.Key)) continue;
+                if (kv.Value is not JsonObject c) continue;
+                if (c["gb_id"] is not JsonValue gv || !gv.TryGetValue<int>(out var gid) || gid <= 0) continue;
+                if (!outv.TryGetValue(gid, out var list)) outv[gid] = list = [];
+                list.Add(kv.Key);
+            }
+        }
+        catch { }
+        return outv;
+    }
+
+    /// <summary>Remove every preset that came from one GameBanana submission.</summary>
+    public object delete_gb_presets(int id = 0)
+    {
+        if (id <= 0) return new { ok = false, error = "no submission named", removed = Array.Empty<string>() };
+        var names = PresetsByGbId().GetValueOrDefault(id) ?? [];
+        if (names.Count == 0)
+            return new { ok = false, error = "none of those presets are here", removed = Array.Empty<string>() };
+        try
+        {
+            var save = UserSaveJson() ?? [];
+            var all = save["entity_presets"] as JsonObject;
+            var auth = save["entity_preset_authors"] as JsonObject;
+            var removed = new List<string>();
+            foreach (var n in names)
+            {
+                if (all?.Remove(n) == true) removed.Add(n);
+                auth?.Remove(n);
+                if (save["entity_preset_active"]?.ToString() == n) save["entity_preset_active"] = null;
+            }
+            SaveUserSaveJson(save);
+            return new { ok = true, removed = removed.ToArray() };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message, removed = Array.Empty<string>() }; }
+    }
+    public object preset_thumb(string? id) => new { ok = false };
+    public object set_preset_image(string? id) => NotYet("shader presets");
+    // ── Fixes: the byte patches are real; the DLL drops (OpenAL/DXVK) still are not ──────────
+    public object fix_status(string? id)
+    {
+        if (id is null || !Fixes.Defs.TryGetValue(id, out var fx))
+            return new { ok = true, kind = "dll", total = 0, on = 0, off = 0,
+                         installed = false, enabled = false, partial = false };
+        var dirs = Fixes.TargetDirs(LoadConfig()["game_path"]?.ToString(), ModdedGame);
+        var states = dirs.Select(d => Fixes.State(Path.Combine(d, fx.File), fx.Patches)).ToList();
+        int on = states.Count(x => x == "on");
+        int known = states.Count(x => x is not null);
+        return new
+        {
+            ok = true, kind = "patch", total = dirs.Count, on, off = known - on,
+            installed = known > 0,                       // patchable at all == "present"
+            enabled = on > 0 && on == dirs.Count,
+            partial = on > 0 && on != dirs.Count,
+        };
+    }
+
+    public object set_fix_enabled(string? id, bool on)
+    {
+        if (id is null || !Fixes.Defs.TryGetValue(id, out var fx)) return NotYet("that fix");
+        var dirs = Fixes.TargetDirs(LoadConfig()["game_path"]?.ToString(), ModdedGame);
+        if (dirs.Count == 0) return new { ok = false, error = "no ninja.exe found — set the game folder first" };
+        int changed = 0;
+        foreach (var d in dirs)
+        {
+            try { if (Fixes.Apply(Path.Combine(d, fx.File), fx.Patches, on)) changed++; }
+            catch (UnauthorizedAccessException) { return new { ok = false, error = "close the game first — ninja.exe is in use." }; }
+            catch (IOException) { return new { ok = false, error = "close the game first — ninja.exe is in use." }; }
+            catch (Exception e) { return new { ok = false, error = e.Message }; }
+        }
+        return new { ok = true, changed };
+    }
+
+    // a byte patch has nothing to download or delete; the UI only shows install/uninstall for DLLs
+    public object install_fix(string? id) =>
+        Fixes.Defs.ContainsKey(id ?? "") ? new { ok = true, changed = 0 } : NotYet("the Fixes tab");
+    public object uninstall_fix(string? id) =>
+        Fixes.Defs.ContainsKey(id ?? "") ? new { ok = true, changed = 0 } : NotYet("the Fixes tab");
+    // ── Achievements ──────────────────────────────────────────────────────────────────────────
+    // Read straight out of the player profile. The PC build never shipped a UI for these, but it
+    // kept the console table and the game still records it, so this reports real progress rather
+    // than a list the launcher keeps itself.
+    public object achievements(int slot = -1)
+    {
+        var (list, path, note, slots, chosen) = Achievements.Read(slot < 0 ? null : slot);
+        var icons = AchvIcons(list);
+        return new
+        {
+            ok = true,
+            note,
+            save = path,
+            icon_dir = AchvIconDir,
+            icons_found = icons.Count,
+            slot = chosen,
+            slots = slots.Select(s => new
+            {
+                s.Index, s.Name, s.Empty, s.Earned,
+                played = s.Played?.ToString("yyyy-MM-dd HH:mm"),
+            }).ToArray(),
+            earned = list.Count(a => a.Earned && a.Enum != "ePLATINUM"),
+            total = list.Count(a => a.Enum != "ePLATINUM"),
+            items = list.Select(a => new
+            {
+                a.Index, name = a.Enum, a.Title, a.Tier, a.Desc, a.Glyph, a.Earned, a.Have, a.Need,
+                icon = icons.GetValueOrDefault(a.Enum),
+            }).ToArray(),
+        };
+    }
+
+    /// <summary>
+    /// Real achievement artwork, if any has been dropped in, as data URIs keyed by enum name.
+    /// </summary>
+    /// <remarks>
+    /// The PC game ships NO achievement art — the console icons were hosted by Xbox Live and PSN,
+    /// and frontend.TEX holds only level props. So the tab draws its own badges, and this is the
+    /// override: any image in <c>achievements/</c> beside the exe is used instead, with no code
+    /// change. Keeping the files loose rather than bundling them is also what lets artwork we
+    /// cannot redistribute be added by whoever owns a copy of it.
+    /// <para>
+    /// Three names are accepted: the enum (<c>eOFFYOUGO.jpg</c>), the index (<c>01.jpg</c>), or
+    /// the achievement's TITLE — because that is what a browser calls a saved image, and making
+    /// someone rename 35 files by hand is the kind of friction that stops them bothering. Titles
+    /// are compared with case and punctuation stripped, so "Off You go", "Crash landing",
+    /// "Now You See Me ...." and "Stop! Futo Time!" all land without special casing.
+    /// </para>
+    /// </remarks>
+    // The artwork never changes between refreshes, but base64-encoding 35 files does show up once
+    // the tab starts polling. Cached against a cheap stamp of the folder so a re-read after the
+    // game saves costs nothing extra.
+    static (string Stamp, Dictionary<string, string> Map)? _iconCache;
+
+    static string AchvIconStamp()
+    {
+        if (!Directory.Exists(AchvIconDir)) return "-";
+        long n = 0, bytes = 0, newest = 0;
+        foreach (var f in Directory.EnumerateFiles(AchvIconDir))
+        {
+            var fi = new FileInfo(f);
+            n++; bytes += fi.Length;
+            newest = Math.Max(newest, fi.LastWriteTimeUtc.Ticks);
+        }
+        return $"{n}:{bytes}:{newest}";
+    }
+
+    static Dictionary<string, string> AchvIcons(List<Achv> list)
+    {
+        var stamp = AchvIconStamp();
+        if (_iconCache is { } c && c.Stamp == stamp) return c.Map;
+        var map = BuildAchvIcons(list);
+        _iconCache = (stamp, map);
+        return map;
+    }
+
+    static Dictionary<string, string> BuildAchvIcons(List<Achv> list)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!Directory.Exists(AchvIconDir)) return map;
+
+        var byIndex = list.ToDictionary(a => a.Index, a => a.Enum);
+        var byEnum = list.Select(a => a.Enum).ToHashSet(StringComparer.Ordinal);
+        var byTitle = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var a in list) byTitle[NormName(a.Title)] = a.Enum;
+        // spellings the tracker sites use that stripping punctuation alone will not reconcile
+        byTitle["silentninja"] = "eSILENTNINJA";
+        byTitle["silentassassinninja"] = "eSILENTNINJA";
+        byTitle["beatwithme"] = "eBEARWITHME";      // one tracker ships this typo
+        foreach (var who in new[] { "TORA", "SHUN", "SUZUME", "KUNOICHI" })
+            byTitle["freed" + who.ToLowerInvariant()] = "eFREED" + who;
+
+        foreach (var f in Directory.EnumerateFiles(AchvIconDir))
+        {
+            string? mime = Path.GetExtension(f).ToLowerInvariant() switch
+            {
+                ".png" => "image/png",
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".webp" => "image/webp",
+                ".gif" => "image/gif",
+                _ => null,
+            };
+            if (mime is null) continue;
+            var stem = Path.GetFileNameWithoutExtension(f);
+
+            string? key = null;
+            if (byEnum.Contains(stem)) key = stem;
+            else if (int.TryParse(stem, out var ix)) byIndex.TryGetValue(ix, out key);
+            else byTitle.TryGetValue(NormName(stem), out key);
+            // first match wins, so a file already named after the enum is never displaced
+            if (key is null || map.ContainsKey(key)) continue;
+            try { map[key] = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(f)); }
+            catch { }
+        }
+        return map;
+    }
+
+    /// <summary>Lowercase, letters and digits only — for comparing titles people typed or saved.</summary>
+    static string NormName(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s) if (char.IsAsciiLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Open the icon folder, writing a key first so the files can be matched up without guessing.
+    /// </summary>
+    /// <summary>
+    /// A cheap stamp of the save file, for the tab to poll while it is open.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately does NOT read or parse anything: the point is that the tab can ask "has
+    /// anything happened?" every couple of seconds without re-encoding 35 icons or re-scanning the
+    /// profile. The full read only happens when this changes.
+    /// </remarks>
+    public object achievements_sig()
+    {
+        var p = Achievements.ProfilePath();
+        if (p is null) return new { ok = true, sig = "" };
+        try
+        {
+            var fi = new FileInfo(p);
+            return new { ok = true, sig = $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}" };
+        }
+        catch { return new { ok = true, sig = "" }; }
+    }
+
+    public object open_achievement_icons()
+    {
+        Directory.CreateDirectory(AchvIconDir);
+        try
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("Achievement artwork for the launcher's Achievements tab.");
+            sb.AppendLine();
+            sb.AppendLine("The PC game ships none of its own — the console icons were hosted by");
+            sb.AppendLine("Xbox Live and PSN, so they are not in the game data. Drop images in here");
+            sb.AppendLine("and the tab uses them instead of the badges it draws.");
+            sb.AppendLine();
+            sb.AppendLine("Name each file after the achievement, or just after its number below.");
+            sb.AppendLine("png / jpg / webp / gif all work. 64x64 is the native size; anything");
+            sb.AppendLine("square is fine. Restart the launcher, or press Refresh, to pick them up.");
+            sb.AppendLine();
+            sb.AppendLine("    e.g.  eOFFYOUGO.jpg     or     01.jpg");
+            sb.AppendLine();
+            sb.AppendLine("  #   file name              tier      title");
+            sb.AppendLine("  --  ---------------------  --------  -----------------------------");
+            foreach (var a in Achievements.Read().list)
+                sb.AppendLine($"  {a.Index:00}  {a.Enum,-21}  {a.Tier,-8}  {a.Title}");
+            File.WriteAllText(Path.Combine(AchvIconDir, "names.txt"), sb.ToString());
+        }
+        catch { }
+        OpenExternal(AchvIconDir);
+        return new { ok = true };
+    }
+
+    public object ssao_check() => new { ok = false };
+    public object ssao_set(bool on) => NotYet("the SSAO helper");
+    public object check_update() => new { ok = true, has = false };
+    public object update_capability() => new { ok = true, can = false };
+    public object update_available() => new { ok = true, has = false, latest = "", file = "", source = "" };
+    public object update_set_links(string? v = null, string? z = null, string? p = null) => NotYet("updates");
+    public object update_plan_url(string? url = null) => NotYet("updates");
+    public object update_plan_file() => NotYet("updates");
+    public object update_apply_file() => NotYet("updates");
+    public object self_update() => new { ok = true, has = false };
+    const int GameBananaGameId = 16519;              // gamebanana.com/games/16519 (Mini Ninjas)
+    const string GameBananaApi  = "https://gamebanana.com/apiv11";
+    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    /// <summary>
+    /// The Mini Ninjas submission feed from GameBanana's public API (no auth needed).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ The page reads <c>r.items</c>, not <c>r.mods</c> — returning the wrong key is why Browse
+    /// showed nothing at all rather than an error.
+    /// ⚠ "Tool" submissions are filtered out: the feed carries this project's own Mod Studio and
+    /// Mod Launcher listings, and this panel is for finding content to install, not for
+    /// rediscovering ourselves.
+    /// </remarks>
+    public async Task<object> gamebanana_list(bool force = false)
+    {
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get,
+                $"{GameBananaApi}/Game/{GameBananaGameId}/Subfeed");
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+            using var resp = await Http.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+
+            var root = doc.RootElement;
+            var records = root.ValueKind == JsonValueKind.Object &&
+                          root.TryGetProperty("_aRecords", out var r) ? r : root;
+
+            // ⚠ ONLY COUNT A LINK WHOSE FILE IS STILL THERE. A mod deleted from the folder by
+            // hand would otherwise keep showing as installed, with a Delete button that does
+            // nothing.
+            var installedById = new Dictionary<int, string>();
+            foreach (var kv in LoadGbLinks())
+                if (kv.Value.id > 0 && File.Exists(Path.Combine(ModsDir, kv.Key)))
+                    installedById[kv.Value.id] = kv.Key;
+
+            // the same question for a shading pack, which lives in the presets store instead
+            var presetsById = PresetsByGbId();
+            var items = new List<GbItem>();
+            foreach (var rec in records.EnumerateArray())
+            {
+                if (Str(rec, "_sModelName") != "Mod") continue;
+
+                string? thumb = null;
+                if (rec.TryGetProperty("_aPreviewMedia", out var pm) &&
+                    pm.TryGetProperty("_aImages", out var imgs) &&
+                    imgs.ValueKind == JsonValueKind.Array && imgs.GetArrayLength() > 0)
+                {
+                    var im = imgs[0];
+                    var fn = Str(im, "_sFile220") ?? Str(im, "_sFile100") ?? Str(im, "_sFile");
+                    var bu = Str(im, "_sBaseUrl");
+                    if (bu is not null && fn is not null) thumb = bu + "/" + fn;
+                }
+
+                int id = Num(rec, "_idRow") ?? 0;
+                items.Add(new GbItem
+                {
+                    id = id,
+                    name = Str(rec, "_sName"),
+                    category = (rec.TryGetProperty("_aRootCategory", out var c) ? Str(c, "_sName") : null) ?? "",
+                    author = rec.TryGetProperty("_aSubmitter", out var sub) ? Str(sub, "_sName") : null,
+                    author_url = rec.TryGetProperty("_aSubmitter", out var sub2) ? Str(sub2, "_sProfileUrl") : null,
+                    profile_url = Str(rec, "_sProfileUrl"),
+                    thumb = thumb,
+                    views = Num(rec, "_nViewCount"),
+                    version = Str(rec, "_sVersion"),
+                    has_files = rec.TryGetProperty("_bHasFiles", out var hf) && hf.ValueKind == JsonValueKind.True,
+                    date_added = Num(rec, "_tsDateAdded"),
+                    installed_filename = installedById.GetValueOrDefault(id),
+                    installed_presets = presetsById.GetValueOrDefault(id)?.ToArray() ?? [],
+                });
+            }
+            await EnrichGbStats(items);
+            return new { ok = true, items };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+
+        static string? Str(JsonElement e, string k) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) &&
+            v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static int? Num(JsonElement e, string k) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) &&
+            v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
+    }
+
+    // ── a GameBanana download that is a shading preset, not a mod ────────────────────────────
+
+    /// <summary>
+    /// Shading presets out of a downloaded .zip / .mnpreset / .json, or null if it is not one.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ A ZIP ONLY COUNTS WHEN IT NAMES THE PAYLOAD, or shape-checks it. A mod zip full of JSON
+    /// must never be mistaken for a preset pack, so `shader_presets.json` and `*.mnpreset` are
+    /// looked for first, then any other .json (except `mod.json`) that actually has the shape of
+    /// presets — an uploader who zips `mypreset.json` should not be silently ignored.
+    /// </remarks>
+    static JsonObject? PresetsFromBytes(byte[] raw)
+    {
+        try
+        {
+            if (raw.Length > 2 && raw[0] == 'P' && raw[1] == 'K')
+            {
+                using var ms = new MemoryStream(raw);
+                using var z = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+                // ⚠ preset.json IS THE ONE REAL DOWNLOADS USE. Checked against a live GameBanana
+                // preset ("Hidden Realism"): the zip holds preset.json + preview.png, with
+                // {name, values, author, modified_by, source} inside. shader_presets.json is the
+                // multi-preset file and .mnpreset the single-file export.
+                var named = z.Entries.Where(e =>
+                    Path.GetFileName(e.FullName).Equals("preset.json", StringComparison.OrdinalIgnoreCase)
+                    || Path.GetFileName(e.FullName).Equals("shader_presets.json", StringComparison.OrdinalIgnoreCase)
+                    || e.FullName.EndsWith(".mnpreset", StringComparison.OrdinalIgnoreCase)).ToList();
+                var rest = z.Entries.Where(e =>
+                    !named.Contains(e) && e.FullName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    && !Path.GetFileName(e.FullName).Equals("mod.json", StringComparison.OrdinalIgnoreCase));
+                foreach (var e in named.Concat(rest))
+                {
+                    try
+                    {
+                        using var st = e.Open();
+                        using var sr = new StreamReader(st);
+                        if (JsonNode.Parse(sr.ReadToEnd()) is JsonObject o && LooksLikePresets(o)) return o;
+                    }
+                    catch { }
+                }
+                return null;
+            }
+            return JsonNode.Parse(System.Text.Encoding.UTF8.GetString(raw)) is JsonObject j
+                   && LooksLikePresets(j) ? j : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Is this a presets payload?
+    /// </summary>
+    /// <remarks>
+    /// Three accepted shapes, as the Python launcher accepts: its own <c>{"presets": {...}}</c>
+    /// file, a single <c>.mnpreset</c>'s <c>{"values": {...}}</c>, or a bare
+    /// <c>{name: {numbers}}</c> map — which is how presets were stored before they had their own
+    /// file, and is what the in-game panel writes.
+    /// </remarks>
+    static bool LooksLikePresets(JsonObject o)
+    {
+        if (o["presets"] is JsonObject) return true;
+        if (o["values"] is JsonObject) return true;
+        if (o.Count == 0) return false;
+        foreach (var kv in o)
+        {
+            if (kv.Value is not JsonObject inner) return false;
+            foreach (var v in inner)
+                if (v.Value is not JsonValue jv || !jv.TryGetValue<double>(out _)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Merge downloaded presets into the shared save file.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NEVER OVERWRITE ONE OF THE USER'S OWN. A pack that happens to use a name they already
+    /// have is renamed rather than replacing their work, and the new name is reported so the page
+    /// can say so.
+    /// </remarks>
+    /// <param name="gbId">
+    /// The GameBanana submission these presets arrived in, or 0 when they came from a file.
+    /// </param>
+    /// <remarks>
+    /// ⚠ WITHOUT THE STAMP, BROWSE CAN NEVER KNOW A PACK WAS DOWNLOADED. A pack lands in the
+    /// presets store, not in mods/, so there is no file and no gamebanana_links entry to find it
+    /// by - and the row went on offering Install after every download.
+    /// </remarks>
+    static (List<string> Added, List<string[]> Renamed) ImportPresets(JsonObject payload, int gbId = 0)
+    {
+        var added = new List<string>();
+        var renamed = new List<string[]>();
+
+        // name -> values, plus name -> who made it
+        var incoming = new JsonObject();
+        var credits = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+
+        JsonObject CreditOf(JsonNode? src) => new()
+        {
+            ["author"] = (src?["author"] as JsonValue)?.ToString() ?? "",
+            ["modified_by"] = (src?["modified_by"] as JsonValue)?.ToString() ?? "",
+            ["source"] = (src?["source"] as JsonValue)?.ToString() ?? "",
+        };
+
+        if (payload["presets"] is JsonObject ps)
+        {
+            foreach (var kv in ps)
+            {
+                if (kv.Value is not JsonObject one) continue;
+                // each entry may itself be {values, author, ...} or a bare value map
+                var vals = one["values"] as JsonObject ?? one;
+                incoming[kv.Key] = vals.DeepClone();
+                credits[kv.Key] = CreditOf(one["values"] is null ? payload : one);
+            }
+        }
+        else if (payload["values"] is JsonObject vs)
+        {
+            // ⚠ A SINGLE PRESET CARRIES ITS OWN NAME. Calling it "Imported preset" would throw away
+            // what the author called it, and two downloads would then collide on that same name.
+            var nm = (payload["name"] as JsonValue)?.ToString();
+            if (string.IsNullOrWhiteSpace(nm)) nm = "Imported preset";
+            incoming[nm] = vs.DeepClone();
+            credits[nm] = CreditOf(payload);
+        }
+        else
+        {
+            foreach (var kv in payload)
+            {
+                if (kv.Value is not JsonObject one) continue;
+                incoming[kv.Key] = one.DeepClone();
+                credits[kv.Key] = CreditOf(null);
+            }
+        }
+
+        var save = UserSaveJson() ?? [];
+        if (save["entity_presets"] is not JsonObject all) { all = []; save["entity_presets"] = all; }
+        // ⚠ CREDIT LIVES IN ITS OWN MAP, NOT INSIDE THE PRESET. entity_presets must stay a flat
+        // {name: {constant: number}} map or the in-game panel cannot read it — it float-parses every
+        // member, and an "author" string there means the whole preset is skipped. The JS console
+        // kept authors as a separate map for the same reason.
+        if (save["entity_preset_authors"] is not JsonObject auth) { auth = []; save["entity_preset_authors"] = auth; }
+
+        foreach (var kv in incoming)
+        {
+            if (kv.Value is not JsonObject vals) continue;
+            var name = kv.Key;
+            if (all.ContainsKey(name))
+            {
+                int n = 2;
+                while (all.ContainsKey($"{kv.Key} ({n})")) n++;
+                name = $"{kv.Key} ({n})";
+                renamed.Add([kv.Key, name]);
+            }
+            all[name] = vals.DeepClone();
+            var credit = credits.TryGetValue(kv.Key, out var c) ? c.DeepClone().AsObject() : [];
+            if (gbId > 0) credit["gb_id"] = gbId;
+            auth[name] = credit;
+            added.Add(name);
+        }
+        if (added.Count > 0) SaveUserSaveJson(save);
+        return (added, renamed);
+    }
+
+    /// <summary>
+    /// Download a GameBanana submission's mod file straight into the mods folder.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE PER-MOD ProfilePage IS WHERE THE REAL FILES ARE. Its <c>_aFiles</c> entries carry
+    /// direct <c>gamebanana.com/dl/&lt;id&gt;</c> URLs. The mod-level download URL is a chooser page
+    /// that returns HTML, not bytes, so downloading that writes a web page into mods/.
+    /// <para>
+    /// Both <c>.zip</c> and <c>.tpf</c> are accepted: a Texmod texture pack is a mod this launcher
+    /// can now use directly, and those are commonly uploaded bare rather than zipped.
+    /// </para>
+    /// <para>
+    /// ⚠ A COLLIDING NAME IS NOT OVERWRITTEN. Two submissions called <c>skin.zip</c> are a real
+    /// thing, and silently replacing a mod the user already had would lose it - the id is appended
+    /// instead.
+    /// </para>
+    /// </remarks>
+    /// <summary>
+    /// Fill in each mod's like count and its author's subscriber count.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NEITHER IS IN THE SUBFEED - verified against the live API, whose records carry
+    /// <c>_nViewCount</c> and nothing else countable. They exist only on the per-mod ProfilePage,
+    /// so this is one extra request per mod, run concurrently because they are independent and
+    /// purely I/O-bound.
+    /// <para>
+    /// ⚠ BEST-EFFORT, NEVER FATAL. A mod whose fetch fails or times out simply keeps nulls, and the
+    /// page already omits a stat that is null - losing "♥ 12" is not worth failing the whole Browse
+    /// listing over.
+    /// </para>
+    /// </remarks>
+    static async Task EnrichGbStats(List<GbItem> items)
+    {
+        if (items.Count == 0) return;
+        using var gate = new SemaphoreSlim(6);
+
+        async Task One(GbItem it)
+        {
+            await gate.WaitAsync();
+            try
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, $"{GameBananaApi}/Mod/{it.id}/ProfilePage");
+                req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+                using var resp = await Http.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) return;
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var r = doc.RootElement;
+                if (r.TryGetProperty("_nLikeCount", out var lk) && lk.TryGetInt32(out var likes))
+                    it.likes = likes;
+                if (r.TryGetProperty("_aSubmitter", out var sub) &&
+                    sub.ValueKind == JsonValueKind.Object &&
+                    sub.TryGetProperty("_nSubscriberCount", out var sc) && sc.TryGetInt32(out var subs))
+                    it.submitter_subscribers = subs;
+            }
+            catch { }
+            finally { gate.Release(); }
+        }
+
+        await Task.WhenAll(items.Select(One));
+    }
+
+    /// <summary>
+    /// One row of the Browse list.
+    /// </summary>
+    /// <remarks>
+    /// A named class rather than an anonymous object because <see cref="EnrichGbStats"/> fills two
+    /// of its fields in afterwards, which an anonymous type's read-only properties cannot do.
+    /// </remarks>
+    sealed class GbItem
+    {
+        public int id { get; set; }
+        public string? name { get; set; }
+        public string category { get; set; } = "";
+        public string? author { get; set; }
+        public string? author_url { get; set; }
+        public string? profile_url { get; set; }
+        public string? thumb { get; set; }
+        public int? views { get; set; }
+        public string? version { get; set; }
+        public bool has_files { get; set; }
+        public int? date_added { get; set; }
+        public string? installed_filename { get; set; }
+        public string[] installed_presets { get; set; } = [];
+        public int? likes { get; set; }
+        public int? submitter_subscribers { get; set; }
+    }
+
+    public async Task<object> gamebanana_install(string? id)
+    {
+        if (!int.TryParse(id, out var modId) || modId <= 0)
+            return new { ok = false, error = "bad mod id" };
+
+        JsonDocument doc;
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, $"{GameBananaApi}/Mod/{modId}/ProfilePage");
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+            using var resp = await Http.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+            doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            string? profile = root.TryGetProperty("_sProfileUrl", out var pu) && pu.ValueKind == JsonValueKind.String
+                ? pu.GetString() : null;
+
+            // _aFiles is usually an array, but the API also returns it keyed by file id
+            var files = new List<JsonElement>();
+            if (root.TryGetProperty("_aFiles", out var af))
+            {
+                if (af.ValueKind == JsonValueKind.Array) files.AddRange(af.EnumerateArray());
+                else if (af.ValueKind == JsonValueKind.Object)
+                    foreach (var pr in af.EnumerateObject()) files.Add(pr.Value);
+            }
+
+            static string? S(JsonElement e, string k) =>
+                e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) &&
+                v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            var pick = files.FirstOrDefault(f =>
+            {
+                var n = (S(f, "_sFile") ?? "").ToLowerInvariant();
+                return n.EndsWith(".zip") || n.EndsWith(".tpf");
+            });
+
+            if (pick.ValueKind != JsonValueKind.Object || S(pick, "_sDownloadUrl") is null)
+                return new
+                {
+                    ok = false,
+                    error = "no .zip or .tpf on this mod — open its GameBanana page to download manually",
+                    profile_url = profile,
+                };
+
+            byte[] raw;
+            try
+            {
+                var dreq = new HttpRequestMessage(HttpMethod.Get, S(pick, "_sDownloadUrl"));
+                dreq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+                using var dresp = await Http.SendAsync(dreq);
+                dresp.EnsureSuccessStatusCode();
+                raw = await dresp.Content.ReadAsByteArrayAsync();
+            }
+            catch (Exception e) { return new { ok = false, error = "download failed: " + e.Message }; }
+
+            if (raw.Length == 0) return new { ok = false, error = "the download was empty" };
+
+            // ⚠ A PRESET PACK IS NOT A MOD. It has nothing to install into the game, so dropping it
+            // in mods/ leaves a file that can never be enabled and the presets never appear. The
+            // page already handles kind="presets" and sends the user to the Shaders tab.
+            var pack = PresetsFromBytes(raw);
+            if (pack is not null)
+            {
+                var (added, renamed) = ImportPresets(pack, modId);
+                return new
+                {
+                    ok = true,
+                    kind = "presets",
+                    added,
+                    renamed,
+                    name = root.TryGetProperty("_sName", out var pn) && pn.ValueKind == JsonValueKind.String
+                        ? pn.GetString() ?? "" : "",
+                    author = root.TryGetProperty("_aSubmitter", out var pa) ? S(pa, "_sName") ?? "" : "",
+                };
+            }
+
+            // ⚠ TAKE ONLY THE FILE NAME. This string comes from the internet, and a name carrying
+            // a path would otherwise write outside the mods folder.
+            var safe = Path.GetFileName(S(pick, "_sFile") ?? $"gb{modId}.zip");
+            foreach (var bad in Path.GetInvalidFileNameChars()) safe = safe.Replace(bad, '_');
+            if (safe.Length == 0) safe = $"gb{modId}.zip";
+
+            try
+            {
+                Directory.CreateDirectory(ModsDir);
+                var dest = Path.Combine(ModsDir, safe);
+                if (File.Exists(dest))
+                {
+                    var stem = Path.GetFileNameWithoutExtension(safe);
+                    var ext = Path.GetExtension(safe);
+                    safe = $"{stem}_gb{modId}{ext}";
+                    dest = Path.Combine(ModsDir, safe);
+                }
+                await File.WriteAllBytesAsync(dest, raw);
+
+                // ── keep the submission's own thumbnail with the mod ────────────────────────
+                //
+                // The Mods tab shows it beside the mod's name. Storing it inside the zip now means
+                // the list never waits on the network to draw itself.
+                if (dest.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                    (await FetchGbThumb(root)).Shot is { } shot)
+                {
+                    try
+                    {
+                        using var zw = ZipFile.Open(dest, ZipArchiveMode.Update);
+                        if (ThumbEntry(zw) is null)
+                        {
+                            var e = zw.CreateEntry(GbThumbPrefix + shot.Ext);
+                            using var st = e.Open();
+                            st.Write(shot.Raw, 0, shot.Raw.Length);
+                        }
+                    }
+                    catch { }   // a missing picture is not a failed install
+                }
+
+                // remember where it came from, so Browse can show it as installed and the Mods tab
+                // can credit the author
+                var links = LoadGbLinks();
+                links[safe] = new GbLink
+                {
+                    id = modId,
+                    profile_url = profile ?? "",
+                    name = root.TryGetProperty("_sName", out var nm) && nm.ValueKind == JsonValueKind.String
+                        ? nm.GetString() ?? "" : "",
+                    author = root.TryGetProperty("_aSubmitter", out var sb) ? S(sb, "_sName") ?? "" : "",
+                    submitter_url = root.TryGetProperty("_aSubmitter", out var sb2) ? S(sb2, "_sProfileUrl") ?? "" : "",
+                };
+                SaveGbLinks(links);
+
+                return new { ok = true, filename = safe };
+            }
+            catch (Exception e) { return new { ok = false, error = e.Message }; }
+        }
+    }
+
+    /// <summary>
+    /// Rebuild the game menu from the pristine copy and say what it did. Diagnostic, via --dump.
+    /// </summary>
+    /// <remarks>
+    /// The menu is normally rebuilt as part of a launch, which also compiles mods and starts the
+    /// game - far too much to run to answer "is the Servers button in the menu". This does the
+    /// menu and nothing else.
+    /// </remarks>
+    public object menu_check()
+    {
+        try
+        {
+            // ⚠ WITH THE MODS THAT ARE ACTUALLY ON. Passing an empty list rebuilds the menu as if
+            // nothing were enabled, which REMOVES the Custom levels button from the game — a
+            // diagnostic must not change what it is looking at.
+            var on = (LoadConfig()["enabled_mods"] as JsonArray)?
+                     .Select(m => Path.Combine(ModsDir, m?.ToString() ?? ""))
+                     .Where(File.Exists) ?? [];
+            var shc = LoadConfig()["shader"] as JsonObject;
+            bool On(string key) => shc?[key] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;
+            var note = CustomLevelsMenu.Apply(ModdedGame, On("enable_custom_levels_menu"), on,
+                                              On("enable_servers_menu"));
+            var zip = Path.Combine(ModdedGame, "Scenes", "frontend.zip");
+            string xml = "";
+            using (var z = ZipFile.OpenRead(zip))
+            {
+                var e = z.GetEntry("menu/frontend.xml");
+                if (e is not null) { using var r = new StreamReader(e.Open()); xml = r.ReadToEnd(); }
+            }
+            var lines = xml.Replace("\r\n", "\n").Split('\n')
+                .Where(l => l.Contains("CustomLevelsMenu") || l.Contains("MP_Servers"))
+                .Select(l => l.Trim()).ToArray();
+            return new { ok = true, note, entries = lines };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+    public object launch_texture_browser() => NotYet("the texture browser");
+
+    object NotYet(string what)
+    {
+        var msg = $"{what} is not in the C# launcher yet — the Python launcher still has it";
+        Host?.Status(msg);
+        return new { ok = false, error = msg };
+    }
+}

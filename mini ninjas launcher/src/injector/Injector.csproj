@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    ⚠ THIS MUST BE 32-BIT, like the game. A 64-bit process cannot inject by the usual route: its
+    own kernel32 is the 64-bit one, at a different base from the WOW64 kernel32 the game uses, so
+    the LoadLibraryW address it would pass to CreateRemoteThread points at nothing in the target.
+    Being x86 ourselves means our kernel32 IS the target's, and the address is simply correct.
+    The alternative — parsing the target's export table out of its own memory — is far more code
+    for the same answer.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>mninject</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+</Project>

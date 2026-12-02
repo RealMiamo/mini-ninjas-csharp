@@ -1,0 +1,217 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="MiniNinjas.Ava.MainWindow"
+        Title="Mini Ninjas Magic Mod Launcher"
+        Width="916" Height="580"
+        MinWidth="760" MinHeight="470"
+        Background="#000000"
+        FontFamily="Segoe UI"
+        WindowStartupLocation="CenterScreen"
+        RequestedThemeVariant="Dark">
+
+  <!--
+    ⚠ EVERY NUMBER HERE IS LIFTED FROM ui/index.html, not invented. This window is meant to BE that
+    interface, so the colours are its rgba() values written as #AARRGGBB:
+      rgba(0,0,0,.18)        -> #2E000000   panels, tabs
+      rgba(0,0,0,.28)        -> #47000000   the top bar
+      rgba(255,255,255,.07)  -> #12FFFFFF   borders
+      rgba(255,255,255,.4)   -> #66FFFFFF   tab text, section headers
+      rgba(255,255,255,.88)  -> #E0FFFFFF   a mod's name
+      rgba(255,255,255,.35)  -> #59FFFFFF   a mod's description
+      #276b0d                              Launch, in Georgia, as the page has it
+  -->
+
+  <Window.Styles>
+    <Style Selector="Button.tab">
+      <Setter Property="Background" Value="#2E000000"/>
+      <Setter Property="BorderBrush" Value="#12FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#66FFFFFF"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="18,6"/>
+      <Setter Property="Margin" Value="0,0,4,0"/>
+    </Style>
+    <Style Selector="Button.tab /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Button.tab:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#14FFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#BFFFFFFF"/>
+    </Style>
+    <Style Selector="Button.tab.active">
+      <Setter Property="Background" Value="#1AFFFFFF"/>
+      <Setter Property="BorderBrush" Value="#2EFFFFFF"/>
+      <Setter Property="Foreground" Value="#FFFFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.pill">
+      <Setter Property="Background" Value="#0DFFFFFF"/>
+      <Setter Property="BorderBrush" Value="#17FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="20"/>
+      <Setter Property="Foreground" Value="#80FFFFFF"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="Padding" Value="12,4"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+    </Style>
+    <Style Selector="Button.pill /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Button.pill:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1CFFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#CCFFFFFF"/>
+    </Style>
+    <Style Selector="Button.pill.on">
+      <Setter Property="Background" Value="#26FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#38FFFFFF"/>
+      <Setter Property="Foreground" Value="#FFFFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.link">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="#4DFFFFFF"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Padding" Value="6,2"/>
+    </Style>
+    <Style Selector="Button.link /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Button.link:pointerover /template/ ContentPresenter">
+      <Setter Property="TextBlock.Foreground" Value="#B3FFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.gear">
+      <Setter Property="Background" Value="#12FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#21FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="5"/>
+      <Setter Property="Foreground" Value="#A6FFFFFF"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Padding" Value="14,6"/>
+    </Style>
+    <Style Selector="Button.gear:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#26FFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#FFFFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.launch">
+      <Setter Property="Background" Value="#276B0D"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="CornerRadius" Value="5"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontFamily" Value="Georgia, serif"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="28,9"/>
+    </Style>
+    <Style Selector="Button.launch /template/ ContentPresenter">
+      <Setter Property="Background" Value="#276B0D"/>
+    </Style>
+    <Style Selector="Button.launch:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1A4D08"/>
+    </Style>
+    <Style Selector="Button.launch:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="#12FFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#33FFFFFF"/>
+    </Style>
+
+    <!-- a panel: the shared card every tab sits in -->
+    <Style Selector="Border.panel">
+      <Setter Property="Background" Value="#2E000000"/>
+      <Setter Property="BorderBrush" Value="#12FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="ClipToBounds" Value="True"/>
+    </Style>
+    <!-- .mhdr: the uppercase strip at the top of a panel -->
+    <Style Selector="TextBlock.mhdr">
+      <Setter Property="Foreground" Value="#66FFFFFF"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="LetterSpacing" Value="0.88"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="TextBlock.mname">
+      <Setter Property="Foreground" Value="#E0FFFFFF"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="TextBlock.mdesc">
+      <Setter Property="Foreground" Value="#59FFFFFF"/>
+      <Setter Property="FontSize" Value="11"/>
+    </Style>
+    <!-- .srow-name / .srow-desc: a Features row's title and the paragraph under it -->
+    <Style Selector="TextBlock.srow-name">
+      <Setter Property="Foreground" Value="#E0FFFFFF"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="TextBlock.srow-desc">
+      <Setter Property="Foreground" Value="#66FFFFFF"/>
+      <Setter Property="FontSize" Value="11"/>
+    </Style>
+
+    <Style Selector="TextBlock.dim">
+      <Setter Property="Foreground" Value="#59FFFFFF"/>
+      <Setter Property="FontSize" Value="11"/>
+    </Style>
+  </Window.Styles>
+
+  <Panel>
+    <!-- the wallpaper, blurred and scaled as the page does it -->
+    <Image x:Name="Wallpaper" Stretch="UniformToFill" RenderTransformOrigin="50%,50%">
+      <Image.RenderTransform>
+        <ScaleTransform ScaleX="1.25" ScaleY="1.25"/>
+      </Image.RenderTransform>
+      <Image.Effect>
+        <BlurEffect Radius="72"/>
+      </Image.Effect>
+    </Image>
+    <Panel x:Name="Dim" Background="#A6000000"/>
+
+    <DockPanel>
+      <!-- ── top bar ── -->
+      <Border DockPanel.Dock="Top" Background="#47000000" BorderBrush="#12FFFFFF"
+              BorderThickness="0,0,0,1" Padding="18,10">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+          <Image x:Name="Logo" Grid.Column="0" Height="54" HorizontalAlignment="Left"/>
+          <TextBlock Grid.Column="2" x:Name="WhoAmI" Text="" Foreground="#6BFFFFFF" FontSize="12"
+                     VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
+          <Button Grid.Column="3" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="14,0,0,0"/>
+        </Grid>
+      </Border>
+
+      <!-- ── the bottom row: status on the left, Launch on the right ── -->
+      <Grid DockPanel.Dock="Bottom" Margin="18,0,18,14" ColumnDefinitions="*,Auto">
+        <TextBlock Grid.Column="0" x:Name="StatusLine" Text="" Foreground="#8CFFFFFF" FontSize="12"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <Button Grid.Column="1" x:Name="LaunchButton" Classes="launch">
+          <TextBlock Text="Launch" LetterSpacing="0.42"/>
+        </Button>
+      </Grid>
+
+      <!-- ── tabs and the active panel ── -->
+      <Grid Margin="18,14,18,8" RowDefinitions="Auto,*" RowSpacing="8">
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+          <ItemsControl Grid.Column="0" x:Name="Tabs">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Orientation="Horizontal"/>
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+          </ItemsControl>
+          <Border Grid.Column="1" Background="#2E000000" BorderBrush="#12FFFFFF" BorderThickness="1"
+                  CornerRadius="6" Padding="12,0" VerticalAlignment="Stretch">
+            <TextBlock x:Name="VersionChip" Text="v2.3" Foreground="#52FFFFFF" FontSize="11"
+                       FontWeight="Bold" VerticalAlignment="Center" LetterSpacing="0.44"/>
+          </Border>
+        </Grid>
+
+        <ContentControl Grid.Row="1" x:Name="PanelHost"/>
+      </Grid>
+    </DockPanel>
+  </Panel>
+</Window>
