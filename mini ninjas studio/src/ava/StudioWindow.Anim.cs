@@ -256,7 +256,7 @@ public partial class StudioWindow
             {
                 var t = PyStudio.Targets.First(x => x.Key == "hiro");
                 _hiroSkin = await Task.Run(() => PyStudio.SkinParts(Api.AssetsPath, t));
-                if (_hiroSkin is null) { Toast("Hiro's model isn't in this studio's assets — import the Python studio's assets in Settings."); return; }
+                if (_hiroSkin is null) { Toast("Hiro's model isn't in this studio's assets — set the game folder in Settings; the ninjas are read from it."); return; }
                 var parts = await Task.Run(() =>
                 {
                     var cache = new Dictionary<byte[], (byte[] Rgba, int W, int H)?>(ReferenceEqualityComparer.Instance);
@@ -281,7 +281,8 @@ public partial class StudioWindow
                 if (_rigged.TryGetValue("hiro", out var hiro))
                 {
                     Status(viewer: "rigging…");
-                    var r = await Task.Run(() => TransferRig(hiro, _api.SubjectParts(key)));
+                    float neckY = _rig!.BindJoint(4).Y, headY = _rig.BindJoint(5).Y;
+                    var r = await Task.Run(() => TransferRig(hiro, _api.SubjectParts(key), neckY, headY));
                     if (r is not null) _rigged[key] = r;
                     Status(viewer: "ready");
                 }
@@ -328,7 +329,7 @@ public partial class StudioWindow
     /// happens in Hiro's space and is mapped back to the ninja's own size. An approximation until
     /// their own skeletons are decoded.
     /// </summary>
-    static Rigged? TransferRig(Rigged hiro, List<MeshPart>? target)
+    static Rigged? TransferRig(Rigged hiro, List<MeshPart>? target, float neckY = float.MaxValue, float headY = float.MaxValue)
     {
         if (target is null || target.Count == 0) return null;
         // Hiro's skin as reference points: his BODY (the Hiro-textured skinned parts), each with its bone weights
@@ -377,6 +378,16 @@ public partial class StudioWindow
                     float wk = 1f / (bestD[k] + 1e-2f);
                     var bb = refB[bestI[k]]; var ww = refW[bestI[k]];
                     for (int j = 0; j < 4; j++) if (ww[j] > 0 && bb[j] >= 0) acc[bb[j]] = acc.GetValueOrDefault(bb[j]) + wk * ww[j];
+                }
+                // the HEAD is rigid: a face that sticks out past Hiro's found his chin and neck as its
+                // nearest skin and bent with the torso. Above his head joint everything follows the
+                // head bone; between neck and head joints it blends in.
+                if (p.Y > neckY && headY > neckY)
+                {
+                    float hw = Math.Clamp((p.Y - neckY) / (headY - neckY), 0f, 1f);
+                    float tot = acc.Values.Sum();
+                    if (tot > 0) foreach (var key in acc.Keys.ToList()) acc[key] = acc[key] / tot * (1 - hw);
+                    acc[5] = acc.GetValueOrDefault(5) + hw;
                 }
                 var top = acc.OrderByDescending(kv => kv.Value).Take(4).ToList();
                 float sum = top.Sum(kv => kv.Value);
@@ -449,6 +460,28 @@ public partial class StudioWindow
         string who = _aShownKey.StartsWith("anim:") ? _aShownKey[5..] : "";
         if (_rig is null || !_rigged.TryGetValue(who, out var rg)) return;
         var skin = _rig.Skin(_aClip, f);
+        if (rg.Fitted)
+        {
+            // ⚠ RIGID on a fitted rig: posing in Hiro's space and stretching back by an uneven
+            // scale (Futo is 2.4x Hiro's width, 1.3x his height) SHEARED the limbs. Instead each
+            // bone's joint is moved onto the ninja's proportions (bind and animated), and the
+            // bone turns the points around that fitted joint by its real rotation:
+            //   p' = Jt + R (p - J0),  J0 = fit(bind joint), Jt = fit(animated joint)
+            var fitted = new float[skin.Length][];
+            for (int b = 0; b < skin.Length; b++)
+            {
+                var m = skin[b];
+                var tb = _rig.BindJoint(b);
+                var tw = new System.Numerics.Vector3(
+                    m[0] * tb.X + m[1] * tb.Y + m[2] * tb.Z + m[3],
+                    m[4] * tb.X + m[5] * tb.Y + m[6] * tb.Z + m[7],
+                    m[8] * tb.X + m[9] * tb.Y + m[10] * tb.Z + m[11]);
+                var j0 = rg.FromHiro(tb); var jt = rg.FromHiro(tw);
+                var t = jt - new System.Numerics.Vector3(m[0] * j0.X + m[1] * j0.Y + m[2] * j0.Z, m[4] * j0.X + m[5] * j0.Y + m[6] * j0.Z, m[8] * j0.X + m[9] * j0.Y + m[10] * j0.Z);
+                fitted[b] = [m[0], m[1], m[2], t.X, m[4], m[5], m[6], t.Y, m[8], m[9], m[10], t.Z];
+            }
+            skin = fitted;
+        }
         var outp = new List<float[]?>(rg.Parts.Count);
         foreach (var rp in rg.Parts)
         {
@@ -459,7 +492,6 @@ public partial class StudioWindow
             for (int v = 0; v < nv; v++)
             {
                 var p = new System.Numerics.Vector3(src[v * 3], src[v * 3 + 1], src[v * 3 + 2]);
-                if (rg.Fitted) p = rg.ToHiro(p);
                 float x = p.X, y = p.Y, z = p.Z, ox = 0, oy = 0, oz = 0;
                 for (int j = 0; j < 4; j++)
                 {
@@ -472,13 +504,17 @@ public partial class StudioWindow
                     oy += w * (m[4] * x + m[5] * y + m[6] * z + m[7]);
                     oz += w * (m[8] * x + m[9] * y + m[10] * z + m[11]);
                 }
-                var q = new System.Numerics.Vector3(ox, oy, oz);
-                if (rg.Fitted) q = rg.FromHiro(q);
-                dst[v * 3] = q.X; dst[v * 3 + 1] = q.Y; dst[v * 3 + 2] = q.Z;
+                dst[v * 3] = ox; dst[v * 3 + 1] = oy; dst[v * 3 + 2] = oz;
             }
             outp.Add(dst);
         }
         _aView.UpdatePositions(_aShownKey, outp);
+        if (Program.Has("--anim-log"))
+        {
+            var mn = new System.Numerics.Vector3(float.MaxValue); var mx = new System.Numerics.Vector3(float.MinValue);
+            foreach (var o in outp) if (o is not null) for (int i = 0; i + 2 < o.Length; i += 3) { var q = new System.Numerics.Vector3(o[i], o[i + 1], o[i + 2]); mn = System.Numerics.Vector3.Min(mn, q); mx = System.Numerics.Vector3.Max(mx, q); }
+            App.Log("anim-pose", new Exception($"{who} f={f:0.0} posed box {mn} .. {mx}"));
+        }
     }
 
     void ShowClipDetails()

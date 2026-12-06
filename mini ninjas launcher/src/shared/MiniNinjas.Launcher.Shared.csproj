@@ -24,6 +24,10 @@
   <ItemGroup>
     <!-- shared with the overlay: the launcher reads a .tpf to say how many textures it replaces -->
     <Compile Include="../overlay/Tpf/TpfFile.cs" />
+    <!-- Mod Studio's level builder: a mod can ship a level as its studio source, built on play
+         (LevelBaker.cs) by the very code the studio builds it with -->
+    <Compile Include="../../../mini ninjas studio/src/io/**/*.cs" Link="studio/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../../mini ninjas studio/src/io/recipes/*.json" LogicalName="recipes/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

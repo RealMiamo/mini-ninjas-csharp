@@ -278,6 +278,7 @@ public sealed class Api
             string desc = "", author = "", version = "", studio = "", madeWith = "", minL = "";
             bool hasConsole = false;
             int levels = 0;
+            string[] outdated = [];
             // ⚠ A .tpf IS NOT A ZIP. It is XOR-obfuscated, so reading it as a mod package fails and
             // would leave every field blank. They carry no manifest at all, so they are described
             // here rather than shown as an unexplained bare filename.
@@ -322,8 +323,13 @@ public sealed class Api
                         version  = man.version ?? "";
                         hasConsole = !string.IsNullOrEmpty(man.changes?.console_script);
                         levels   = man.changes?.levels?.Count ?? 0;
+                        // a level baked on an older template/builder than this launcher's: rebake it in Mod Studio
+                        outdated = [.. (man.changes?.levels ?? []).Select(MiniNinjas.Studio.IO.LevelMod.Outdated).OfType<string>()];
                     }
                     studio = ReadRaw(p, "studio_version"); madeWith = ReadRaw(p, "made_with_launcher");
+                    // ⚠ the C# studio's first builds wrote "cs-1.0" ("Mod Studio vcs-1.0" on the card):
+                    // they ARE its first version, 1.5 -- the C# studio continues the Python numbers (last 1.4)
+                    if (studio.StartsWith("cs", StringComparison.OrdinalIgnoreCase)) studio = "1.5";
                     minL   = ReadRaw(p, "min_launcher");
                 }
                 catch { }
@@ -331,7 +337,7 @@ public sealed class Api
             list.Add(new
             {
                 path = p, filename = fn, id = fn, name, desc, author, version,
-                category = "", levels, has_console = hasConsole, console_enabled = false,
+                category = "", levels, levels_outdated = outdated, has_console = hasConsole, console_enabled = false,
                 has_bake = false, studio_version = studio, made_with_launcher = madeWith,
                 // ⚠ THE PAGE KEYS THE "Texmod" BADGE OFF `format`, not off the category or the
                 // extension: `m.format === 'texmod-tpf'`. Nothing emitted this field at all, which
@@ -727,6 +733,8 @@ public sealed class Api
             Host?.Status("Reading the game's levels…");
             var inv = ArchiveInventory.Scan(gamePath!);
             var cache = new CompileCache(CacheDir, new ModCompiler());
+            // levels shipped as Mod Studio source are built here, from this game (LevelBaker.cs)
+            ModCompiler.LevelBaker ??= new StudioLevelBaker(Path.Combine(AppDir, "cache", "level template"));
 
             var compiled = new List<ModOverrides>();
             int liveTextureMods = 0;
@@ -745,7 +753,7 @@ public sealed class Api
 
                 using var pkg = ModPackage.Open(mp);
                 Host?.Status($"Preparing {pkg.Id}…");
-                compiled.Add(await Task.Run(() => cache.Get(pkg, inv)));
+                compiled.Add(await Task.Run(() => cache.Get(pkg, inv, s => Host?.Status(s.Trim()))));
             }
             if (liveTextureMods > 0)
                 Host?.Status($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");

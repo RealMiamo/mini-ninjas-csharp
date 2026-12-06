@@ -156,50 +156,6 @@ public partial class StudioWindow
     /// <summary>Decoded small pictures by entity id (null = none for it), shared by every list.</summary>
     static readonly Dictionary<string, Avalonia.Media.Imaging.Bitmap?> _thumbCache = [];
 
-    /// <summary>
-    /// The palette's rows with a picture of each prop -- the Python studio's rendered catalogue
-    /// image (the author 2026-11-30: "add a display image so i can see the model from the asset before i
-    /// click on it. it can be an image display too run better"). A picture is decoded off the UI
-    /// thread at 48 px and kept, so scrolling stays smooth; rows without one keep a glyph.
-    /// </summary>
-    List<Control> PalRows(List<string> rows)
-    {
-        // TILES, three to a row: a picture over its name -- three times the props on screen that
-        // full-width rows showed, and it is the picture you pick by
-        var list = new List<Control>(rows.Count);
-        bool named = _palSource.SelectedIndex == 0;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            int pick = i < _palShown.Count ? _palShown[i] : 0;
-            string text = rows[i];
-            string? id = named && pick >= 0 && pick < _palNamed.Count ? Str(_palNamed[pick], "id") : null;
-            bool brk = pick <= BrkBase && _brkKinds is { } bks && BrkBase - pick < bks.Count;
-            if (brk) id = _brkKinds![BrkBase - pick].Asset;
-            string glyph = pick == -1 ? "☗" : pick == -2 ? "▦" : brk ? "⚱" : named ? "■" : "▧";
-            if (pick == -1) text = "Spawn point";
-            else if (pick == -2) text = "Terrain";
-            var img = new Image { Stretch = Stretch.Uniform, Margin = new Thickness(2) };
-            var pic = new Border
-            {
-                Height = 58, CornerRadius = new CornerRadius(6), ClipToBounds = true, Background = Brush.Parse("#15120D"),
-                Child = new Grid { Children = { new TextBlock { Text = glyph, FontSize = 20, Foreground = Brush.Parse("#6F6350"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }, img } },
-            };
-            if (id is not null) _ = LoadThumb(id, img);
-            var tile = new StackPanel
-            {
-                Width = 66,
-                Children =
-                {
-                    pic,
-                    new TextBlock { Text = text.Replace('_', ' '), FontSize = 10, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis, TextAlignment = TextAlignment.Center, Margin = new Thickness(0, 3, 0, 0), Height = 30, LineHeight = 13 },
-                },
-            };
-            ToolTip.SetTip(tile, rows[i].Trim());
-            list.Add(tile);
-        }
-        return list;
-    }
-
     async Task LoadThumb(string id, Image img)
     {
         if (!_thumbCache.TryGetValue(id, out var bmp))
@@ -244,7 +200,8 @@ public partial class StudioWindow
         var info = await load();
         if (t != _previewTicket) return;
         if (info is null) { _palPreviewLab.Text = label + " — could not be read"; _palPreview.SetItems([], null); return; }
-        var ab = key.StartsWith("entity:") ? EntityBasis(key["entity:".Length..]) : null;
+        var ab = key.StartsWith("entity:") ? EntityBasis(key["entity:".Length..])
+               : key.StartsWith("enemy:") && EnemyBody(key["enemy:".Length..]) is { } eb ? EntityBasis(eb) : null;
         var it = new Placed { Key = key, AssetBasis = ab };
         _palPreview.SetItems([it], null);
         var (mn, mx) = it.WorldBox(info);

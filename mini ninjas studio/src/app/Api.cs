@@ -34,7 +34,8 @@ public interface IStudioHost
 
 public sealed class Api
 {
-    public const string CurrentVersion = "1.0-cs";
+    /// <summary>The studio's version: ONE number, kept in <see cref="StudioUpdate.Version"/> (the updater and every exported mod read it too).</summary>
+    public const string CurrentVersion = MiniNinjas.Studio.IO.StudioUpdate.Version;
 
     public IStudioHost? Host { get; set; }
 
@@ -62,6 +63,9 @@ public sealed class Api
         catch { }
         return [];
     }
+
+    /// <summary>One setting as text ("" when unset) -- e.g. the update page a test build points at.</summary>
+    public static string Setting(string key) => LoadSettings()[key]?.ToString()?.Trim() ?? "";
 
     static void SaveSettings(JsonObject o)
     {
@@ -284,70 +288,22 @@ public sealed class Api
         catch { return null; }
     }
 
-    // ── the Python studio: its ninjas, its named props, its projects ─────────────────────────
+    // ── the ninjas and named props (built from the game: SubjectsBuild, CatalogueBuild) ──────
 
     /// <summary>The imported game-assets folder (for windows that read it directly).</summary>
     public static string AssetsPath => AssetsDir;
 
     string? PyFolder() => PyStudio.FindFolder(LoadSettings()["py_studio_path"]?.ToString(), AppDir);
 
-    /// <summary>What the Python studio has, and what of it is already here.</summary>
+    /// <summary>
+    /// Where an Open dialog starts: the Python studio's mods folder when one sits nearby (its
+    /// .mnstudio projects open here). Only a starting folder -- nothing is read from that studio.
+    /// </summary>
     public object py_studio()
     {
-        try
-        {
-            var py = PyFolder();
-            return new
-            {
-                ok = true,
-                folder = py,
-                projects = PyStudio.ProjectsDir(py),
-                entities_here = PyStudio.Entities(AssetsDir).Count,
-                subjects_here = PyStudio.HasSubjects(AssetsDir),
-            };
-        }
+        try { return new { ok = true, projects = PyStudio.ProjectsDir(PyFolder()) }; }
         catch (Exception e) { return new { ok = false, error = e.Message }; }
     }
-
-    public object set_py_studio_path(string? path)
-    {
-        var p = (path ?? "").Trim().Trim('"');
-        if (p.Length == 0 || PyStudio.FindFolder(p, AppDir) != p)
-            return new { ok = false, error = "no Python Mod Studio there (it has a 'game assets' folder with 'entities' or 'subjects.json')" };
-        var s = LoadSettings();
-        s["py_studio_path"] = p;
-        SaveSettings(s);
-        return new { ok = true, folder = p };
-    }
-
-    string _pyProgress = ""; bool _pyDone = true; string? _pyError;
-
-    /// <summary>Copy the Python studio's subjects and entity catalogue in. Returns at once; poll <see cref="py_import_progress"/>.</summary>
-    public object import_py_studio()
-    {
-        if (!_pyDone) return new { ok = false, error = "already copying" };
-        var py = PyFolder();
-        if (py is null) return new { ok = false, error = "the Python Mod Studio was not found — set its folder" };
-        _pyDone = false; _pyError = null; _pyProgress = "starting";
-        Task.Run(() =>
-        {
-            try { var (n, s) = PyStudio.ImportFrom(py, AssetsDir, w => _pyProgress = w); _pyProgress = $"{n} entities{(s ? " + the ninjas" : "")}"; }
-            catch (Exception e) { _pyError = e.Message; }
-            finally { _pyDone = true; }
-        });
-        return new { ok = true };
-    }
-
-    /// <summary>The same copy, finished before it returns -- for <c>--dump</c> checks from a script.</summary>
-    public object import_py_studio_now()
-    {
-        var py = PyFolder();
-        if (py is null) return new { ok = false, error = "the Python Mod Studio was not found" };
-        try { var (n, s) = PyStudio.ImportFrom(py, AssetsDir); return new { ok = true, folder = py, entities = n, subjects = s }; }
-        catch (Exception e) { return new { ok = false, error = e.Message }; }
-    }
-
-    public object py_import_progress() => new { ok = true, finished = _pyDone, current = _pyProgress, error = _pyError };
 
     /// <summary>The named props, alphabetical.</summary>
     public object entities() => new
@@ -355,6 +311,47 @@ public sealed class Api
         ok = true,
         items = PyStudio.Entities(AssetsDir).Select(e => new { id = e.Id, name = e.Name, tris = e.Tris, basis = e.Basis }).ToArray(),
     };
+
+    /// <summary>This studio's own catalogue (built from the game: CatalogueBuild) -- never the Python studio's.</summary>
+    internal List<Catalogue.Entry> CatalogueRows() => Catalogue.Load(AssetsDir);
+
+    /// <summary>Drop the cached catalogue (after a rebuild).</summary>
+    internal static void ForgetCatalogue() => Catalogue.Forget();
+
+    /// <summary>Import one catalogue prop into game assets/entities (its mesh, textures and asset.json).</summary>
+    public string ImportCatalogue(string id)
+    {
+        var e = CatalogueRows().FirstOrDefault(x => x.Id == id) ?? throw new InvalidOperationException("that prop is not in the catalogue");
+        var levels = PlaceAsset.ShippedLevels(GamePath(), LevelBuild.PlayDir(AppDir, GamePath()));
+        return Catalogue.Import(AssetsDir, e, levels);
+    }
+
+    static readonly Dictionary<string, uint[]?> _partWords3 = [];
+
+    /// <summary>Each visible part's prim-header word 3 for an imported entity, read from the level it ships in (cached; null when not found).</summary>
+    internal uint[]? PartWords3(string id)
+    {
+        lock (_partWords3) if (_partWords3.TryGetValue(id, out var have)) return have;
+        uint[]? got = null;
+        try
+        {
+            var aj = Path.Combine(AssetsDir, "entities", id, "asset.json");
+            if (JsonNode.Parse(PyStudio.JsonText(aj)) is JsonObject a)
+            {
+                var levels = PlaceAsset.ShippedLevels(GamePath(), LevelBuild.PlayDir(AppDir, GamePath()));
+                foreach (var n in a["found_in"] as JsonArray ?? [])
+                {
+                    if (n is not JsonObject f || !levels.TryGetValue(f["level"]?.ToString() ?? "", out var src)) continue;
+                    var vis = Prm.PropParts(src.Prm, src.Mat, (int)PyStudio.N(f["prim"])).Where(p => !p.Collision).ToList();
+                    if (vis.Count == 0 || PlaceAsset.PartsId(vis) != id) continue;
+                    got = [.. vis.Select(p => p.Words.Length > 3 ? p.Words[3] : 0u)];
+                    break;
+                }
+            }
+        }
+        catch { }
+        lock (_partWords3) return _partWords3[id] = got;
+    }
 
     /// <summary>The ninjas first, then gear -- only those whose parts are in subjects.json.</summary>
     public object subjects() => new
@@ -364,56 +361,60 @@ public sealed class Api
         items = PyStudio.Subjects.Select(s => new { key = s.Key, label = s.Label, glyph = s.Glyph, hint = s.Hint, ninja = s.IsNinja }).ToArray(),
     };
 
-    /// <summary>A prop's textured parts (mesh.obj groups + their PNGs).</summary>
-    public List<MeshPart>? EntityParts(string id) =>
-        id.Any(c => !char.IsLetterOrDigit(c)) ? null : PyStudio.EntityParts(Path.Combine(AssetsDir, "entities", id));
+    readonly object _shippedGate = new();
+
+    /// <summary>A named prop, imported from this studio's game catalogue when it is not here yet (a project made elsewhere uses it). False when the catalogue has no such prop.</summary>
+    public bool EnsureEntity(string id)
+    {
+        if (id.Length == 0 || id.Any(c => !char.IsLetterOrDigit(c))) return false;
+        if (File.Exists(Path.Combine(AssetsDir, "entities", id, "asset.json"))) return true;
+        try { ImportCatalogue(id); return File.Exists(Path.Combine(AssetsDir, "entities", id, "asset.json")); }
+        catch { return false; }
+    }
+
+    /// <summary>A prop's textured parts (mesh.obj groups + their PNGs); a see-through one gets its vertex alpha read from the game first.</summary>
+    public List<MeshPart>? EntityParts(string id)
+    {
+        if (id.Any(c => !char.IsLetterOrDigit(c))) return null;
+        var dir = Path.Combine(AssetsDir, "entities", id);
+        if (!File.Exists(Path.Combine(dir, "valpha.json")))
+        {
+            try
+            {
+                if (JsonNode.Parse(PyStudio.JsonText(Path.Combine(dir, "asset.json")))?["parts"] is JsonArray ps
+                    && ps.OfType<JsonObject>().Any(p => p["transparent"]?.GetValue<bool>() == true))
+                    lock (_shippedGate) Catalogue.VertexAlpha(AssetsDir, id, _shipped ??= PlaceAsset.ShippedLevels(GamePath(), LevelBuild.PlayDir(AppDir, GamePath())));
+            }
+            catch (Exception e) { PyStudio.LastError = e.Message; }
+        }
+        return PyStudio.EntityParts(dir);
+    }
+
+    Dictionary<string, PlaceAsset.Source>? _shipped;
 
     /// <summary>A ninja's (or gear's) textured parts, grouped by texture name.</summary>
     public List<MeshPart>? SubjectParts(string key) =>
         PyStudio.Subjects.FirstOrDefault(s => s.Key == key) is { } s ? PyStudio.SubjectParts(AssetsDir, s) : null;
 
-    /// <summary>The palette pictures: copied in from the Python studio when missing (once), then the path for this id.</summary>
+    /// <summary>A prop's palette picture: the one this studio drew from the game, else an older one already here.</summary>
     public string? Thumb(string id)
     {
         if (id.Any(c => !char.IsLetterOrDigit(c))) return null;
+        // the pictures this studio drew from the game files first (CatalogueBuild.Thumbs), then any
+        // already here; nothing is fetched from the Python studio any more
+        var own = Path.Combine(CatalogueBuild.ThumbDir(AssetsDir), id + ".png");
+        if (File.Exists(own)) return own;
         if (PyStudio.ThumbPath(AssetsDir, id) is { } p) return p;
-        if (!_thumbsTried && PyFolder() is { } py) { _thumbsTried = true; PyStudio.CopyThumbs(py, AssetsDir); if (PyStudio.ThumbPath(AssetsDir, id) is { } p2) return p2; }
-        // not an entity of ours (a vase's whole mesh): the catalogue has every prop of every level
-        if (PyFolder() is { } py2 && Path.Combine(py2, "entity catalogue", "thumbs", id + ".png") is var src && File.Exists(src))
-        {
-            var dst = Path.Combine(AssetsDir, "thumbs", id + ".png");
-            try { Directory.CreateDirectory(Path.GetDirectoryName(dst)!); File.Copy(src, dst, true); return dst; } catch { return src; }
-        }
         return null;
     }
-    bool _thumbsTried;
 
     /// <summary>
-    /// The Python studio's ground catalogue -- every ground texture of the game with a picture
-    /// (ground_palette.json + ground_palette/*.png, and its grass catalogue) -- copied beside this
-    /// studio's assets the first time it is asked for. Null when neither has it.
+    /// The ground catalogue -- every ground texture of the game with a picture, and the grasses
+    /// (ground_palette.json + ground_palette/) -- built from the game by <see cref="PaletteBuild"/>.
+    /// Null until it has been built.
     /// </summary>
-    public string? GroundPaletteDir()
-    {
-        var dst = Path.Combine(AssetsDir, "ground_palette");
-        if (File.Exists(Path.Combine(AssetsDir, "ground_palette.json")) && Directory.Exists(dst)) return dst;
-        if (PyFolder() is not { } py) return null;
-        var src = Path.Combine(py, "game assets");
-        if (!File.Exists(Path.Combine(src, "ground_palette.json"))) return null;
-        try
-        {
-            Directory.CreateDirectory(dst);
-            File.Copy(Path.Combine(src, "ground_palette.json"), Path.Combine(AssetsDir, "ground_palette.json"), true);
-            foreach (var f in Directory.EnumerateFiles(Path.Combine(src, "ground_palette")))
-            {
-                var n = Path.GetFileName(f);
-                if (n.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || (n.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && !n.EndsWith("_256.png")))
-                    File.Copy(f, Path.Combine(dst, n), true);
-            }
-            return dst;
-        }
-        catch { return Path.Combine(src, "ground_palette"); }
-    }
+    public string? GroundPaletteDir() =>
+        File.Exists(PaletteBuild.GroundFile(AssetsDir)) && Directory.Exists(PaletteBuild.Dir(AssetsDir)) ? PaletteBuild.Dir(AssetsDir) : null;
 
     /// <summary>The game folder from Settings ("" when none is set).</summary>
     public string GamePath() => LoadSettings()["game_path"]?.ToString() ?? "";

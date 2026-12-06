@@ -10,7 +10,8 @@ namespace MiniNinjas.Studio.Ava;
 
 /// <summary>
 /// MOD BUILDER: everything changed in Model Studio -- reskinned texture slots and models imported onto
-/// mesh targets -- written as one launcher mod (the declarative format, see <see cref="ModExport"/>).
+/// mesh targets -- and the project's levels (see StudioWindow.LevelBake), written as one launcher
+/// mod (the declarative format, see <see cref="ModExport"/>).
 /// </summary>
 /// <remarks>
 /// (the author 2026-11-30: "continue getting more features".) Same scope rule as the Python studio's Mod tab
@@ -80,9 +81,10 @@ public partial class StudioWindow
             Children =
             {
                 new TextBlock { Text = "Mod Builder", FontSize = 20, FontWeight = FontWeight.SemiBold },
-                WithTop(Hint("Everything you changed in Model Studio goes into one mod: reskinned texture slots and models imported onto a target. The launcher builds it into the game when you install it."), 4),
+                WithTop(Hint("Everything you changed goes into one mod: reskinned texture slots, models imported onto a target, and the project's levels. The launcher builds it into the game when you install it."), 4),
                 WithTop(Card(Lab("Mod details"), two, Field("Description", _modDesc)), 18),
                 Card(Lab("Will export"), _modSummary),
+                Card(Lab("Levels"), LevelsCardBody()),
                 Card(Lab("Save to"), dirRow, WithTop(_modFile, 6), WithTop(buttons, 14), WithTop(_modResult, 10)),
             },
         };
@@ -95,6 +97,7 @@ public partial class StudioWindow
         ProjectActions();
         FillModSummary();
         UpdateModFile();
+        _ = RefreshLevelPacks();
         Status(viewer: "—", selected: "Mod Builder");
     }
 
@@ -138,7 +141,9 @@ public partial class StudioWindow
         }
         foreach (var g in _mLayers.Where(l => ModExport.MeshTargets.Contains(l.Target)).GroupBy(l => l.Target).Where(g => g.Count() > 1))
             Line("ℹ", $"{g.Count()} models on {g.Key}: only one ships (the selected one, else the newest)", "#9C8C74");
-        if (n == 0)
+        if (n == 0 && _projLevels.Count > 0)
+            _modSummary.Children.Add(Hint("No reskins or models — the project's levels (below) are the mod."));
+        else if (n == 0)
             _modSummary.Children.Add(Hint("Nothing yet — in Model Studio, pick a ninja, then import a picture onto a texture slot or a model onto a target."));
     }
 
@@ -162,9 +167,12 @@ public partial class StudioWindow
             // ⚠ read the boxes HERE: a control touched from the worker throws "Call from invalid thread"
             var path = zipPath;
             string ver = (_modVersion.Text ?? "1.0").Trim(), author = (_modAuthor.Text ?? "").Trim(), desc = (_modDesc.Text ?? "").Trim();
-            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes));
+            SetHint(_modResult, "Exporting…", "");
+            var (levels, project, levelNotes) = await LevelsForExport();
+            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes, levels, project));
             var kb = new FileInfo(path).Length / 1024.0;
-            SetHint(_modResult, $"{(existed ? "Replaced" : "Wrote")} {Path.GetFileName(path)} ({kb:0} KB) — {what}. Enable it in the launcher's Mods tab.", "ok");
+            SetHint(_modResult, $"{(existed ? "Replaced" : "Wrote")} {Path.GetFileName(path)} ({kb:0} KB) — {what}. Enable it in the launcher's Mods tab."
+                                + (levelNotes.Count > 0 ? " ⚠ Not baked (shipped as source): " + string.Join("; ", levelNotes) : ""), levelNotes.Count > 0 ? "warn" : "ok");
             Toast("Mod exported: " + Path.GetFileName(path));
         }
         catch (Exception e) { SetHint(_modResult, "Not exported: " + e.Message, "warn"); App.Log("ExportMod", e); }

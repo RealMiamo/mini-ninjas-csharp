@@ -71,7 +71,7 @@ public partial class StudioWindow
 
     static TextBlock BarText(string t) => new() { Text = t, FontSize = 11.5, Foreground = Brush.Parse("#9C8C74"), VerticalAlignment = VerticalAlignment.Center };
 
-    // ── the catalogues (the Python studio's ground_palette: every ground texture in the game, with a picture) ──
+    // ── the catalogues (ground_palette, built from the game by PaletteBuild: every ground texture in the game, with a picture) ──
 
     sealed record GroundTex(string Name, string Short, string Level, int Index, int Txid, int[] Tint, JsonObject Entry, string Png);
     static List<GroundTex>? _groundCat;
@@ -152,7 +152,7 @@ public partial class StudioWindow
         return _texThumb[png] = b;
     }
 
-    /// <summary>A grass's picture: the one decoded from the game WITH its transparency, else the Python studio's (no alpha).</summary>
+    /// <summary>A grass's picture: the one decoded from the game WITH its transparency, else the plain one (no alpha).</summary>
     string GrassPng(string kind)
     {
         var dir = _api.GroundPaletteDir() ?? "";
@@ -1366,7 +1366,7 @@ public partial class StudioWindow
         if (CurGrass() is null && dir > 0)
         {
             var kind = (_grassKind.SelectedItem as ComboBoxItem)?.Tag as string ?? GrassCat().FirstOrDefault().Name;
-            if (string.IsNullOrEmpty(kind)) { Toast("No grass types found — import the game's assets in the Python studio first."); return false; }
+            if (string.IsNullOrEmpty(kind)) { Toast("No grass types yet — set the game folder in Settings; they are read from it."); return false; }
             arr.Add(new JsonObject { ["kind"] = kind, ["cells"] = new JsonArray(), ["seed"] = 1 });
             _grassSel = arr.Count - 1;
         }

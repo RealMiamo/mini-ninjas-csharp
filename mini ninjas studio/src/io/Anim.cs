@@ -295,6 +295,9 @@ sealed class HiroRig
     }
 
     /// <summary>The skinning matrix of every skeleton bone (3x4 row-major) at frame f of the clip; null clip = the bind pose.</summary>
+    /// <summary>Where a bone's joint is in the bind pose (world space).</summary>
+    public Vector3 BindJoint(int b) => new((float)_bindT[b][0], (float)_bindT[b][1], (float)_bindT[b][2]);
+
     public float[][] Skin(AnmFile.Clip? clip, double f)
     {
         var lr = new double[N][]; var lt = new double[N][];

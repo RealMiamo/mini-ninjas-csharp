@@ -33,6 +33,18 @@ sealed class LevelFile
     /// </summary>
     public readonly HashSet<int> ReservedPrims = [];
 
+    /// <summary>Every terrain band this build made: its host prim, its ground mesh, its static-tree entry, its world box.</summary>
+    public readonly List<SharedGround.Band> Bands = [];
+
+    /// <summary>Props whose host has NO static-tree entry: their collision is never tested on its own (see <see cref="SharedGround"/>).</summary>
+    public readonly List<SharedGround.Orphan> Orphans = [];
+
+    /// <summary>World boxes of everything solid this build placed (props, tents): the holes in the navmesh.</summary>
+    public readonly List<double[]> Footprints = [];
+
+    /// <summary>Prims taken over IN PLACE by a prop (their header rewritten): every entity sharing one is spent.</summary>
+    public readonly HashSet<int> HijackedPrims = [];
+
     public static LevelFile Read(string zip)
     {
         var l = new LevelFile();
@@ -331,6 +343,7 @@ static class TerrainPass
         var uv = look.BaseUv;
         var oct = (byte[])lv.Get(".oct").Clone();
         var built = new List<(Host H, double[] BBox)>();
+        var groundDesc = new Dictionary<int, int>();
         int pathsBuilt = 0;
         int totalTris = 0;
         foreach (var (host, r0, r1) in bands)
@@ -367,6 +380,7 @@ static class TerrainPass
             for (int a = 0; a < 6; a++) LE32.PutF(prm, po + (8 + a) * 4, (float)bbox[a]);
             oct = Coll.OwnRecord(prm, oct, host.Prim, [app.Descs[0]]);       // every strip of the band, no slot limit
             built.Add((host, bbox));
+            groundDesc[host.Prim] = app.Descs[0];
             lv.ReservedPrims.Add(host.Prim);
             totalTris += LE32.H(idx, 2) / 3;
         }
@@ -380,7 +394,11 @@ static class TerrainPass
             {
                 if (!authored.TryGetValue(host.PrimIdx, out var was)) continue;
                 double[] now = [pos[0] + bbox[0], pos[1] + bbox[1], pos[2] + bbox[2], pos[0] + bbox[3], pos[1] + bbox[4], pos[2] + bbox[5]];
-                if (Oct.Relocate(oct, index, was, now, lv.ClaimedOct)) moved++;
+                if (Oct.Relocate(oct, index, was, now, lv.ClaimedOct) is { } hit)
+                {
+                    moved++;
+                    lv.Bands.Add(new SharedGround.Band(host.Prim, groundDesc[host.Prim], (hit.Group, hit.Type, hit.Index), now, pos));
+                }
             }
         }
         catch (Exception e) { steps.Add("⚠ static collision trees: " + e.Message); }

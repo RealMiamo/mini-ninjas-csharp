@@ -8,6 +8,9 @@ namespace MiniNinjas.Studio.IO;
 /// <summary>An imported model replacing a target's mesh, ready to write (vertices already placed).</summary>
 public sealed record MeshExport(string Target, string Source, string ObjText, bool HasUvs, byte[]? TexPng);
 
+/// <summary>A level going into a mod: its source kit (<see cref="LevelMod.Kit"/>) and, when baked and current, the built zip.</summary>
+public sealed record LevelExport(string Name, string Code, string Stem, IReadOnlyDictionary<string, byte[]> Kit, string Hash, string? BakedZip);
+
 /// <summary>
 /// Writes a launcher mod: the Python studio's DECLARATIVE format ("studio-declarative-1") -- mod.json
 /// with a <c>changes</c> graph plus assets/meshes/*.obj and assets/textures/*.png. The launcher
@@ -20,6 +23,9 @@ public sealed record MeshExport(string Target, string Source, string ObjText, bo
 /// </remarks>
 public static class ModExport
 {
+    /// <summary>The studio's version, written into every mod ("studio_version", and each level's "made_with").</summary>
+    public const string StudioVersion = StudioUpdate.Version;
+
     /// <summary>Mesh targets the launchers can compile (ModCompiler.CompileMeshes).</summary>
     public static readonly string[] MeshTargets = ["sword", "pack", "hammer", "suzumeweapon", "kunoichispear", "shunbow"];
 
@@ -65,8 +71,10 @@ public static class ModExport
 
     /// <summary>Write the zip; returns a one-line summary of what it carries.</summary>
     public static string Write(string zipPath, string name, string version, string author, string description,
-                               IReadOnlyDictionary<string, byte[]> slotTextures, IReadOnlyList<MeshExport> meshes)
+                               IReadOnlyDictionary<string, byte[]> slotTextures, IReadOnlyList<MeshExport> meshes,
+                               IReadOnlyList<LevelExport>? levels = null, (string Name, byte[] Text)? project = null)
     {
+        levels ??= [];
         var textures = new Dictionary<string, byte[]>(slotTextures);
         var what = new List<string>();
         var meshObj = new JsonObject();
@@ -95,7 +103,21 @@ public static class ModExport
             texArr.Add(new JsonObject { ["slot"] = slot, ["file"] = arc });
         }
         if (texArr.Count > 0) what.Add("reskinned: " + string.Join(", ", texArr.Select(t => t!["slot"]!.ToString())));
-        if (files.Count == 0) throw new InvalidOperationException("nothing to export yet — reskin a texture slot or import a model onto a target first");
+        // LEVELS: each as its source (the launcher builds it from the player's game when played),
+        // and prebaked as well when the studio's Bake built it from this very source
+        var lvArr = new JsonArray();
+        var bakedFiles = new List<(string Arc, string Path)>();
+        foreach (var l in levels)
+        {
+            foreach (var (n, b) in l.Kit) files.Add(($"{LevelMod.SrcRoot}{l.Stem}/{n}", b));
+            bool baked = l.BakedZip is { } bz && File.Exists(bz);
+            if (baked) bakedFiles.Add(($"levels/{l.Code}/{l.Stem}.zip", l.BakedZip!));
+            lvArr.Add(LevelMod.Record(l.Name, l.Code, l.Stem, l.Hash, baked, StudioVersion));
+            what.Add($"level '{l.Name}' ({(baked ? "prebaked" : "built by the launcher when played")})");
+        }
+        if (files.Count == 0) throw new InvalidOperationException("nothing to export yet — reskin a texture slot, import a model onto a target, or make a level first");
+        // the project itself rides along, so the mod can be opened in Mod Studio again
+        if (project is { } pj && levels.Count > 0) files.Add(($"studio/{FileStem(pj.Name)}.mnstudio", pj.Text));
 
         var manifest = new JsonObject
         {
@@ -103,11 +125,13 @@ public static class ModExport
             ["version"] = version,
             ["description"] = description.Length > 0 ? description : "Mod Studio export: " + string.Join("; ", what) + ".",
             ["author"] = author,
-            ["studio_version"] = "cs-1.0",
-            ["min_launcher"] = "1.9",
+            ["studio_version"] = StudioVersion,
+            ["min_launcher"] = levels.Count > 0 ? "2.4" : "1.9",
             ["format"] = "studio-declarative-1",
+            ["level_template"] = levels.Count > 0 ? LevelTemplate.RecipeVersion : null,
+            ["level_builder"] = levels.Count > 0 ? LevelMod.Builder : null,
             ["generated"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-            ["changes"] = new JsonObject { ["meshes"] = meshObj, ["textures"] = texArr, ["console_script"] = null, ["levels"] = new JsonArray() },
+            ["changes"] = new JsonObject { ["meshes"] = meshObj, ["textures"] = texArr, ["console_script"] = null, ["levels"] = lvArr },
         };
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(zipPath))!);
@@ -122,6 +146,12 @@ public static class ModExport
             }
             Add("mod.json", Encoding.UTF8.GetBytes(manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })));
             foreach (var (arc, data) in files) Add(arc, data);
+            // a built level is a zip already: stored as it is
+            foreach (var (arc, src) in bakedFiles)
+            {
+                var e = zip.CreateEntry(arc, CompressionLevel.NoCompression);
+                using var o = e.Open(); using var i = File.OpenRead(src); i.CopyTo(o);
+            }
         }
         File.Move(tmp, zipPath, overwrite: true);
         return string.Join("; ", what);

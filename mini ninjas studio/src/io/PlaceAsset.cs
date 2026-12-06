@@ -23,9 +23,9 @@ static class PlaceAsset
 
     // ── .MAT / .TEX editing (sword_material_split + asset_library material helpers) ─────────
 
-    static string? Tag(uint v) { var b = new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; return b.All(c => c >= 32 && c < 127) ? Encoding.Latin1.GetString(b) : null; }
+    internal static string? Tag(uint v) { var b = new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; return b.All(c => c >= 32 && c < 127) ? Encoding.Latin1.GetString(b) : null; }
     static uint FourCC(string s) => ((uint)s[0] << 24) | ((uint)s[1] << 16) | ((uint)s[2] << 8) | s[3];
-    static string CStr(byte[] buf, int off) { int e = off; while (e < buf.Length && buf[e] != 0 && e - off < 120) e++; return Encoding.Latin1.GetString(buf, off, e - off); }
+    internal static string CStr(byte[] buf, int off) { int e = off; while (e < buf.Length && buf[e] != 0 && e - off < 120) e++; return Encoding.Latin1.GetString(buf, off, e - off); }
 
     sealed record MatInfo(int Trailer, int Inst, int NameBind, int BindRec, int Block, int Count, string? Name);
 
@@ -58,13 +58,27 @@ static class PlaceAsset
         return null;
     }
 
-    static byte[]? MatRsta(byte[] mat, int idx)
+    internal static byte[]? MatRsta(byte[] mat, int idx)
     {
         if (Material(mat, idx) is not { } m || RstaProp(mat, m) is not { } r) return null;
         return mat.AsSpan(r.Sub, r.N * 12).ToArray();
     }
 
-    static string? RstaCull(byte[] mat, int idx)
+    /// <summary>An integer render-state value of a material (ZBIA, BENA, …), or null.</summary>
+    internal static int? RstaInt(byte[] mat, int idx, string tag)
+    {
+        try
+        {
+            var r = MatRsta(mat, idx);
+            if (r is null) return null;
+            for (int k = 0; k < r.Length / 12; k++)
+                if (Tag(LE32.U(r, k * 12)) == tag && (LE32.U(r, k * 12 + 8) >> 16) > 1) return (int)LE32.U(r, k * 12 + 4);
+        }
+        catch { }
+        return null;
+    }
+
+    internal static string? RstaCull(byte[] mat, int idx)
     {
         try
         {
@@ -159,17 +173,25 @@ static class PlaceAsset
         return null;
     }
 
-    static readonly byte[] Dxt1Magic = Encoding.ASCII.GetBytes("1TXD1TXD");
 
+    /// <remarks>
+    /// ⚠ EVERY texture format, not only DXT1: an imported cut-out or alpha texture (DXT5, ABGR …)
+    /// was invisible to this count, so the next import was handed the SAME number and one of the two
+    /// props drew the other's texture (or none: black).
+    /// </remarks>
     internal static int MaxTxid(byte[] tex, byte[] mat)
     {
-        int max = 0, pos = 0;
-        while (true)
+        int max = 0;
+        foreach (var mag in TexMagics)
         {
-            int i = tex.AsSpan(pos).IndexOf(Dxt1Magic);
-            if (i < 0) break;
-            i += pos; pos = i + 8;
-            max = Math.Max(max, (int)LE32.U(tex, i + 8));
+            int pos = 0;
+            while (true)
+            {
+                int i = tex.AsSpan(pos).IndexOf(mag);
+                if (i < 0) break;
+                i += pos; pos = i + 8;
+                max = Math.Max(max, (int)LE32.U(tex, i + 8));
+            }
         }
         var tbl = Mat.Table(mat);
         for (int idx = 0; idx < tbl.Length; idx++)
@@ -205,10 +227,107 @@ static class PlaceAsset
         return o;
     }
 
+    /// <summary>
+    /// A material carried over WHOLE from another level: every property block deep-copied (render
+    /// state, glow, colours, specular, wobble, scroll), every texture it names remapped through
+    /// <paramref name="txmap"/>, and its own trailer words. Only the trailer's level-wide words (the
+    /// "Standard" class string, the class index) come from <paramref name="donor"/>, a material of
+    /// this level.
+    /// </summary>
+    /// <remarks>
+    /// (the author 2026-12-04: "the all pinetree snowy super big is some black texture on it now".) The old
+    /// import cloned a LOCAL donor (the tree's own bark) and swapped in the texture and render state.
+    /// That kept the donor's trailer: word 3 = 0 (opaque sort, the snow wants 0x36/0x31) and word 6
+    /// = 5 (bark; the snow wants 0xD/0x13), and dropped the snow's IlluminationEnabled + colour, so the
+    /// cut-out branches and the TRANS_ON_OPAQUE snow layer drew as solid black.
+    /// Entry kinds (x &gt;&gt; 16): 1 = string, 2 = inline int, 3 = sub-block of n entries, 0 = float
+    /// (n == 1 inline, else a pointer to n floats).
+    /// </remarks>
+    internal static byte[] ImportWholeMaterial(byte[] mat, int donor, byte[] srcMat, int srcIdx, int dstIdx, Dictionary<uint, uint> txmap, string newName)
+    {
+        var src = Material(srcMat, srcIdx) ?? throw new InvalidOperationException($"source material {srcIdx} not resolvable");
+        var dm = Material(mat, donor) ?? throw new InvalidOperationException($"material {donor} not resolvable");
+        var h = LE32.Words(mat, 0, 4);
+        int bas = (int)h[0];
+        var blob = new List<byte>();
+        int Cur() => bas + blob.Count;
+        void Pad() { while (blob.Count % 4 != 0) blob.Add(0); }
+        int Str(string s) { int o = Cur(); blob.AddRange(Encoding.Latin1.GetBytes(s)); blob.Add(0); Pad(); return o; }
+        int Entries(int off, int n, int depth)
+        {
+            if (depth > 4 || n > 256 || off <= 0 || off + n * 12 > srcMat.Length) throw new InvalidOperationException("material block out of range");
+            var ents = new (uint T, uint V, uint X)[n];
+            for (int k = 0; k < n; k++)
+            {
+                uint t = LE32.U(srcMat, off + k * 12), v = LE32.U(srcMat, off + k * 12 + 4), x = LE32.U(srcMat, off + k * 12 + 8);
+                uint kind = x >> 16, cnt = x & 0xffff;
+                switch (kind)
+                {
+                    case 1:
+                        if (v != 0) { var s = CStr(srcMat, (int)v); v = (uint)Str(s); x = (x & 0xffff0000) | (uint)(s.Length + 1); }
+                        break;
+                    case 3:
+                        v = (uint)Entries((int)v, (int)cnt, depth + 1);
+                        break;
+                    case 2:
+                        if (Tag(t) == "TXID" && v != 0) v = txmap.TryGetValue(v, out var nt) ? nt : throw new InvalidOperationException($"texture {v} not carried over");
+                        break;
+                    case 0:
+                        if (cnt > 1)
+                        {
+                            if (v == 0 || v + cnt * 4 > srcMat.Length) throw new InvalidOperationException("material value out of range");
+                            int o = Cur(); blob.AddRange(srcMat.AsSpan((int)v, (int)cnt * 4).ToArray()); v = (uint)o;
+                        }
+                        break;
+                    default: throw new InvalidOperationException($"unknown material entry kind {kind}");
+                }
+                ents[k] = (t, v, x);
+            }
+            int at = Cur();
+            foreach (var (t, v, x) in ents) { var e = new byte[12]; LE32.PutU(e, 0, t); LE32.PutU(e, 4, v); LE32.PutU(e, 8, x); blob.AddRange(e); }
+            return at;
+        }
+        int blockOff = Entries(src.Block, src.Count, 0);
+        int nameOff = Str(newName);
+        void Rec(uint a, uint b, uint c) { var e = new byte[12]; LE32.PutU(e, 0, a); LE32.PutU(e, 4, b); LE32.PutU(e, 8, c); blob.AddRange(e); }
+        int nameBindOff = Cur(); Rec(FourCC("NAME"), (uint)nameOff, (LE32.U(srcMat, src.NameBind + 8) & 0xffff0000) | (uint)(newName.Length + 1));
+        Rec(FourCC("BIND"), (uint)blockOff, (LE32.U(srcMat, src.BindRec + 8) & 0xffff0000) | (uint)src.Count);
+        int instOff = Cur(); Rec(FourCC("INST"), (uint)nameBindOff, LE32.U(mat, dm.Inst + 8));
+        int trailerOff = Cur();
+        // the donor's trailer for the level-wide words, the source's own sort / shader / variant words
+        var trailer = mat.AsSpan(dm.Trailer, 36).ToArray();
+        foreach (int w in new[] { 3, 5, 6 }) LE32.PutU(trailer, w * 4, LE32.U(srcMat, src.Trailer + w * 4));
+        LE32.PutU(trailer, 0x1c, (uint)instOff);
+        blob.AddRange(trailer);
+        var bl = blob.ToArray();
+        var o2 = new byte[mat.Length + bl.Length];
+        mat.AsSpan(0, bas).CopyTo(o2); bl.CopyTo(o2, bas); mat.AsSpan(bas).CopyTo(o2.AsSpan(bas + bl.Length));
+        foreach (var k in new[] { 0, 1, 3 }) if (h[k] > 0x1000) LE32.PutU(o2, k * 4, h[k] + (uint)bl.Length);
+        LE32.PutU(o2, Mat.TableOffset(o2) + dstIdx * 4, (uint)trailerOff);
+        return o2;
+    }
+
+    /// <summary>Every texture a material names (TXID entries in its TEXT blocks), non-zero.</summary>
+    internal static List<uint> MaterialTxids(byte[] mat, int idx)
+    {
+        var outl = new List<uint>();
+        if (Material(mat, idx) is not { } m) return outl;
+        for (int k = 0; k < m.Count; k++)
+        {
+            uint t = LE32.U(mat, m.Block + k * 12), v = LE32.U(mat, m.Block + k * 12 + 4), x = LE32.U(mat, m.Block + k * 12 + 8);
+            if (Tag(t) != "TEXT" || (x >> 16) != 3) continue;
+            for (int j = 0; j < (x & 0xffff); j++)
+                if (Tag(LE32.U(mat, (int)v + j * 12)) == "TXID" && LE32.U(mat, (int)v + j * 12 + 4) is var id && id != 0 && !outl.Contains(id)) outl.Add(id);
+        }
+        return outl;
+    }
+
     /// <summary>mat_clone_material: a clone of a material with its diffuse TXID swapped (and another level's render state ported).</summary>
-    internal static byte[] CloneMaterial(byte[] mat, int srcIdx, int dstIdx, int newTxid, string newName, (byte[] Mat, int Idx)? rstaFrom)
+    internal static byte[] CloneMaterial(byte[] mat, int srcIdx, int dstIdx, int newTxid, string newName, (byte[] Mat, int Idx)? rstaFrom, int? zbia = null)
     {
         var src = Material(mat, srcIdx) ?? throw new InvalidOperationException($"material {srcIdx} not resolvable");
+        // a chosen depth bias needs a render state of the clone's OWN (a plain clone shares its donor's)
+        if (zbia is not null && rstaFrom is null) rstaFrom = (mat, srcIdx);
         int diffK = -1, diffSub = 0, diffN = 0;
         for (int k = 0; k < src.Count; k++)
         {
@@ -243,6 +362,7 @@ static class PlaceAsset
                     while (blob.Count % 4 != 0) blob.Add(0);
                     v = (uint)off; x = (x & 0xffff0000) | (uint)(txt.Length + 1);
                 }
+                if (zbia is { } zb && Tag(t) == "ZBIA") v = (uint)zb;
                 ents.Add((t, v, x));
             }
             int rstaOff = Cur();
@@ -274,8 +394,32 @@ static class PlaceAsset
     }
 
     /// <summary>import_material: a texture + material carried in from the prop's own level.</summary>
-    static (byte[] Tex, byte[] Mat, int Idx) ImportMaterial(byte[] tex, byte[] mat, byte[] srcTex, int srcTxid, int donor, string label, (byte[], int) rstaFrom)
+    static (byte[] Tex, byte[] Mat, int Idx) ImportMaterial(byte[] tex, byte[] mat, byte[] srcTex, int srcTxid, int donor, string label, (byte[] Mat, int Idx) rstaFrom)
     {
+        // the material WHOLE, under its own name (so the next prop wearing it finds it by name), with
+        // every texture it uses; the old donor clone only when that cannot be read
+        try
+        {
+            var srcName = Material(rstaFrom.Mat, rstaFrom.Idx)?.Name;
+            var tbl0 = Mat.Table(mat);
+            int idx0 = Enumerable.Range(0, tbl0.Length).Where(i => tbl0[i] != 0).DefaultIfEmpty(-1).Max() + 1;
+            if (!string.IsNullOrEmpty(srcName) && idx0 > 0 && idx0 < tbl0.Length)
+            {
+                var t2 = tex;
+                var map = new Dictionary<uint, uint>();
+                int next = MaxTxid(tex, mat) + 1;
+                foreach (var id in MaterialTxids(rstaFrom.Mat, rstaFrom.Idx))
+                {
+                    var tb = SrcTexBlob(srcTex, (int)id) ?? throw new InvalidOperationException($"texture {id} is not in the source level");
+                    int nt = next++;
+                    t2 = TexInsert(t2, tb, nt);
+                    map[id] = (uint)nt;
+                }
+                var m2 = ImportWholeMaterial(mat, donor, rstaFrom.Mat, rstaFrom.Idx, idx0, map, srcName);
+                return (t2, m2, idx0);
+            }
+        }
+        catch (Exception e) { System.Diagnostics.Debug.WriteLine("whole material import: " + e.Message); }
         var blob = SrcTexBlob(srcTex, srcTxid) ?? throw new InvalidOperationException($"texture {srcTxid} is not in the source level");
         int newTxid = MaxTxid(tex, mat) + 1;
         tex = TexInsert(tex, blob, newTxid);
@@ -454,8 +598,10 @@ static class PlaceAsset
             {
                 var code = Path.GetFileName(dir);
                 if (!(code.Length == 3 && code[0] is 'C' or 'c' && char.IsDigit(code[1]) && char.IsDigit(code[2]))) continue;
+                // ⚠ the level as SHIPPED: its .ORIG when a mod was installed into it (an asset is
+                // found by its chunks, and a mod's textures must not ride into a built level)
                 foreach (var z in Directory.GetFiles(dir, "*.zip"))
-                    d.TryAdd(Path.GetFileNameWithoutExtension(z), new Source { Zip = z });
+                    d.TryAdd(Path.GetFileNameWithoutExtension(z), new Source { Zip = File.Exists(z + ".ORIG") ? z + ".ORIG" : z });
             }
         }
         return d;
@@ -469,11 +615,15 @@ static class PlaceAsset
         public required int TerrainPrim;
     }
 
-    static List<TerrainPass.Host> Spend(List<TerrainPass.Host> rows, HashSet<int> used)
-    {
-        var gone = rows.Where(h => used.Contains(h.PrimIdx)).Select(h => h.Prim).ToHashSet();
-        return [.. rows.Where(h => !used.Contains(h.PrimIdx) && (!gone.Contains(h.Prim) || h.Prim == 0))];
-    }
+    /// <summary>
+    /// The hosts still free. ⚠ Only a prim that was taken over IN PLACE (its header rewritten for the
+    /// new prop) is gone for every entity sharing it; a prop that gets a prim of its own only repoints
+    /// its entity, and the others sharing the old mesh stay free. The old rule dropped all of them, so
+    /// a template whose props are instances of a few meshes ran out at ~94 of its 311 entities (the author
+    /// 2026-12-03: "think we just need too make the cap unlimited" -- 9 trees were never built).
+    /// </summary>
+    static List<TerrainPass.Host> Spend(List<TerrainPass.Host> rows, HashSet<int> used, HashSet<int> hijacked)
+        => [.. rows.Where(h => !used.Contains(h.PrimIdx) && (h.Prim == 0 || !hijacked.Contains(h.Prim)))];
 
     /// <summary>
     /// place_asset. <paramref name="world"/> is the prop's world orientation (row-major, world = M·v,
@@ -503,15 +653,23 @@ static class PlaceAsset
         // a moment after the level loaded (the author 2026-12-01: three samurai bodies the catalogue calls
         // "Ground"). Refused, with the reason in the build log.
         if (IsCharacter(src.Mat, parts)) throw new InvalidOperationException("this is a character's body (a skinned mesh), not a prop — the game can't draw one standing still, it crashes");
+        // THE HITBOX: the passes the prop's collision record tests where it ships -- a "_Glacier/Collision"
+        // mesh, or (most props) its visible mesh itself; a box hull only for a prop with no record
+        // ⚠ a pass in the record BLOCKS only with a character-collision bit (desc word 5 & 0x70): C01's
+        // walls/floors/ground are 0x7A/0x172/0x52, its collision meshes 0x70/0x60, while plants, water
+        // surfaces and decorative wood are 0x102 -- in the record for the camera and arrows only. A
+        // record that blocks nothing is walk-through, as in the game; a box hull only with no record.
+        var hitDescs = Coll.RecordDescs(src.Prm, src.Oct, srcPrim);
+        bool IsHit(PrmPart q) => q.Collision || (q.Desc != 0 && hitDescs.Contains(q.Desc) && q.Words.Length > 5 && (q.Words[5] & Coll.BlockBits) != 0);
         bool madeHull = false;
-        if (!parts.Any(p => p.Collision) && BoxHull(parts) is { } hull) { parts = [.. parts, hull]; madeHull = true; }
+        if (!parts.Any(IsHit) && hitDescs.Count == 0 && BoxHull(parts) is { } hull) { parts = [.. parts, hull]; madeHull = true; }
         var (stoc, _) = Prm.Toc(src.Prm);
         var srcPrimWords = LE32.Words(src.Prm, Prm.Chunk(src.Prm, stoc, srcPrim, 64)!.Value, 16);
         int need = 0;
-        foreach (var cp in parts.Where(q => q.Collision)) need += Math.Max(1, (TrianglesOf(cp) + 31) / 32);
+        foreach (var cp in parts.Where(IsHit)) need += Math.Max(1, (TrianglesOf(cp) + 31) / 32);
 
         // the host: a record to take over, followed by the static world, on, nearest the drop point
-        var hosts = Spend(survey.Rows, used);
+        var hosts = Spend(survey.Rows, used, lv.HijackedPrims);
         foreach (var h in hosts) h.Distance = (long)Math.Round(Math.Max(Math.Abs(h.Pos[0] - worldPos[0]), Math.Max(Math.Abs(h.Pos[1] - worldPos[1]), Math.Abs(h.Pos[2] - worldPos[2]))), MidpointRounding.ToEven);
         hosts = [.. hosts.OrderBy(h => !h.Takeover).ThenBy(h => !h.Static).ThenBy(h => !h.Active).ThenBy(h => h.Distance)];
         if (need > 1 && hosts.Count > 0)
@@ -534,6 +692,7 @@ static class PlaceAsset
         var newPrm = app.Prm;
         int primId = app.Prim;
         int? hijack = host.Takeover ? host.Prim : null;
+        if (hijack is { } hp) lv.HijackedPrims.Add(hp);
         if (hijack is { } hj)
         {
             var (ntoc, _) = Prm.Toc(newPrm);
@@ -549,26 +708,30 @@ static class PlaceAsset
         lv.Set(".mat", mat); lv.Set(".tex", tex);
 
         var oct = lv.Get(".oct");
-        var coll = parts.Select((q, k) => (q, k)).Where(t => t.q.Collision).Select(t => app.Descs[t.k]).ToList();
+        var coll = parts.Select((q, k) => (q, k)).Where(t => IsHit(t.q)).Select(t => app.Descs[t.k]).ToList();
+        // only a pure collision pass is flagged collision-only; a visible pass that is also the hitbox stays drawn
+        var collOnly = parts.Select((q, k) => (q, k)).Where(t => t.q.Collision).Select(t => app.Descs[t.k]).ToList();
         string? collNote = null;
         if (coll.Count > 0)
         {
             try
             {
-                foreach (var d in coll) SetDescFlags(newPrm, d, 0x102);
-                if (hijack is { } hj2)
+                foreach (var d in collOnly) SetDescFlags(newPrm, d, 0x102);
+                // a record of its OWN, sized to its whole hitbox (as the terrain bands have): taking over
+                // a host's record, or shaping one after the terrain's, capped it at their slot counts --
+                // with the real hitboxes that left most props "partly solid (1 of 20 strips)"
+                var (ntoc, _) = Prm.Toc(newPrm);
+                int po = Prm.Chunk(newPrm, ntoc, primId, 64)!.Value;
+                if (LE32.U(newPrm, po + 28) == 0)
                 {
-                    var (ntoc, _) = Prm.Toc(newPrm);
-                    uint w7 = LE32.U(newPrm, Prm.Chunk(newPrm, ntoc, hj2, 64)!.Value + 28);
-                    var o2 = (byte[])oct.Clone();
-                    Coll.TakeOverMany(newPrm, o2, hj2, coll, w7);
-                    oct = o2;
+                    // a new prim has no record to copy the header of: lend it the terrain's
+                    int tpo = Prm.Chunk(newPrm, ntoc, survey.TerrainPrim, 64) ?? throw new InvalidOperationException("this scene has no terrain record to shape collision after");
+                    uint tw7 = LE32.U(newPrm, tpo + 28);
+                    if (tw7 == 0) throw new InvalidOperationException("this scene has no terrain record to shape collision after");
+                    LE32.PutU(newPrm, po + 28, tw7);
                 }
-                else
-                {
-                    var terr = LevelRecord(oct, newPrm, survey.TerrainPrim) ?? throw new InvalidOperationException("this scene has no terrain record to shape collision after");
-                    oct = OwnCollision(newPrm, oct, primId, coll, terr);
-                }
+                oct = Coll.OwnRecord(newPrm, oct, primId, coll);
+                shortOf = false;
             }
             catch (Exception e) { collNote = e.Message; }
         }
@@ -608,10 +771,34 @@ static class PlaceAsset
                 var o3 = (byte[])lv.Get(".oct").Clone();
                 var idx = new Oct.Index(o3, Oct.Walk(o3, Oct.FirstRecord(lv.Get(".prm"))));
                 double[] now = [stand[0] + obb[0], stand[1] + obb[1], stand[2] + obb[2], stand[0] + obb[3], stand[1] + obb[4], stand[2] + obb[5]];
-                if (Oct.Relocate(o3, idx, hostAuthored, now, lv.ClaimedOct)) moved = 1;
+                if (Oct.Relocate(o3, idx, hostAuthored, now, lv.ClaimedOct) is not null) moved = 1;
                 lv.Set(".oct", o3);
             }
             catch { }
+        }
+        // ⚠ no static entry = the game never tests this prop's collision, whatever its record holds
+        // (the author 2026-12-02, EPIC2: ~50 of 70 trees walk-through while the log said "solid"). Its
+        // collision mesh is handed to the ground band under it instead (SharedGround, after all props).
+        bool orphan = moved == 0 && collNote is null;
+        if (orphan)
+        {
+            var (ntoc, nnum) = Prm.Toc(newPrm);
+            var cparts = coll.Select(d => Prm.MeshFromDesc(newPrm, ntoc, nnum, d)).OfType<PrmPart>().ToList();
+            if (cparts.Count > 0) lv.Orphans.Add(new SharedGround.Orphan(name, cparts, world, stand));
+            else collNote = "its collision mesh could not be read back";
+        }
+        // its FOOTPRINT, for the navmesh: the world box of what you bump into (its collision passes),
+        // so a samurai paths round the trunk, not round the canopy
+        if (collNote is null)
+        {
+            double[] lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+            foreach (var cp in parts.Where(IsHit))
+                foreach (var (x, y, z) in cp.Positions())
+                {
+                    var wv = Apply(world, x, y, z);
+                    for (int a = 0; a < 3; a++) { lo[a] = Math.Min(lo[a], wv[a] + stand[a]); hi[a] = Math.Max(hi[a], wv[a] + stand[a]); }
+                }
+            if (lo[0] < hi[0]) lv.Footprints.Add([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
         }
 
         // the host switched on with the terrain entity's control word, its declaration's mesh id ours
@@ -627,8 +814,44 @@ static class PlaceAsset
             lv.Set(".gms", SceneGraph.GmsCompress(gms, slack));
         }
         used.Add(host.PrimIdx);
-        var solid = collNote is null ? (shortOf ? $"partly solid ({host.Objects} of {need} collision strips fit)" : madeHull ? "solid (box hull)" : "solid") : "walk-through: " + collNote;
+        var solid = collNote is null ? (shortOf ? $"partly solid ({host.Objects} of {need} collision strips fit)" : madeHull ? "solid (box hull)"
+                    : parts.Any(q => q.Collision) ? "solid" : "solid (its own mesh, as in the game)") : "walk-through: " + collNote;
+        if (orphan && collNote is null) solid += " — via the ground";
         return $"{name} — {solid}";
+    }
+
+    /// <summary>
+    /// breakables.asset_meshes: one library asset's passes appended to the level (materials resolved
+    /// or imported, as a prop placement does). Nothing is repointed: the caller decides what draws it.
+    /// Returns its new prim, its collision desc ids (a box hull when it ships none) and its local box.
+    /// </summary>
+    public static (int Prim, List<int> CollDescs, double[] BBox) AppendAsset(LevelFile lv, string assetsDir, string assetId, Dictionary<string, Source> levels)
+    {
+        var aj = Path.Combine(assetsDir, "entities", assetId, "asset.json");
+        var rec = JsonNode.Parse(PyStudio.JsonText(aj)) as JsonObject ?? throw new InvalidOperationException("no asset.json");
+        string name = rec["name"]?.ToString() ?? "asset";
+        Source? src = null; List<PrmPart> parts = []; int srcPrim = 0;
+        foreach (var where in rec["found_in"] as JsonArray ?? [])
+        {
+            if (where is not JsonObject w || !levels.TryGetValue(w["level"]?.ToString() ?? "", out var cand)) continue;
+            int prim = (int)PyStudio.N(w["prim"]);
+            var allp = Prm.PropParts(cand.Prm, cand.Mat, prim);
+            var vis = allp.Where(q => !q.Collision).ToList();
+            if (vis.Count > 0 && PartsId(vis) == assetId) { src = cand; parts = allp; srcPrim = prim; break; }
+        }
+        if (src is null) throw new InvalidOperationException($"could not read {name} from any level it was found in");
+        if (!parts.Any(p => p.Collision) && BoxHull(parts) is { } hull) parts = [.. parts, hull];
+        var (stoc, _) = Prm.Toc(src.Prm);
+        var words = LE32.Words(src.Prm, Prm.Chunk(src.Prm, stoc, srcPrim, 64)!.Value, 16);
+        var prm = lv.Get(".prm"); var mat = lv.Get(".mat"); var tex = lv.Get(".tex");
+        var chosen = ResolveMaterials(prm, ref mat, ref tex, parts, src.Mat, src.Tex, name.Length > 20 ? name[..20] : name);
+        var app = Prm.AppendPropChunks(prm, parts, q => chosen[q], words);
+        var coll = parts.Select((q, k) => (q, k)).Where(t => t.q.Collision).Select(t => app.Descs[t.k]).ToList();
+        foreach (var d in coll) SetDescFlags(app.Prm, d, 0x102);
+        lv.Set(".prm", app.Prm); lv.Set(".mat", mat); lv.Set(".tex", tex);
+        var visPts = parts.Where(p => !p.Collision).SelectMany(p => p.Positions()).ToList();
+        double[] bb = visPts.Count > 0 ? [visPts.Min(q => q.X), visPts.Min(q => q.Y), visPts.Min(q => q.Z), visPts.Max(q => q.X), visPts.Max(q => q.Y), visPts.Max(q => q.Z)] : app.BBox;
+        return (app.Prim, coll, bb);
     }
 
     /// <summary>asset_library.parts_id: one sha1 over the visible passes, in order.</summary>

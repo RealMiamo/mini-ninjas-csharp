@@ -254,7 +254,7 @@ static class GrassPass
     /// entity of the terrain's group. Returns the build log lines.
     /// </summary>
     public static List<string> Install(LevelFile lv, JsonArray patches, int terrainPrim, double[] pos, double w, double d, double[] heights, int cells,
-                                       Dictionary<string, PlaceAsset.Source> shipped, string? catalogueJson)
+                                       Dictionary<string, PlaceAsset.Source> shipped, string? catalogueJson, int? terrainGroup = null)
     {
         var steps = new List<string>();
         if (patches.Count == 0) return steps;
@@ -271,7 +271,11 @@ static class GrassPass
         foreach (var (p, i, _) in blocks)
             if (SceneGraph.OwnerObject(objs, i) is { } rec) primIdxOf[rec.Index - 1] = (i, p);
         int? ti = blocks.Where(b => b.Prim == terrainPrim).Select(b => (int?)b.PrimIdx).FirstOrDefault();
-        int? group = ti is { } tii && SceneGraph.OwnerObject(objs, tii) is { } trec ? trec.Parent : null;
+        // ⚠ the group of the template's OWN terrain entity, not of whatever entity now carries the
+        // first band: a group is culled as a unit, and a grass handed to a scatter of a far-off group
+        // never shows (the author 2026-12-03: "i cant see the grass on epic2" -- the bands moved onto hosts
+        // all over the template, and the grass followed band 1's group)
+        int? group = terrainGroup ?? (ti is { } tii && SceneGraph.OwnerObject(objs, tii) is { } trec ? trec.Parent : null);
         var hosts = ents.Where(s => s.Group == group && primIdxOf.ContainsKey(s.I)).OrderBy(s => s.On).ThenBy(s => s.I).ToList();
         int used = 0, grown = 0;
         for (int n = 0; n < patches.Count; n++)
@@ -282,10 +286,18 @@ static class GrassPass
             var kind = kinds.FirstOrDefault(k => k.Name == want) ?? kinds.FirstOrDefault();
             if (kind is null || template is null) { steps.Add("⚠ grass: this level has no grass to copy"); continue; }
             int? material = null;
+            int descTemplate = kind.Desc ?? template.Value;
             if (!kind.Local)
             {
                 try { material = ImportKind(prm, ref mat, ref tex, kind, template.Value, shipped); }
                 catch (Exception e) { steps.Add($"⚠ grass {kind.Name}: could not import — {e.Message}"); continue; }
+                // ⚠ ITS OWN SETTINGS, not the template grass's (the author 2026-12-03: local grass shows, imported
+                // does not): a kind's description carries its blade type (+0x44), sizes, colour, draw
+                // distances and its own placement table (+0xD4); a bush texture drawn with a grass blade's
+                // settings came out invisible. The kind's description is copied from its level, its
+                // placement table with it, and the patch is built from that.
+                try { (prm, descTemplate) = ImportDesc(prm, kind, shipped); }
+                catch (Exception e) { steps.Add($"⚠ grass {kind.Name}: its own settings could not be read ({e.Message}) — built with this level's grass settings"); }
             }
             var (verts, faces) = Surface(cellIds, heights, cells, w, d);
             if (faces.Count == 0) continue;
@@ -293,7 +305,7 @@ static class GrassPass
             var host = hosts[used++];
             int seed = patch["seed"] is { } sd && PyStudio.N(sd) != 0 ? (int)PyStudio.N(sd) : n + 1;
             int prim;
-            (prm, prim) = AppendScatterPrim(prm, kind.Desc ?? template.Value, verts, faces, seed, host.Prim, material);
+            (prm, prim) = AppendScatterPrim(prm, descTemplate, verts, faces, seed, host.Prim, material);
             var (pidx, posIdx) = primIdxOf[host.I];
             ins[pidx].Num = prim;
             for (int k = 0; k < 3; k++) ins[posIdx[k]].Num = (float)pos[k];
@@ -306,6 +318,7 @@ static class GrassPass
             }
             SceneGraph.SetActive(gms, host.I, true);
             SceneGraph.WriteField(gms, host.I, SceneGraph.PrimitiveOff, (uint)prim);
+            lv.ReservedPrims.Add(prim);                     // no prop may take this entity over later
             grown++;
             steps.Add($"grass: {Pretty(kind.Name)} on {faces.Count} cell{(faces.Count == 1 ? "" : "s")}{(kind.Local ? "" : " (imported)")}");
         }
@@ -316,6 +329,54 @@ static class GrassPass
         return steps;
     }
 
+    /// <summary>
+    /// A kind's own scatter description and placement table copied in from the level that ships it.
+    /// Returns the new prm and the description's id (a template for AppendScatterPrim, which replaces
+    /// its geometry, bounds, counts and material).
+    /// </summary>
+    static (byte[] Prm, int Desc) ImportDesc(byte[] prm, Kind kind, Dictionary<string, PlaceAsset.Source> shipped)
+    {
+        if (kind.Level is null || !shipped.TryGetValue(kind.Level, out var src)) throw new InvalidOperationException("its level is not installed");
+        var (stoc, snum) = Prm.Toc(src.Prm);
+        byte[]? desc = null;
+        for (int i = 0; i < snum && desc is null; i++)
+        {
+            var c = Chunk(src.Prm, i);
+            if (c.Length != DescSize || LE32.U(c, 0) != DescMagic) continue;
+            var name = Mat.Name(src.Mat, (int)(LE32.U(c, 0x10) >> 16));
+            if (name == kind.Material || name.Split('/')[^1] == kind.Name) desc = c;
+        }
+        if (desc is null) throw new InvalidOperationException("no description of it in " + kind.Level);
+        var table = Chunk(src.Prm, (int)LE32.U(desc, 0xD4));
+        if (table.Length < 128) throw new InvalidOperationException("its placement table is missing");
+        var d = (byte[])desc.Clone();
+        var (np, ids) = AppendChunks(prm, [table, d]);
+        LE32.PutU(np, (int)LE32.U(np, (int)LE32.U(np, 0) + ids[1] * 16) + 0xD4, (uint)ids[0]);   // the copy points at its table
+        return (np, ids[1]);
+    }
+
+    /// <summary>Chunks appended, with a new TOC (as AppendPropChunks does). Returns the new prm and their ids.</summary>
+    static (byte[] Prm, int[] Ids) AppendChunks(byte[] prm, List<byte[]> chunks)
+    {
+        var (toc, num) = Prm.Toc(prm);
+        var outb = new List<byte>(prm.Length + chunks.Sum(c => c.Length) + num * 16 + 256);
+        outb.AddRange(prm);
+        var at = new List<(int Off, int Size)>();
+        foreach (var c in chunks)
+        {
+            while (outb.Count % 16 != 0) outb.Add(0);
+            at.Add((outb.Count, c.Length));
+            outb.AddRange(c);
+        }
+        while (outb.Count % 16 != 0) outb.Add(0);
+        int newToc = outb.Count;
+        outb.AddRange(prm.AsSpan(toc, num * 16).ToArray());
+        foreach (var (o, s) in at) { var e = new byte[16]; LE32.PutU(e, 0, (uint)o); LE32.PutU(e, 4, (uint)s); LE32.PutU(e, 8, 1); outb.AddRange(e); }
+        var res = outb.ToArray();
+        LE32.PutU(res, 0, (uint)newToc); LE32.PutU(res, 4, (uint)(num + at.Count)); LE32.PutU(res, 8, (uint)newToc);
+        return (res, [.. Enumerable.Range(num, at.Count)]);
+    }
+
     static string Pretty(string n) => n.Replace("Plant_", "").Replace("_Scatter", "").Replace("_ALL", "").Replace('_', ' ');
 
     /// <summary>_import_kind: the grass's texture copied in and a local scatter material cloned onto it.</summary>
@@ -324,6 +385,28 @@ static class GrassPass
         if (PlaceAsset.MaterialByName(mat, kind.Material) is { } local && local > 0) return local;
         if (kind.Level is null || !shipped.TryGetValue(kind.Level, out var src)) throw new InvalidOperationException($"{kind.Name} comes from a level that is not installed");
         int donor = (int)(LE32.U(Chunk(prm, template), 0x10) >> 16);
+        // the grass's own material WHOLE (its wobble, colours, render state and sort words), as props
+        // now import theirs; a clone of the local scatter material only if that cannot be read
+        if (PlaceAsset.MaterialByName(src.Mat, kind.Material) is { } sidx)
+        {
+            try
+            {
+                var t2 = tex; var map = new Dictionary<uint, uint>();
+                int next = GroundPass.MaxTxidAll(tex, mat) + 1;
+                foreach (var id in PlaceAsset.MaterialTxids(src.Mat, sidx))
+                {
+                    var tb = PlaceAsset.SrcTexBlob(src.Tex, (int)id) ?? throw new InvalidOperationException($"texture {id} is not in {kind.Level}");
+                    t2 = PlaceAsset.TexInsert(t2, tb, next); map[id] = (uint)next; next++;
+                }
+                var tb0 = Mat.Table(mat);
+                int ni = Enumerable.Range(0, tb0.Length).Where(i => tb0[i] != 0).DefaultIfEmpty(-1).Max() + 1;
+                if (ni <= 0 || ni >= tb0.Length) throw new InvalidOperationException("the material table is full");
+                mat = PlaceAsset.ImportWholeMaterial(mat, donor, src.Mat, sidx, ni, map, kind.Material);
+                tex = t2;
+                return ni;
+            }
+            catch { }
+        }
         var blob = PlaceAsset.SrcTexBlob(src.Tex, kind.Txid) ?? throw new InvalidOperationException($"texture {kind.Txid} is not in {kind.Level}");
         int newTxid = GroundPass.MaxTxidAll(tex, mat) + 1;
         tex = PlaceAsset.TexInsert(tex, blob, newTxid);

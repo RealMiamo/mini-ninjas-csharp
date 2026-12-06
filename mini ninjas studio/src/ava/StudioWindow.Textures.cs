@@ -67,7 +67,10 @@ public partial class StudioWindow
             {
                 (byte[] Rgba, int W, int H)? t = null;
                 if (p.Png is { } png) { if (!cache.TryGetValue(png, out t)) cache[png] = t = DecodePng(png); }
-                list.Add(new SceneView.Part(p.Group, p.Pos, p.Idx, p.Uv, t?.Rgba, t?.W ?? 0, t?.H ?? 0, p.Cut));
+                // a pass the game blends by vertex alpha (snow over bark) is drawn so, after the solid ones
+                float[]? col = null;
+                if (p.Alpha is { } va) { col = new float[va.Length * 4]; for (int k = 0; k < va.Length; k++) { col[k * 4] = col[k * 4 + 1] = col[k * 4 + 2] = 1; col[k * 4 + 3] = va[k]; } }
+                list.Add(new SceneView.Part(p.Group, p.Pos, p.Idx, p.Uv, t?.Rgba, t?.W ?? 0, t?.H ?? 0, p.Cut, col, Blend: col is not null));
             }
             return (list, src);
         });

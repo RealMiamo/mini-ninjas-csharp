@@ -10,8 +10,8 @@ namespace MiniNinjas.Studio.Ava;
 
 /// <summary>
 /// Model Studio's default browse list: the NINJAS FIRST (Hiro, the Ninja Master, Futo, Suzume, Tora,
-/// Kunoichi, Shun) -- each opening its targets -- then the named props -- the Python studio's subjects and entity
-/// catalogue, copied in from it (Settings ▸ Python Mod Studio).
+/// Kunoichi, Shun) -- each opening its targets -- then the named props -- the ninjas built from the game (SubjectsBuild)
+/// and the props imported from the game's catalogue.
 /// </summary>
 /// <remarks>
 /// (the author 2026-11-30: "in mod studio tab i also need the default browse option where the ninjas show up
@@ -66,7 +66,7 @@ public partial class StudioWindow
         _rows = rows;
         _meshList.ItemsSource = rows.Select(RowControl).ToList();
         if (!have && ents.Count == 0)
-            SetHint(_mState, "The ninjas and named props come from the Python Mod Studio — copy them in under Settings ▸ Python Mod Studio. (Game archives still work.)", "warn");
+            SetHint(_mState, _gameDataTask is not null ? "Reading the ninjas from the game…" : "The ninjas are read from the game — set the game folder in Settings.", "warn");
         else
             SetHint(_mState, $"{rows.Count(r => r.Kind == "subject")} ninjas · {props.Count} props", "ok");
         if (Program.StartTarget is { } st && PyStudio.Targets.FirstOrDefault(x => x.Key == st) is { } stt)

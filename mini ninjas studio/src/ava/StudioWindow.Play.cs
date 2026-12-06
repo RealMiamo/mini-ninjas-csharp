@@ -34,22 +34,21 @@ public partial class StudioWindow
             if (playDir is null) { ShowPlayResult("Can't start the game", ["No game found. Set the game folder in Settings, or keep the C# launcher (with its ModdedGame copy) beside this studio."], null); return; }
             var tools = LevelBuild.LauncherTools(Api.AppDir);
             if (tools is null) { ShowPlayResult("Can't start the game", ["The launcher's tools (tools\\mninject.exe and tools\\MiniNinjasOverlay.dll) were not found — they put the console into the game."], null); return; }
-            var baseZip = LevelBuild.FindBase(playDir) ?? LevelBuild.FindBase(_api.GamePath());
-            if (baseZip is null) { ShowPlayResult("Can't build", [$"The template level (Scenes\\Locations\\{LevelBuild.BaseCode}\\{LevelBuild.BaseStem}.zip) is missing — the launcher installs it."], null); return; }
             if (LevelBuild.GameRunning(playDir)) { ShowPlayResult("Close the game first", ["Mini Ninjas is running. Close it, then press ▶ Build & Play again — the levels are replaced in its folder, and a running game keeps the old ones."], null); return; }
 
             Status(viewer: "building…");
             Toast($"Building {_projLevels.Count} level(s)…");
             var staged = LoadStaged();
             var log = new List<string>();
-            var levels = _projLevels.Select(l => (JsonObject)l.DeepClone()).ToList();
-            foreach (var l in levels) AnnotatePlacement(l);
-            var shipped = PlaceAsset.ShippedLevels(_api.GamePath(), playDir);
+            // the levels and the template exactly as an exported mod's levels are built (StudioWindow.LevelBake)
+            var levels = await ReadyLevels();
+            var shipped = PlaceAsset.ShippedLevels(BuildGame, _api.GamePath(), playDir);
             var assetsDir = Path.Combine(Api.AppDir, "game assets");
-            int spawnIdx = LevelBuild.TemplateSpawnIdx(baseZip);
             var names = new List<string>();
             await Task.Run(() =>
             {
+                var baseZip = LevelBase(playDir, log);
+                int spawnIdx = LevelBuild.TemplateSpawnIdx(baseZip);
                 // the last build's files out first: removed or renamed levels must not linger
                 foreach (var f in staged.Files) try { if (File.Exists(f)) File.Delete(f); } catch { }
                 foreach (var d in staged.Dirs) try { if (Directory.Exists(d) && !Directory.EnumerateFileSystemEntries(d).Any()) Directory.Delete(d); } catch { }

@@ -405,6 +405,18 @@ static class GroundPass
         }
         var (tw, th) = Mat.TextureDims(tex, Mat.DiffuseTxid(mat, look.Base) ?? 0);
         look.BaseUv = UvMapping(n, tw / (double)Math.Max(1, th), w, want?["uv"] as JsonObject);
+        // ⚠ a paint or path pass must have its ground's DEPTH BIAS: every shipped ground + _Alpha_ pair
+        // has the same ZBIA on both (TES 0-0..4-4, C10 likewise), the passes being coplanar. An imported
+        // overlay cloned from an unrelated donor kept ZBIA 0 over a ZBIA 2 ground and was drawn BEHIND
+        // it (the author 2026-12-04: "texture tool texture doesent display the texture in game")
+        int? baseBias = PlaceAsset.RstaInt(mat, look.Base, "ZBIA");
+        int Biased(ref byte[] m, int idx)
+        {
+            if (baseBias is not { } zb || PlaceAsset.RstaInt(m, idx, "ZBIA") == zb) return idx;
+            int ni = NextMaterial(m);
+            m = PlaceAsset.CloneMaterial(m, idx, ni, Mat.DiffuseTxid(m, idx) ?? 0, (Mat.Name(m, idx) is { Length: > 0 } nm ? nm : "Imported/Paint") + "_ZB" + zb, null, zb);
+            return ni;
+        }
         int side = n + 1;
         foreach (var l in (want?["layers"] as JsonArray ?? []).OfType<JsonObject>())
         {
@@ -425,6 +437,7 @@ static class GroundPass
                 matIdx = Resolve(prm, ref mat, ref tex, entry, name ?? srcObj?["name"]?.ToString(), "overlay", shipped);
             }
             catch (Exception e) { steps.Add($"⚠ paint layer {name}: {e.Message}"); continue; }
+            matIdx = Biased(ref mat, matIdx);
             int[]? rgb = Rgb(l["tint"]) ?? ((name ?? "").Contains("_white", StringComparison.OrdinalIgnoreCase) ? look.BaseRgb : Rgb(srcObj?["tint"]));
             var (lw, lh) = Mat.TextureDims(tex, Mat.DiffuseTxid(mat, matIdx) ?? 0);
             look.Layers.Add((matIdx, al, rgb, UvMapping(n, lw / (double)Math.Max(1, lh), w, l["uv"] as JsonObject)));
@@ -438,6 +451,7 @@ static class GroundPass
             try { matIdx = Resolve(prm, ref mat, ref tex, srcObj ?? new JsonObject { ["name"] = name }, name ?? srcObj?["name"]?.ToString(), "overlay", shipped); }
             catch (Exception e) { steps.Add($"⚠ path {name}: {e.Message}"); continue; }
             var (pw, ph) = Mat.TextureDims(tex, Mat.DiffuseTxid(mat, matIdx) ?? 0);
+            matIdx = Biased(ref mat, matIdx);
             look.Paths.Add((matIdx, p, Rgb(p["tint"]) ?? Rgb(srcObj?["tint"]), pw / (double)Math.Max(1, ph)));
         }
         return look;

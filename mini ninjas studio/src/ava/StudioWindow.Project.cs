@@ -69,6 +69,7 @@ public partial class StudioWindow
         if (old["py_scene"] is JsonNode ps) d["py_scene"] = ps.DeepClone();
         d["py_placed"] = BuildPyPlaced(out var cs);
         d["cs_items"] = cs;
+        if (old["ship_source_only"] is JsonNode so) d["ship_source_only"] = so.DeepClone();      // unbaked (StudioWindow.LevelBake)
         _projLevels[_projCur] = d;
     }
 
@@ -155,6 +156,7 @@ public partial class StudioWindow
         var scenes = (root["scenes"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
         if (scenes.Count == 0 && root["scene"] is JsonObject one) scenes.Add(one);
         var have = (Call(_api.entities())["items"] as JsonArray ?? []).OfType<JsonObject>().Select(o => Str(o, "id")).ToHashSet();
+        var inGame = _api.CatalogueRows().Select(e => e.Id).ToHashSet();       // the rest are imported from the game as the level loads
         int props = 0, missing = 0;
         foreach (var sc in scenes)
         {
@@ -176,12 +178,25 @@ public partial class StudioWindow
                     });
                     continue;
                 }
+                // an ENEMY (le_place_enemy): its kind, where he stands, which way he faces -- drawn
+                // with the kind's body, built as one of the template's own samurai
+                if (j["enemy"]?.ToString() is { Length: > 0 } ekind && j["pos"] is JsonArray { Count: 3 } ep)
+                {
+                    props++;
+                    items.Add(new JsonObject
+                    {
+                        ["entity"] = EnemyBody(ekind), ["enemy"] = ekind, ["label"] = j["name"]?.ToString() ?? ekind,
+                        ["pos"] = new JsonArray(D(ep[0]), D(ep[1]), D(ep[2])), ["rot_y"] = Num0(j["yaw"]), ["scale"] = 1,
+                        ["py"] = j.DeepClone(),
+                    });
+                    continue;
+                }
                 // ⚠ ORIGIN MODE: Python draws world = M·v + origin
                 var at = (j["origin"] as JsonArray is { Count: 3 } oa ? oa : j["pos"] as JsonArray) is { Count: 3 } pa ? pa : null;
                 if (at is null) continue;
                 props++;
                 var asset = j["asset"]?.ToString() ?? "";
-                if (!have.Contains(asset)) missing++;
+                if (!have.Contains(asset) && !inGame.Contains(asset)) missing++;
                 items.Add(new JsonObject
                 {
                     ["entity"] = asset, ["label"] = j["name"]?.ToString() ?? "prop",
@@ -197,6 +212,7 @@ public partial class StudioWindow
                 ["format"] = 2, ["name"] = sc["name"]?.ToString() ?? "scene", ["items"] = items,
                 ["terrain"] = doc["terrain"]?.DeepClone(), ["spawn"] = doc["spawn"]?.DeepClone(),
                 ["zones"] = doc["zones"]?.DeepClone(),
+                ["ship_source_only"] = doc["ship_source_only"]?.DeepClone(),
                 ["py_scene"] = sc.DeepClone(),
             });
         }
@@ -215,7 +231,7 @@ public partial class StudioWindow
         if (props > 0) bits.Add($"{props} prop(s)");
         if (tex > 0) bits.Add($"{tex} reskin(s)");
         if (layers > 0) bits.Add($"{layers} model(s)");
-        Toast($"Opened {ProjTitle}: {string.Join(", ", bits)}" + (missing > 0 ? $" — {missing} use props not copied here yet (Settings ▸ Python Mod Studio)." : "."));
+        Toast($"Opened {ProjTitle}: {string.Join(", ", bits)}" + (missing > 0 ? $" — {missing} use props this game's catalogue doesn't have." : "."));
         return true;
     }
 
@@ -346,6 +362,22 @@ public partial class StudioWindow
                 placed.Add(brkE);
                 continue;
             }
+            if (it.Enemy.Length > 0)
+            {
+                // le_place_enemy's record: the kind, where he stands, his yaw
+                var en = it.Py?.DeepClone() as JsonObject ?? new JsonObject
+                {
+                    ["id"] = "e" + (1 + placed.OfType<JsonObject>().Select(x => x["id"]?.ToString() ?? "").Where(x => x.StartsWith('e') && int.TryParse(x[1..], out _)).Select(x => int.Parse(x[1..])).DefaultIfEmpty(0).Max()),
+                };
+                en["enemy"] = it.Enemy;
+                en["asset"] = "enemy:" + it.Enemy;
+                en["name"] = it.P.Label;
+                en["pos"] = new JsonArray(R2(it.P.Pos.X), R2(it.P.Pos.Y), R2(it.P.Pos.Z));
+                en["origin"] = new JsonArray(R2(it.P.Pos.X), R2(it.P.Pos.Y), R2(it.P.Pos.Z));
+                en["yaw"] = Math.Round(it.P.RotY, 1);
+                placed.Add(en);
+                continue;
+            }
             if (it.Entity.Length == 0) { csItems.Add(all[i]?.DeepClone()); continue; }
             var info = _lView.Info(it.P.Key);
             Matrix4x4 m;
@@ -416,6 +448,7 @@ public partial class StudioWindow
         if (level["zones"] is JsonArray zs) doc["zones"] = zs.DeepClone();
         if (level["py_placed"] is JsonArray pp) doc["placed"] = pp.DeepClone();               // edited this session
         if (level["cs_items"] is JsonArray cs) { if (cs.Count > 0) doc["cs_items"] = cs.DeepClone(); else doc.Remove("cs_items"); }
+        if (SourceOnly(level)) doc["ship_source_only"] = true; else doc.Remove("ship_source_only");
         doc["placed"] ??= new JsonArray();
         return sc;
     }
@@ -440,22 +473,7 @@ public partial class StudioWindow
                 if (f?.TryGetLocalPath() is not { } p) return;
                 path = p;
             }
-            var root = (JsonObject)_projRoot!.DeepClone();
-            root["format"] = "mn-mod-studio";
-            root["version"] ??= 1;
-            root["savedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-            var scenes = new JsonArray(_projLevels.Select((l, i) => (JsonNode?)ToPyScene(l, i == _projCur)).ToArray());
-            root["scenes"] = scenes;
-            root["scene"] = scenes.Count > 0 ? (_projCur >= 0 ? scenes[_projCur] : scenes[0])!.DeepClone() : null;
-            root["textures"] = ProjectTextures(root["textures"] as JsonObject);
-            root["layers"] = ProjectLayers();
-            var d = _api.ModDetails();
-            if (_modView is not null) d = new JsonObject { ["name"] = _modName.Text ?? "", ["author"] = _modAuthor.Text ?? "", ["version"] = _modVersion.Text ?? "1.0", ["description"] = _modDesc.Text ?? "" };
-            var mod = root["mod"] as JsonObject ?? new JsonObject { ["scope"] = "__all" };
-            foreach (var k in new[] { "name", "author", "version", "description" }) if (d[k] is { } v) mod[k] = v.DeepClone();
-            root["mod"] = mod;
-            if (d["name"] is { } mn) root["modName"] = mn.DeepClone();
-
+            var root = ProjectFile();
             var text = await Task.Run(() => root.ToJsonString(Indented));
             // ⚠ the first save over a file this session keeps the file as it was beside it
             if (File.Exists(path) && _backedUp.Add(Path.GetFullPath(path))) File.Copy(path, path + ".bak", overwrite: true);
@@ -467,6 +485,29 @@ public partial class StudioWindow
             Toast($"Saved {Path.GetFileName(path)} — {_projLevels.Count} level(s), {_slotCustom.Count} reskin(s), {_mLayers.Count} model(s).");
         }
         catch (Exception e) { Toast("could not save: " + e.Message); App.Log("save project", e); }
+    }
+
+    /// <summary>The project as a .mnstudio file (the Python format): what Save writes, and what an exported mod carries.</summary>
+    JsonObject ProjectFile()
+    {
+        EnsureProject();
+        StashCurrent();
+        var root = (JsonObject)_projRoot!.DeepClone();
+        root["format"] = "mn-mod-studio";
+        root["version"] ??= 1;
+        root["savedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+        var scenes = new JsonArray(_projLevels.Select((l, i) => (JsonNode?)ToPyScene(l, i == _projCur)).ToArray());
+        root["scenes"] = scenes;
+        root["scene"] = scenes.Count > 0 ? (_projCur >= 0 ? scenes[_projCur] : scenes[0])!.DeepClone() : null;
+        root["textures"] = ProjectTextures(root["textures"] as JsonObject);
+        root["layers"] = ProjectLayers();
+        var d = _api.ModDetails();
+        if (_modView is not null) d = new JsonObject { ["name"] = _modName.Text ?? "", ["author"] = _modAuthor.Text ?? "", ["version"] = _modVersion.Text ?? "1.0", ["description"] = _modDesc.Text ?? "" };
+        var mod = root["mod"] as JsonObject ?? new JsonObject { ["scope"] = "__all" };
+        foreach (var k in new[] { "name", "author", "version", "description" }) if (d[k] is { } v) mod[k] = v.DeepClone();
+        root["mod"] = mod;
+        if (d["name"] is { } mn) root["modName"] = mn.DeepClone();
+        return root;
     }
 
     /// <summary>Python's texture block: every slot's variants kept, ours added and made active.</summary>

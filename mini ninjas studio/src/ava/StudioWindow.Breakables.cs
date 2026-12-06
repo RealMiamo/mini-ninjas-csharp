@@ -22,7 +22,7 @@ public partial class StudioWindow
 {
     List<Breakables.Kind>? _brkKinds;
     Task? _brkLoading;
-    string _palCat = "props";
+    string _palCat = "all";
     const int BrkBase = -1000;
 
     string? TemplateZip()
@@ -45,7 +45,7 @@ public partial class StudioWindow
         {
             _brkKinds = t.Result;
             _brkLoading = null;
-            if (_levelView is not null && _palCat is "breakables" or "all") FilterPalette();
+            if (_levelView is not null) FilterPalette();          // the props list drops the breakables' meshes once their kinds are known
         }));
     }
 
@@ -144,7 +144,7 @@ public partial class StudioWindow
     Control PaletteChips()
     {
         var chips = new WrapPanel();
-        foreach (var (key, name, live) in new[] { ("all", "All", true), ("props", "Props", true), ("enemies", "Enemies", false), ("breakables", "Breakables", true), ("pickups", "Pickups", false), ("emitters", "Emitters", false), ("effects", "Effects", false), ("lights", "Lights", false), ("sounds", "Sounds", false) })
+        foreach (var (key, name, live) in new[] { ("all", "All", true), ("props", "Props", true), ("enemies", "Enemies", true), ("breakables", "Breakables", true), ("pickups", "Pickups", false), ("emitters", "Emitters", false), ("effects", "Effects", false), ("lights", "Lights", false), ("sounds", "Sounds", false) })
         {
             var c = new Button { Content = name };
             c.Classes.Add("chip");

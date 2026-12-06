@@ -61,10 +61,12 @@ static class RoomPasses
         float scale = LE32.F(d, 16);
         int n = Oct.ObjectCountAt(d, 0, objoff);
         var vols = new List<Volume>();
+        var seen = new HashSet<int>();
         for (int i = 0; i < n; i++)
         {
             int off = (int)LE32.U(d, objoff + i * 16);
             if (off + 84 > d.Length) continue;
+            if (!seen.Add(off)) continue;              // a real octree (the .rmc) lists a volume in every node it touches
             var v = new Volume { Aligned = LE32.U(d, off), Room = LE32.U(d, off + 0x4C), Obj = LE32.U(d, off + 0x50) };
             for (int k = 0; k < 9; k++) v.Matrix[k] = LE32.F(d, off + 4 + k * 4);
             for (int k = 0; k < 3; k++) { v.Cen[k] = LE32.F(d, off + 0x28 + k * 4); v.Pivot[k] = LE32.F(d, off + 0x34 + k * 4); v.Half[k] = LE32.F(d, off + 0x40 + k * 4); }
@@ -108,8 +110,21 @@ static class RoomPasses
     /// </summary>
     public static string SetBounds(LevelFile lv, double[] pos, double w, double d, double top, double margin = 4000.0, double height = 8000.0)
     {
-        if (!lv.Order.Any(n => n.EndsWith(".rmi", StringComparison.OrdinalIgnoreCase))) return "⚠ bounds: this level has no room tree";
-        var (origin, scale, vols) = ReadTree(lv.Get(".rmi"));
+        // ⚠ BOTH room trees (the author 2026-12-02, EPIC2: "when you walk too far out the terrain stops"):
+        // the .rmi says which room is DRAWN, the .rmc which room's collision is TESTED. Only the .rmi
+        // was ever grown (the Python editor too), so past the template's own room 3107 box in the .rmc
+        // -- about 70 to 150 m round the spawn -- the player stood in another room and the terrain
+        // bands (filed under room 3107's collision group) were no longer asked.
+        var drawn = SetBoundsIn(lv, ".rmi", pos, w, d, top, margin, height);
+        if (!lv.Order.Any(n => n.EndsWith(".rmc", StringComparison.OrdinalIgnoreCase))) return drawn;
+        var tested = SetBoundsIn(lv, ".rmc", pos, w, d, top, margin, height);
+        return drawn + "; collision rooms: " + tested;
+    }
+
+    static string SetBoundsIn(LevelFile lv, string ext, double[] pos, double w, double d, double top, double margin, double height)
+    {
+        if (!lv.Order.Any(n => n.EndsWith(ext, StringComparison.OrdinalIgnoreCase))) return "⚠ bounds: this level has no room tree";
+        var (origin, scale, vols) = ReadTree(lv.Get(ext));
         if (vols.Count == 0) return "⚠ bounds: the room tree is empty";
         double Size(Volume v) => Math.Abs((double)v.Half[0] * v.Half[1] * v.Half[2]);
         var inside = vols.Where(v => Enumerable.Range(0, 3).All(a => Math.Abs(pos[a] - v.Cen[a]) <= Math.Abs(v.Half[a]))).ToList();
@@ -124,9 +139,27 @@ static class RoomPasses
         var box = new Volume { Aligned = 1, Room = room, Obj = 0, Matrix = (float[])template.Matrix.Clone() };
         for (int a = 0; a < 3; a++) { box.Cen[a] = (float)cen[a]; box.Half[a] = (float)half[a]; }
         var keep = vols.Where(v => !(v.Room == room && v.Pivot.All(x => x == 0f) && Math.Abs(v.Cen[0] - pos[0]) < 1e-3 && Math.Abs(v.Cen[2] - pos[2]) < 1e-3)).ToList();
+        // ⚠ the game tests collision ROOM BY ROOM: each room has its own group of static trees, and
+        // only the room the player stands in is asked. The template's other rooms kept their volumes
+        // on top of a big terrain, so walking into one switched rooms and the ground under the player
+        // was no longer tested (the author 2026-12-02, EPIC2: "i fall frouh if i walk too far out"). Every
+        // other room's volume that overlaps the terrain is moved far below the world (the world room,
+        // the biggest, stays: it is the fallback outside every room).
+        int movedRooms = 0;
+        foreach (var v in keep)
+        {
+            if (v.Room == room || v == biggest) continue;
+            bool overlaps = true;
+            for (int a = 0; a < 3; a++)
+                if (Math.Abs(v.Cen[a] - cen[a]) > Math.Abs(v.Half[a]) + half[a]) { overlaps = false; break; }
+            if (!overlaps) continue;
+            v.Cen[1] = -200000f;
+            movedRooms++;
+        }
         keep.Add(box);
-        lv.Set(".rmi", BuildTree(origin, scale, keep));
-        return $"bounds {2 * half[0]:0} × {2 * half[2]:0} (the room the level is drawn in now covers the terrain)";
+        lv.Set(ext, BuildTree(origin, scale, keep));
+        return $"bounds {2 * half[0]:0} × {2 * half[2]:0} (the room the level is drawn in now covers the terrain"
+             + (movedRooms > 0 ? $"; {movedRooms} other room volume{(movedRooms == 1 ? "" : "s")} on it moved away)" : ")");
     }
 
     // ── water boxes and inside bounds ───────────────────────────────────────────────────────

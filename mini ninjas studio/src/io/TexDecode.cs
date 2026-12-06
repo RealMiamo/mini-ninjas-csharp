@@ -12,7 +12,7 @@ static class TexDecode
     static readonly (string Magic, string Fc)[] Magics =
         [("1TXD1TXD", "DXT1"), ("3TXD3TXD", "DXT3"), ("5TXD5TXD", "DXT5"), ("ABGRABGR", "ABGR"), ("4A614A61", "A4R4G4B4")];
 
-    public static (byte[] Rgba, int W, int H)? Decode(byte[] tex, int txid)
+    public static (byte[] Rgba, int W, int H)? Decode(byte[] tex, int txid, bool? punch = null)
     {
         foreach (var (magic, fc) in Magics)
         {
@@ -34,7 +34,7 @@ static class TexDecode
                     if (nu + 5 + ls0 > tex.Length) continue;
                     var px = tex.AsSpan(nu + 5, ls0).ToArray();
                     int w = sh, h = sw;                                   // transposed
-                    return (Entry(px, w, h, fc), w, h);
+                    return (Entry(px, w, h, fc, punch), w, h);
                 }
                 catch { continue; }
             }
@@ -42,9 +42,10 @@ static class TexDecode
         return null;
     }
 
-    static byte[] Entry(byte[] px, int w, int h, string fc) => fc switch
+    /// <summary><paramref name="punch"/>: null asks the 10% heuristic; a caller that KNOWS (the material is transparent) says so -- the tent canvas is 5.4% punch-through and decoded opaque (black) by the heuristic.</summary>
+    static byte[] Entry(byte[] px, int w, int h, string fc, bool? punch = null) => fc switch
     {
-        "DXT1" => Dxt(px, w, h, 1, PunchFraction(px, w, h) >= 0.10),
+        "DXT1" => Dxt(px, w, h, 1, punch ?? PunchFraction(px, w, h) >= 0.10),
         "DXT3" => Dxt(px, w, h, 3, false),
         "DXT5" => Dxt(px, w, h, 5, false),
         "ABGR" => px.AsSpan(0, Math.Min(px.Length, w * h * 4)).ToArray() is var a && a.Length == w * h * 4 ? a : Pad(a, w * h * 4),

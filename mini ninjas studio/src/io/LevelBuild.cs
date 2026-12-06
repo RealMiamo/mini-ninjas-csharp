@@ -49,6 +49,30 @@ static class LevelBuild
         return File.Exists(Path.Combine(gamePath, "ninja.exe")) ? gamePath : null;
     }
 
+    /// <summary>
+    /// The game as INSTALLED, for building from: when <paramref name="gamePath"/> is the launcher's
+    /// ModdedGame copy (mods already compiled into its levels), the install it mirrors -- the
+    /// launcher's config.json beside it names it. Else <paramref name="gamePath"/> itself.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ A level is built from the player's game by the launcher too (LevelMod): both must start from
+    /// the same untouched files, or a level Build &amp; Play showed is not the level a mod plays.
+    /// </remarks>
+    public static string PristineGame(string gamePath)
+    {
+        try
+        {
+            var full = Path.GetFullPath(gamePath).TrimEnd(Path.DirectorySeparatorChar, '/');
+            if (string.Equals(Path.GetFileName(full), "ModdedGame", StringComparison.OrdinalIgnoreCase)
+                && Path.Combine(Path.GetDirectoryName(full)!, "config.json") is var cfg && File.Exists(cfg)
+                && JsonNode.Parse(File.ReadAllText(cfg))?["game_path"]?.ToString() is { Length: > 0 } g
+                && File.Exists(Path.Combine(g, "ninja.exe")))
+                return g;
+        }
+        catch { }
+        return gamePath;
+    }
+
     /// <summary>The launcher's tools (mninject + overlay), beside its mods folder.</summary>
     public static string? LauncherTools(string appDir)
     {
@@ -127,6 +151,14 @@ static class LevelBuild
         else if (want is not null && have is not null)
         {
             var h = have.Value;
+            // the template terrain's own group, read before the terrain moves onto the band hosts:
+            // the grass must ride a scatter entity of it (a group is culled as a unit)
+            int? terrainGroup = null;
+            {
+                var ins0 = lv.ParsedPrp().Ins; var objs0 = SceneGraph.Walk(ins0);
+                foreach (var b in Bounds.Blocks(ins0))
+                    if (b.Prim == h.Prim && SceneGraph.OwnerObject(objs0, b.PrimIdx) is { } tr) { terrainGroup = tr.Parent; break; }
+            }
             tw = PyStudio.N(want["w"], h.W); td = PyStudio.N(want["d"], h.D);
             int cells = (int)PyStudio.N(want["cells"], TerrainPass.Cells);
             double[]? hs = (want["heights"] as JsonArray)?.Select(x => PyStudio.N(x)).ToArray();
@@ -152,7 +184,7 @@ static class LevelBuild
             // GRASS (scatter.install_grass): the game's own scatter fields grown on the painted cells
             if (want["grass"] is JsonArray { Count: > 0 } grass && grass.OfType<JsonObject>().Any(g => (g["cells"] as JsonArray)?.Count > 0))
             {
-                try { steps.AddRange(GrassPass.Install(lv, grass, builtPrim, at, tw, td, hs, cells, shipped, Path.Combine(assetsDir, "ground_palette", "grass_catalogue.json"))); }
+                try { steps.AddRange(GrassPass.Install(lv, grass, builtPrim, at, tw, td, hs, cells, shipped, Path.Combine(assetsDir, "ground_palette", "grass_catalogue.json"), terrainGroup)); }
                 catch (Exception e) { steps.Add("⚠ grass failed: " + e.Message); }
             }
             // how far the level is DRAWN: its room grown round the terrain, then the template's swim
@@ -174,8 +206,25 @@ static class LevelBuild
         // PROPS (asset_library.place_asset): each a real prop of the level -- its meshes and
         // materials carried in from the level it ships in, an entity of the level repointed at it,
         // its collision taken over or appended, turned exactly as the editor draws it
+        // ⚠ a TENT is a breakable, not a prop (the Python editor's "Tent (breakable)", the author
+        // 2026-12-02: "we need too make the tents breakiable"): any library X_Whole with an
+        // X_Remains is built on one of the template's breakable groups, its meshes and sound swapped in
+        var pairs = Breakables.Pairs(assetsDir).ToDictionary(p => p.WholeAsset);
+        // ⚠ a SAMURAI's body placed from the props list is an enemy, not a prop (a skinned body
+        // can't stand still as a prop -- it crashed the game): built as one of the template's own
+        // dormant samurai, switched on where it stands (the author 2026-12-02: "we are also missing the samurais")
+        var enemyOf = new Dictionary<string, string?>();
+        string? EnemyKind(JsonObject x)
+        {
+            if (x["enemy"]?.ToString() is { Length: > 0 } ek) return ek;
+            var id = x["entity"]?.ToString() ?? "";
+            if (id.Length == 0) return null;
+            if (!enemyOf.TryGetValue(id, out var k)) enemyOf[id] = k = Enemies.KindOfAsset(assetsDir, id);
+            return k;
+        }
         var props = (level["items"] as JsonArray ?? []).OfType<JsonObject>()
-            .Where(x => (x["entity"]?.ToString() ?? "").Length > 0 && (x["breakable"]?.ToString() ?? "").Length == 0).ToList();
+            .Where(x => (x["entity"]?.ToString() ?? "").Length > 0 && (x["breakable"]?.ToString() ?? "").Length == 0
+                        && !pairs.ContainsKey(x["entity"]!.ToString()) && EnemyKind(x) is null).ToList();
         if (props.Count > 0)
         {
             if (builtPrim == 0) steps.Add($"⚠ {props.Count} prop(s) NOT built: the level has no terrain to host them next to");
@@ -197,6 +246,9 @@ static class LevelBuild
                     catch (Exception e) { steps.Add($"⚠ {x["label"]}: NOT built — {e.Message}"); }
                 }
                 steps.Insert(steps.Count - Math.Min(steps.Count, props.Count), $"{ok} of {props.Count} prop{(props.Count == 1 ? "" : "s")} built:");
+                // props the level had no collision slot for: carried by the ground band under them
+                try { steps.AddRange(SharedGround.Apply(lv)); }
+                catch (Exception e) { steps.Add("⚠ sharing the ground's collision failed: " + e.Message); }
             }
         }
 
@@ -211,7 +263,41 @@ static class LevelBuild
             if (builtHeights is not null && TerrainPass.HeightAt(builtHeights, builtCells, tw, td, tpos, bx, bz) is { } gy && by - gy <= 220 + 40) by = gy;
             brk.Add(new Breakables.Wanted(x["breakable"]!.ToString(), [bx, by, bz], PyStudio.N(x["rot_y"]), Breakables.LootOf(x["loot"])));
         }
-        steps.AddRange(Breakables.Apply(lv, brk));
+        foreach (var x in (level["items"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if ((x["breakable"]?.ToString() ?? "").Length > 0 || !pairs.TryGetValue(x["entity"]?.ToString() ?? "", out var pair)) continue;
+            if (x["bw"] is not JsonArray { Count: 9 } bw || x["bs"] is not JsonArray { Count: 3 } bs) { steps.Add($"⚠ {x["label"]}: not shown in the editor this session, so its placement is unknown — open the level once, then build"); continue; }
+            double[] m = [.. bw.Select(v => PyStudio.N(v))];
+            double yaw = Math.Atan2(m[2], m[0]) * 180 / Math.PI;
+            var loot = x["loot"] is JsonObject ? Breakables.LootOf(x["loot"]) : new Dictionary<string, int> { ["Coins"] = 3 };   // a shipped tent drops 3 coins
+            brk.Add(new Breakables.Wanted("pair:" + pair.WholeAsset, [PyStudio.N(bs[0]), PyStudio.N(bs[1]), PyStudio.N(bs[2])], yaw, loot, pair));
+        }
+        steps.AddRange(Breakables.Apply(lv, brk, assetsDir, shipped));
+
+        // the navmesh: the template's was compiled for its own ground, so a samurai on ours walked the
+        // old village heights through the air (install_terrain_navmesh) -- built LAST of the ground
+        // work, with every solid prop and tent cut out of it, so enemies walk round them
+        if (builtHeights is not null)
+        {
+            try { steps.Add(Pf4.Install(lv, tw, td, tpos, builtHeights, builtCells, lv.Footprints)); }
+            catch (Exception e) { steps.Add("⚠ navmesh failed: " + e.Message); }
+        }
+
+        // enemies: each one of the template's own dormant samurai, on the ground where it was put
+        var foes = new List<Enemies.Wanted>();
+        foreach (var x in (level["items"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if ((x["breakable"]?.ToString() ?? "").Length > 0 || EnemyKind(x) is not { } kind) continue;
+            double[] p; double yaw = PyStudio.N(x["rot_y"]);
+            if (x["bs"] is JsonArray { Count: 3 } bs) p = [PyStudio.N(bs[0]), PyStudio.N(bs[1]), PyStudio.N(bs[2])];
+            else if (x["pos"] is JsonArray { Count: 3 } xp) p = [PyStudio.N(xp[0]), PyStudio.N(xp[1]), PyStudio.N(xp[2])];
+            else continue;
+            if (x["bw"] is JsonArray { Count: 9 } bw) yaw = Math.Atan2(PyStudio.N(bw[2]), PyStudio.N(bw[0])) * 180 / Math.PI;
+            if (builtHeights is not null && TerrainPass.HeightAt(builtHeights, builtCells, tw, td, tpos, p[0], p[2]) is { } gy && Math.Abs(p[1] - gy) <= 260) p[1] = gy;
+            foes.Add(new Enemies.Wanted(kind, p, yaw));
+        }
+        try { steps.AddRange(Enemies.Apply(lv, foes)); }
+        catch (Exception e) { steps.Add("⚠ enemies failed: " + e.Message); }
 
         lv.Write(outZip);
         return steps;

@@ -459,6 +459,10 @@ internal static class Panels
         if (mod["studio_version"]?.ToString() is { Length: > 0 } sv)
             outp.Add(Badge("Mod Studio v" + sv, ""));
 
+        // a prebaked level from an older level template/builder (LevelMod.Outdated): rebake it
+        if (mod["levels_outdated"] is JsonArray { Count: > 0 })
+            outp.Add(Badge("⚠ rebake levels", "newer"));
+
         var levels = mod["levels"];
         int levelCount = levels is JsonArray la ? la.Count
                        : levels is JsonValue lv && lv.TryGetValue<int>(out var li) ? li : 0;
@@ -662,6 +666,17 @@ internal static class Panels
                 Text = desc,
                 FontSize = 12,
                 Foreground = Brush.Parse("#8CFFFFFF"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 0),
+            });
+        if (mod["levels_outdated"] is JsonArray { Count: > 0 } stale)
+            body.Children.Add(new TextBlock
+            {
+                Text = "⚠ This mod's levels were baked with an older Mod Studio: "
+                     + string.Join("; ", stale.Select(x => x?.ToString())) + ". They still play as baked — "
+                     + "to get the improvements, open the mod's project in Mod Studio (it is inside the mod) and export it again, or unbake the levels so the launcher builds them.",
+                FontSize = 12,
+                Foreground = Brush.Parse("#FFE8BD6A"),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 8, 0, 0),
             });

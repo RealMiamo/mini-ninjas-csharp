@@ -40,12 +40,14 @@ public partial class StudioWindow
         /// <summary>A breakable's kind (the template's group key) and what it drops; "" for an ordinary piece.</summary>
         public string Breakable = "";
         public Dictionary<string, int> Loot = [];
+        /// <summary>An enemy's kind (Enemies.Kinds, e.g. "samurai_sword"): built as one of the template's own samurai, not as a prop.</summary>
+        public string Enemy = "";
 
         /// <summary>The same piece again (placing, duplicating): everything copied, the transform too.</summary>
         public LevelItem Copy() => new()
         {
             Scene = Scene, Archive = Archive, File = File, Vertex = Vertex, Index = Index, Entity = Entity, Mesh = Mesh,
-            Breakable = Breakable, Loot = new(Loot),
+            Breakable = Breakable, Loot = new(Loot), Enemy = Enemy,
             P = new Placed { Key = P.Key, Label = P.Label, Pos = P.Pos, RotY = P.RotY, Scale = P.Scale, Basis = P.Basis, AssetBasis = P.AssetBasis },
         };
     }
@@ -62,10 +64,7 @@ public partial class StudioWindow
 
     // palette
     readonly TextBox _palSearch = Inp("Search the palette…");
-    readonly ComboBox _palSource = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    readonly ListBox _palList = new();
     readonly TextBlock _palState = Hint("—");
-    List<JsonObject> _palMeshes = [];
     List<int> _palShown = [];
     LevelItem? _ghost;                         // the piece being placed, following the cursor
 
@@ -104,23 +103,16 @@ public partial class StudioWindow
         _lView.SceneHover += OnSceneHover;
 
         // ── left: the palette ──
-        _palSource.Classes.Add("inp");
-        _palSource.SelectionChanged += (_, _) => FillPalette();
         _palSearch.TextChanged += (_, _) => FilterPalette();
-        _palList.SelectionChanged += async (_, _) => await StartPlacingSafe();
-        // the palette is a grid of picture tiles
-        _palList.Classes.Add("tiles");
-        _palList.ItemsPanel = new Avalonia.Controls.Templates.FuncTemplate<Panel?>(() => new WrapPanel());
-        ScrollViewer.SetHorizontalScrollBarVisibility(_palList, Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled);
         var chips = PaletteChips();
         var palTop = new StackPanel
         {
             Children =
             {
                 Lab("▤  Palette"), _palSearch, WithTop(chips, 8),
-                Lab("Source", 8), _palSource, WithTop(_palState, 6),
+                WithTop(_palState, 8),
                 WithTop(Hint("Pick a piece, then click the ground to place it. Esc stops placing."), 6),
-                Lab("Props", 12),
+                Lab("Pieces", 12),
             },
         };
         var left = new DockPanel { Margin = new Thickness(12) };
@@ -129,7 +121,7 @@ public partial class StudioWindow
         var preview = BuildPalettePreview();
         DockPanel.SetDock(preview, Dock.Bottom);
         left.Children.Add(preview);
-        left.Children.Add(_palList);
+        left.Children.Add(AssetGrid());
 
         // ── centre: the scene, its tool strip, the help card, the empty state ──
         var help = new Border
@@ -301,61 +293,68 @@ public partial class StudioWindow
 
     List<JsonObject> _palNamed = [];
 
-    /// <summary>Source 0 = the named props (the Python studio's entities); then each game archive.</summary>
-    void FillSources()
-    {
-        int keep = _palSource.SelectedIndex;
-        _palSource.ItemsSource = new[] { "Named props (Python studio entities)" }.Concat(Archives.Select(a => $"{a.Scene} / {a.Archive}")).ToList();
-        _palSource.SelectedIndex = keep >= 0 && keep <= Archives.Count ? keep : 0;
-        FillPalette();
-    }
+    /// <summary>
+    /// The palette's props: the library's, then every prop of every level of the game (the catalogue).
+    /// The per-level raw mesh lists the Python studio's scan gave ("C01 / …" in a Source list) are gone
+    /// from the palette (the author 2026-12-04: "under all there is still a bunch of meshesh under the diffrent
+    /// levels"): every one of those meshes is a catalogue asset now, named, pictured and with its hitbox.
+    /// Levels that already hold such a piece still load and build it.
+    /// </summary>
+    void FillSources() => FillPalette();
 
     void FillPalette()
     {
-        int i = _palSource.SelectedIndex;
-        if (i == 0)
-        {
-            _palNamed = [.. (Call(_api.entities())["items"] as JsonArray ?? []).OfType<JsonObject>()];
-            _palMeshes = [];
-            if (_palNamed.Count == 0) SetHint(_palState, "No named props here yet — copy them in under Settings ▸ Python Mod Studio, or pick a game archive.", "warn");
-            else SetHint(_palState, $"{_palNamed.Count} named props", "ok");
-            FilterPalette();
-            return;
-        }
-        if (i < 1 || i > Archives.Count) return;
-        var (scene, archive, _) = Archives[i - 1];
-        _palMeshes = MeshesOf(scene, archive);
-        SetHint(_palState, $"{_palMeshes.Count:N0} pieces in {scene}", "ok");
+        _palNamed = NamedProps();
+        EnsureBreakables();
         FilterPalette();
     }
 
+    /// <summary>
+    /// The tiles of the chosen tab. ALL is everything: spawn, terrain, breakables, enemies and every
+    /// asset of the game (engine helpers and character bodies too, labelled); PROPS leaves out the
+    /// helpers and bodies. No cap: the grid only builds the rows on screen.
+    /// </summary>
     void FilterPalette()
     {
         var q = (_palSearch.Text ?? "").Trim();
         _palShown = [-1, -2];
-        var rows = new List<string> { "☗   Spawn point  (player start)", "▦   Terrain  (default, 50 × 50 m)" };
+        var rows = new List<string> { "Spawn point  (player start)", "Terrain  (default, 50 × 50 m)" };
         AddBreakableRows(rows, q);
-        if (_palCat == "breakables") { _palList.ItemsSource = PalRows(rows); return; }
-        if (_palSource.SelectedIndex == 0)
+        AddEnemyRows(rows, q);
+        if (_palCat is "breakables" or "enemies")
         {
-            for (int i = 0; i < _palNamed.Count; i++)
-            {
-                var name = Str(_palNamed[i], "name");
-                if (q.Length > 0 && !name.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
-                _palShown.Add(i);
-                rows.Add(name);
-            }
-            _palList.ItemsSource = PalRows(rows);
+            SetHint(_palState, _palCat == "enemies"
+                ? "Each enemy is one of the level's own samurai, switched on where you put him."
+                : "Each breakable takes one of the level's own breakable groups — loot and all.", "ok");
+            ShowTiles(rows);
             return;
         }
-        for (int i = 0; i < _palMeshes.Count; i++)
+        bool every = _palCat == "all";
+        // ⚠ NO DUPLICATES (the author 2026-12-02: "why is there a duplicate barrel and vase inside all
+        // tab"): a prop whose mesh IS a breakable kind is that breakable, listed once, there
+        var brk = _brkKinds?.Select(k => k.Asset).OfType<string>().ToHashSet() ?? [];
+        var terms = q.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // the props whose NAME matches first, then the ones that only match by texture or level
+        var byName = new List<int>(); var byOther = new List<int>();
+        for (int i = 0; i < _palNamed.Count; i++)
         {
-            var row = $"mesh {i + 1}   ·   {_palMeshes[i]["tris"]?.GetValue<int>() ?? 0:N0} tris";
-            if (q.Length > 0 && !row.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
-            _palShown.Add(i);
-            rows.Add(row);
+            var e = _palNamed[i];
+            if (brk.Contains(Str(e, "id"))) continue;
+            if (!every && (e["helper"] is not null || e["character"] is not null)) continue;
+            if (terms.Length == 0) { byName.Add(i); continue; }
+            var name = Str(e, "name").ToLowerInvariant();
+            if (terms.All(name.Contains)) { byName.Add(i); continue; }
+            var hay = Str(e, "q");
+            if (hay.Length > 0 && terms.All(hay.Contains)) byOther.Add(i);
         }
-        _palList.ItemsSource = PalRows(rows);
+        int matched = 0;
+        foreach (var i in byName.Concat(byOther)) { _palShown.Add(i); rows.Add(Str(_palNamed[i], "name")); matched++; }
+        SetHint(_palState, $"{matched:N0} {(every ? "game assets" : "props")}" + (terms.Length == 0 ? " · search a name or a texture: snow, bamboo, C09…" : ""), "ok");
+        ShowTiles(rows);
+        // the catalogue is this studio's own, read from the game: built the first time it is missing
+        var ga = Path.Combine(Api.AppDir, "game assets");
+        if (!MiniNinjas.Studio.IO.CatalogueBuild.HaveOwn(ga)) StartCatalogueBuild();
+        else if (!MiniNinjas.Studio.IO.CatalogueBuild.ThumbsCurrent(ga)) StartCatalogueBuild(picturesOnly: true);
     }
 
     async Task StartPlacingSafe()
@@ -379,8 +378,9 @@ public partial class StudioWindow
 
     async Task StartPlacing()
     {
-        int r = _palList.SelectedIndex, s = _palSource.SelectedIndex;
-        if (r < 0 || r >= _palShown.Count || s < 0 || s > Archives.Count) return;
+        int r = _pickOverride ?? -1;
+        _pickOverride = null;
+        if (r < 0 || r >= _palShown.Count) return;
         int pick = _palShown[r];
         if (pick == -1)
         {
@@ -391,6 +391,11 @@ public partial class StudioWindow
             if (_ghost is not null) StopPlacing();
             _placingSpawn = true;
             Status(right: "click the ground to put the spawn point · Esc stops");
+            return;
+        }
+        if (pick <= EnemyBase && EnemyBase - pick < MiniNinjas.Studio.IO.Enemies.Kinds.Length)
+        {
+            await StartPlacingEnemy(MiniNinjas.Studio.IO.Enemies.Kinds[EnemyBase - pick]);
             return;
         }
         if (pick <= BrkBase && _brkKinds is { } kinds && BrkBase - pick < kinds.Count)
@@ -418,59 +423,32 @@ public partial class StudioWindow
             AddDefaultTerrain();
             return;
         }
-        if (s == 0)
+        if (pick < 0 || pick >= _palNamed.Count) return;
+        var pe = _palNamed[pick];
+        string pid = Str(pe, "id"), pname = Str(pe, "name");
+        // a catalogue prop comes into the library the moment it is picked (le_place_catalogue)
+        if (!await EnsureImported(pe)) return;
+        _ = ShowPreview("entity:" + pid, pname, () => LoadParts(_palPreview, "entity:" + pid, () => _api.EntityParts(pid)));
+        if (IsCharacterAsset(pid))
         {
-            var pe = _palNamed[pick];
-            string pid = Str(pe, "id"), pname = Str(pe, "name");
-            _ = ShowPreview("entity:" + pid, pname, () => LoadParts(_palPreview, "entity:" + pid, () => _api.EntityParts(pid)));
-            if (IsCharacterAsset(pid))
-            {
-                Toast($"\"{pname}\" is a character's body, not a prop — the game crashes drawing one as scenery, so Build & Play leaves it out.");
-                _palPreviewLab.Text = pname + " — a character (can't be placed as a prop)";
-                return;
-            }
-        }
-        else
-        {
-            var (ps, pa, _) = Archives[s - 1];
-            var pm = _palMeshes[pick];
-            _ = ShowPreview(MeshKey(ps, pa, pm), $"{ps} mesh {pick + 1}", () => LoadMesh(_palPreview, ps, pa, pm));
+            Toast($"\"{pname}\" is a character's body, not a prop — the game crashes drawing one as scenery, so Build & Play leaves it out.");
+            _palPreviewLab.Text = pname + " — a character (can't be placed as a prop)";
+            return;
         }
         if (_levelName is null) { Toast("Start or open a level first — the preview shows it meanwhile."); return; }
         if (_tool != "select") SetTool("select");
         _placingSpawn = false;
-        if (s == 0)
-        {
-            var e = _palNamed[_palShown[r]];
-            string id = Str(e, "id"), name = Str(e, "name");
-            Status(viewer: "loading…");
-            var ei = await LoadParts(_lView, "entity:" + id, () => _api.EntityParts(id));
-            Status(viewer: "ready");
-            if (ei is null) { Toast("that prop could not be read"); return; }
-            _ghost = new LevelItem { Entity = id, P = new Placed { Key = "entity:" + id, Label = name, Ghost = true, AssetBasis = EntityBasis(id) } };
-            // a barrel from the props IS the breakable barrel: same mesh, so it is built as one, loot and all
-            EnsureBreakables();
-            for (int w = 0; w < 200 && _brkKinds is null; w++) await Task.Delay(100);
-            if (KindForEntity(id) is { } bk) { _ghost.Breakable = bk.Key; _ghost.Loot = new(bk.Loot); }
-            Status(right: "placing " + name + " — click the ground · Esc stops");
-            Redraw();
-            _lView.Focus();
-            return;
-        }
-        var (scene, archive, _) = Archives[s - 1];
-        int mi = _palShown[r];
-        var m = _palMeshes[mi];
+        string id = pid, name = pname;
         Status(viewer: "loading…");
-        var info = await LoadMesh(_lView, scene, archive, m);
+        var ei = await LoadParts(_lView, "entity:" + id, () => _api.EntityParts(id));
         Status(viewer: "ready");
-        if (info is null) { Toast("that piece could not be read"); return; }
-        _ghost = new LevelItem
-        {
-            Scene = scene, Archive = archive, File = Str(m, "file"),
-            Vertex = m["vertex"]?.GetValue<int>() ?? 0, Index = m["index"]?.GetValue<int>() ?? 0, Mesh = m,
-            P = new Placed { Key = MeshKey(scene, archive, m), Label = $"{scene} mesh {mi + 1}", Ghost = true, Pos = new Vector3(0, 0, 0) },
-        };
-        Status(right: "placing " + _ghost.P.Label + " — click the ground · Esc stops");
+        if (ei is null) { Toast("that prop could not be read"); return; }
+        _ghost = new LevelItem { Entity = id, P = new Placed { Key = "entity:" + id, Label = name, Ghost = true, AssetBasis = EntityBasis(id) } };
+        // a barrel from the props IS the breakable barrel: same mesh, so it is built as one, loot and all
+        EnsureBreakables();
+        for (int w = 0; w < 200 && _brkKinds is null; w++) await Task.Delay(100);
+        if (KindForEntity(id) is { } bk) { _ghost.Breakable = bk.Key; _ghost.Loot = new(bk.Loot); }
+        Status(right: "placing " + name + " — click the ground · Esc stops");
         Redraw();
         _lView.Focus();
     }
@@ -478,7 +456,7 @@ public partial class StudioWindow
     void StopPlacing()
     {
         _ghost = null;
-        _palList.SelectedIndex = -1;
+        ClearPicked();
         Status(right: "fly camera");
         Redraw();
     }
@@ -913,6 +891,7 @@ public partial class StudioWindow
                 ["py"] = it.Py?.DeepClone(),
                 ["breakable"] = it.Breakable.Length > 0 ? it.Breakable : null,
                 ["loot"] = it.Breakable.Length > 0 ? new JsonObject(it.Loot.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))) : null,
+                ["enemy"] = it.Enemy.Length > 0 ? it.Enemy : null,
             });
         return new JsonObject
         {
@@ -958,8 +937,9 @@ public partial class StudioWindow
             it.Py = j["py"]?.DeepClone() as JsonObject;
             it.Breakable = Str(j, "breakable");
             it.Loot = MiniNinjas.Studio.IO.Breakables.LootOf(j["loot"]);
+            it.Enemy = Str(j, "enemy");
             if (it.Breakable.Length > 0 && it.Entity.Length == 0) it.P.Key = "brk:" + it.Breakable;
-            it.P.Key = it.Entity.Length > 0 ? "entity:" + it.Entity : MeshKey(it.Scene, it.Archive, mesh);
+            it.P.Key = it.Enemy.Length > 0 ? "enemy:" + it.Enemy : it.Entity.Length > 0 ? "entity:" + it.Entity : MeshKey(it.Scene, it.Archive, mesh);
             if (j["matrix"] is JsonArray ba && ba.Count == 9)
                 it.P.Basis = Placed.FromColumnMajor([.. ba.Select(x => (float)(Num0(x)))]);
             else if (it.Entity.Length > 0)
@@ -974,14 +954,16 @@ public partial class StudioWindow
         foreach (var g in _level.GroupBy(x => x.P.Key).ToList())
         {
             var f = g.First();
-            var got = f.Entity.Length > 0
-                ? await LoadParts(_lView, f.P.Key, () => _api.EntityParts(f.Entity))
+            var got = f.Enemy.Length > 0
+                ? await LoadParts(_lView, f.P.Key, () => EnemyParts(f.Enemy, f.Entity.Length > 0 ? f.Entity : null))
+                : f.Entity.Length > 0
+                ? await LoadParts(_lView, f.P.Key, () => _api.EnsureEntity(f.Entity) ? _api.EntityParts(f.Entity) : null)
                 : f.Breakable.Length > 0 ? await BreakableMesh(f.Breakable)
                 : await LoadMesh(_lView, f.Scene, f.Archive, f.Mesh);
             if (got is null) missing += g.Count();
             _lView.Refresh();
         }
-        if (missing > 0) Toast($"{missing} piece(s) could not be shown — their props are not here. Copy them in under Settings ▸ Python Mod Studio.");
+        if (missing > 0) Toast($"{missing} piece(s) could not be shown — their props are not in this game's catalogue.");
     }
 
     void NewLevelDialog()
@@ -1028,8 +1010,25 @@ public partial class StudioWindow
             await Task.Delay(8000);
             if (Program.Arg("--build-scratch") is { } bd) await BuildScratch(bd);
         }
+        // --level-mod <zip> [--bake]: the project's levels exported as a mod (baked first), a log beside it, then closed
+        if (Program.Arg("--level-mod") is { } lm)
+        {
+            var note = new List<string>();
+            try
+            {
+                ShowMode("mod");
+                // --unbake NAME: that level shipped as source only
+                if (Program.Arg("--unbake") is { } ub && _projLevels.FindIndex(l => Str(l, "name") == ub) is var ui && ui >= 0) _projLevels[ui]["ship_source_only"] = true;
+                await ExportMod(lm);
+                note.Add("export: " + _modResult.Text);
+            }
+            catch (Exception e) { note.Add("FAILED: " + e); }
+            File.WriteAllLines(lm + ".log", note);
+            Close();
+            return;
+        }
         if (Program.SaveProjectTo is not { } to) return;
-        await Task.Delay(3000);                              // the props' meshes in, so moved boxes are real
+        await Task.Delay(3000);                            // the props' meshes in, so moved boxes are real
         // --nudge: move the first prop 100 cm along X first, to check a moved prop saves right
         if (Environment.GetCommandLineArgs().Contains("--nudge") && _level.Count > 0) { _level[0].P.Pos += new Vector3(100, 0, 0); _levelDirty = true; }
         _projPath = to;
@@ -1058,7 +1057,7 @@ public partial class StudioWindow
     {
         NewLevel(name);
         await Task.Delay(1500);
-        if (int.TryParse(Program.Arg("--palette"), out int pi)) { for (int w = 0; w < 300 && _palShown.Count <= pi; w++) await Task.Delay(100); _palList.SelectedIndex = pi; for (int w = 0; w < 300 && _ghost is null; w++) await Task.Delay(100); if (Program.Has("--drop") && _ghost is not null && _spawn?["pos"] is JsonArray { Count: 3 } sp)
+        if (int.TryParse(Program.Arg("--palette"), out int pi)) { for (int w = 0; w < 300 && _palShown.Count <= pi; w++) await Task.Delay(100); _pickOverride = pi; await StartPlacingSafe(); for (int w = 0; w < 300 && _ghost is null; w++) await Task.Delay(100); if (Program.Has("--drop") && _ghost is not null && _spawn?["pos"] is JsonArray { Count: 3 } sp)
             {
                 for (int k = 0; k < 3; k++)
                 {

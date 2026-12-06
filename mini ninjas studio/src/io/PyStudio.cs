@@ -8,7 +8,8 @@ namespace MiniNinjas.Studio.IO;
 /// One drawable part of a model: its triangles, its UVs (one per vertex), and its texture as PNG bytes.
 /// <paramref name="Group"/> is what a TARGET picks by (a ninja's texture name, a prop's part).
 /// </summary>
-public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut);
+/// <param name="Alpha">Per vertex 0..1 for a pass the game BLENDS by its vertex alpha (snow over bark: TRANS_ON_OPAQUE), else null.</param>
+public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut, float[]? Alpha = null);
 
 /// <summary>A named prop from the Python studio's entity catalogue (game assets/entities/&lt;id&gt;/).</summary>
 public sealed record PyEntity(string Id, string Name, int Tris, string Dir, float[]? Basis);
@@ -126,72 +127,16 @@ public static class PyStudio
                     cands.Add(d);
         }
         catch { }
+        // LAST: this studio's own folder. After a Python user updates in place, the C# exe stands
+        // where the Python one did, beside its game assets, entity catalogue and mods/ -- that folder
+        // IS the Python studio's.
+        cands.Add(appDir);
         return cands.FirstOrDefault(c => { try { return HasAssets(c); } catch { return false; } });
     }
 
     /// <summary>The Python studio's projects: its mods folder.</summary>
     public static string? ProjectsDir(string? pyFolder) =>
         pyFolder is not null && Directory.Exists(Path.Combine(pyFolder, "mods")) ? Path.Combine(pyFolder, "mods") : null;
-
-    /// <summary>Copy subjects.json and the entity catalogue into this studio's game assets.</summary>
-    public static (int Entities, bool Subjects) ImportFrom(string pyFolder, string assetsDir, Action<string>? progress = null)
-    {
-        var src = Path.Combine(pyFolder, "game assets");
-        Directory.CreateDirectory(assetsDir);
-        bool subj = false;
-        var sj = Path.Combine(src, "subjects.json");
-        if (File.Exists(sj)) { progress?.Invoke("subjects.json"); File.Copy(sj, Path.Combine(assetsDir, "subjects.json"), overwrite: true); subj = true; }
-        int n = 0;
-        var es = Path.Combine(src, "entities");
-        if (Directory.Exists(es))
-        {
-            foreach (var dir in Directory.EnumerateDirectories(es))
-            {
-                var to = Path.Combine(assetsDir, "entities", Path.GetFileName(dir));
-                Directory.CreateDirectory(to);
-                foreach (var f in Directory.EnumerateFiles(dir))
-                {
-                    var dest = Path.Combine(to, Path.GetFileName(f));
-                    // the import's own rule: same size and not older = already here
-                    var a = new FileInfo(f); var b = new FileInfo(dest);
-                    if (b.Exists && b.Length == a.Length && b.LastWriteTimeUtc >= a.LastWriteTimeUtc) continue;
-                    File.Copy(f, dest, overwrite: true);
-                }
-                n++;
-                progress?.Invoke($"entity {n}: {Path.GetFileName(dir)}");
-            }
-        }
-        CopyThumbs(pyFolder, assetsDir);
-        return (n, subj);
-    }
-
-    /// <summary>
-    /// The palette's pictures: the Python studio's catalogue has already rendered every prop of every
-    /// level (entity catalogue/thumbs/&lt;asset id&gt;.png, 220²) and an entity's id IS that key, so
-    /// the ones our entities use are copied to game assets/thumbs. Returns how many are there now.
-    /// </summary>
-    public static int CopyThumbs(string pyFolder, string assetsDir)
-    {
-        var src = Path.Combine(pyFolder, "entity catalogue", "thumbs");
-        var ents = Path.Combine(assetsDir, "entities");
-        var dst = Path.Combine(assetsDir, "thumbs");
-        if (!Directory.Exists(ents)) return 0;
-        Directory.CreateDirectory(dst);
-        int have = 0;
-        foreach (var dir in Directory.EnumerateDirectories(ents))
-        {
-            var id = Path.GetFileName(dir);
-            var to = Path.Combine(dst, id + ".png");
-            if (!File.Exists(to))
-            {
-                var from = Path.Combine(src, id + ".png");
-                if (!File.Exists(from)) continue;
-                try { File.Copy(from, to); } catch { continue; }
-            }
-            have++;
-        }
-        return have;
-    }
 
     /// <summary>A prop's picture, if there is one.</summary>
     public static string? ThumbPath(string assetsDir, string id) =>
@@ -271,24 +216,47 @@ public static class PyStudio
         try
         {
             var meta = new Dictionary<int, (string? Tex, bool Cut)>();
+            var helper = new HashSet<int>();
+            // the vertex alpha of its blended passes (Catalogue.VertexAlpha), by part index
+            var valpha = new Dictionary<int, byte[]>();
+            try
+            {
+                var vf = Path.Combine(dir, Catalogue.VertexAlphaFile);
+                if (File.Exists(vf) && JsonNode.Parse(File.ReadAllText(vf)) is JsonObject vo)
+                    foreach (var (k, val) in vo)
+                        if (int.TryParse(k, out int vk) && val?.ToString() is { Length: > 0 } b64) valpha[vk] = Convert.FromBase64String(b64);
+            }
+            catch { }
             var aj = Path.Combine(dir, "asset.json");
             if (File.Exists(aj) && JsonNode.Parse(JsonText(aj)) is JsonObject a && a["parts"] is JsonArray ps)
                 foreach (var n in ps)
                     if (n is JsonObject o)
-                        meta[o["index"]?.GetValue<int>() ?? meta.Count] = (o["texture"]?.ToString(), o["transparent"]?.GetValue<bool>() == true);
+                    {
+                        int pi = o["index"]?.GetValue<int>() ?? meta.Count;
+                        meta[pi] = (o["texture"]?.ToString(), o["transparent"]?.GetValue<bool>() == true);
+                        if ((o["material_name"]?.ToString() ?? "").StartsWith("_Glacier/", StringComparison.Ordinal)) helper.Add(pi);
+                    }
             var ci = CultureInfo.InvariantCulture;
             var v = new List<float>(); var vt = new List<float>();
             var parts = new List<(string Name, List<float> P, List<float> U, List<int> I)>();
+            var bases = new List<int>(); var alphas = new List<List<float>?>();
             int cur = -1;
             foreach (var raw in File.ReadLines(Path.Combine(dir, "mesh.obj")))
             {
                 var line = raw.Trim();
                 if (line.StartsWith("v ")) { var q = line.Split(' ', StringSplitOptions.RemoveEmptyEntries); v.Add(F(q[1])); v.Add(F(q[2])); v.Add(F(q[3])); }
                 else if (line.StartsWith("vt ")) { var q = line.Split(' ', StringSplitOptions.RemoveEmptyEntries); vt.Add(F(q[1])); vt.Add(q.Length > 2 ? F(q[2]) : 0); }
-                else if (line.StartsWith("g ")) { parts.Add((line[2..].Trim(), new List<float>(), new List<float>(), new List<int>())); cur = parts.Count - 1; }
+                else if (line.StartsWith("g "))
+                {
+                    var gname = line[2..].Trim();
+                    parts.Add((gname, new List<float>(), new List<float>(), new List<int>())); cur = parts.Count - 1;
+                    bases.Add(v.Count / 3);
+                    int gi = gname.StartsWith("part") && int.TryParse(gname[4..], out int gn) ? gn : cur;
+                    alphas.Add(valpha.ContainsKey(gi) ? new List<float>() : null);
+                }
                 else if (line.StartsWith("f "))
                 {
-                    if (cur < 0) { parts.Add(("part0", new List<float>(), new List<float>(), new List<int>())); cur = 0; }
+                    if (cur < 0) { parts.Add(("part0", new List<float>(), new List<float>(), new List<int>())); cur = 0; bases.Add(0); alphas.Add(null); }
                     var (_, P, U, I) = parts[cur];
                     var q = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                     var corner = new List<int>();
@@ -301,20 +269,34 @@ public static class PyStudio
                         if ((uint)vi >= v.Count / 3) continue;
                         P.Add(v[vi * 3]); P.Add(v[vi * 3 + 1]); P.Add(v[vi * 3 + 2]);
                         if ((uint)ti < vt.Count / 2) { U.Add(vt[ti * 2]); U.Add(vt[ti * 2 + 1]); } else { U.Add(0); U.Add(0); }
+                        if (alphas[cur] is { } al)
+                        {
+                            int gi = parts[cur].Name.StartsWith("part") && int.TryParse(parts[cur].Name[4..], out int gn2) ? gn2 : cur;
+                            var src = valpha[gi]; int lv = vi - bases[cur];
+                            al.Add((uint)lv < src.Length ? src[lv] / 255f : 1f);
+                        }
                         corner.Add(P.Count / 3 - 1);
                     }
                     for (int k = 1; k + 1 < corner.Count; k++) { I.Add(corner[0]); I.Add(corner[k]); I.Add(corner[k + 1]); }
                 }
             }
+            // ⚠ the engine's _Glacier/ helper passes (Coverbox = where a ninja hides, InsideBound, the
+            // collision meshes) are in the asset but the game never draws them: a pine tree showed its
+            // Coverbox as a white box (the author 2026-12-04: "remove the white parts … thats not on the acually
+            // model"). Left out of the editor's model -- unless the asset IS only helpers (an invisible
+            // wall from the All tab), which is then drawn so it can be seen and placed.
+            int Idx(int i) => parts[i].Name.StartsWith("part") && int.TryParse(parts[i].Name[4..], out int n) ? n : i;
+            bool allHelpers = Enumerable.Range(0, parts.Count).Where(i => parts[i].I.Count >= 3).All(i => helper.Contains(Idx(i)));
             var list = new List<MeshPart>();
             for (int i = 0; i < parts.Count; i++)
             {
                 var (name, P, U, I) = parts[i];
                 if (I.Count < 3) continue;
-                int idx = name.StartsWith("part") && int.TryParse(name[4..], out int pn) ? pn : i;
+                int idx = Idx(i);
+                if (!allHelpers && helper.Contains(idx)) continue;
                 meta.TryGetValue(idx, out var m);
                 byte[]? png = m.Tex is { Length: > 0 } tf && File.Exists(Path.Combine(dir, tf)) ? File.ReadAllBytes(Path.Combine(dir, tf)) : null;
-                list.Add(new MeshPart(name, [.. P], [.. I], [.. U], png, m.Cut));
+                list.Add(new MeshPart(name, [.. P], [.. I], [.. U], png, m.Cut, alphas[i] is { } pa && pa.Count == P.Count / 3 ? [.. pa] : null));
             }
             return list.Count > 0 ? list : null;
         }

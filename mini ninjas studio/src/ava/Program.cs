@@ -74,6 +74,111 @@ static class Program
     {
         if (Dump(args)) return;
         if (args.Length >= 3 && args[0] == "--prp-check") { File.WriteAllText(args[2], PrpCheck(args[1])); return; }
+        // --build-catalogue <game dir> <assets dir> [--thumbs]: the asset catalogue (and its pictures) built from the game
+        if (args.Length >= 3 && args[0] == "--build-catalogue")
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var lines = new List<string> { MiniNinjas.Studio.IO.CatalogueBuild.Run(args[1], args[2], s => Console.WriteLine(s)) + $" ({sw.Elapsed.TotalSeconds:0}s)" };
+            if (args.Contains("--thumbs")) { sw.Restart(); lines.Add($"pictures: {MiniNinjas.Studio.IO.CatalogueBuild.Thumbs(args[1], args[2])} ({sw.Elapsed.TotalSeconds:0}s)"); }
+            File.WriteAllLines(Path.Combine(args[2], "catalogue_build.log"), lines);
+            return;
+        }
+        // --build-subjects <game dir> <assets dir>: the ninjas (subjects.json) built from the game
+        if (args.Length >= 3 && args[0] == "--build-subjects")
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string line;
+            try { line = MiniNinjas.Studio.IO.SubjectsBuild.Build(args[1], args[2], s => Console.WriteLine(s)) + $" ({sw.Elapsed.TotalSeconds:0.0}s)"; }
+            catch (Exception e) { line = "FAILED: " + e; }
+            File.WriteAllText(Path.Combine(args[2], "subjects_build.log"), line);
+            return;
+        }
+        // --build-palette <game dir> <assets dir>: the ground textures and grasses built from the game
+        if (args.Length >= 3 && args[0] == "--build-palette")
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string line;
+            try { line = MiniNinjas.Studio.IO.PaletteBuild.Build(args[1], args[2], s => Console.WriteLine(s)) + $" ({sw.Elapsed.TotalSeconds:0.0}s)"; }
+            catch (Exception e) { line = "FAILED: " + e; }
+            File.WriteAllText(Path.Combine(args[2], "palette_build.log"), line);
+            return;
+        }
+        // --make-template-recipe <stock C02 zip> <hand-made template zip> <out json>: the level template's recipe
+        if (args.Length >= 4 && args[0] == "--make-template-recipe")
+        {
+            string line;
+            try
+            {
+                var rec = MiniNinjas.Studio.IO.LevelTemplate.MakeRecipe(args[1], args[2]);
+                File.WriteAllText(args[3], rec.ToJsonString());
+                line = $"ok: {new FileInfo(args[3]).Length:N0} bytes";
+            }
+            catch (Exception e) { line = "FAILED: " + e; }
+            File.WriteAllText(args[3] + ".log", line);
+            return;
+        }
+        // --make-template <game dir> <out dir> [<compare zip>]: the level template made from the game's C02
+        if (args.Length >= 3 && args[0] == "--make-template")
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string line;
+            try
+            {
+                var zip = MiniNinjas.Studio.IO.LevelTemplate.Ensure(args[2], args[1], s => Console.WriteLine(s));
+                line = $"ok: {zip} ({sw.Elapsed.TotalSeconds:0.0}s)";
+                if (args.Length >= 4) line += "\ncompare: [" + MiniNinjas.Studio.IO.LevelTemplate.Compare(zip, args[3]) + "]";
+            }
+            catch (Exception e) { line = "FAILED: " + e; }
+            File.WriteAllText(Path.Combine(args[2], "template.log"), line);
+            return;
+        }
+        // --catalogue-import <game dir> <out assets dir> <catalogue.json> <id,id,...>: catalogue props imported into
+        // a scratch library (compared against the Python import of the same props)
+        if (args.Length >= 5 && args[0] == "--catalogue-import")
+        {
+            Directory.CreateDirectory(args[2]);
+            File.Copy(args[3], Path.Combine(args[2], "catalogue.json"), true);
+            var rows = MiniNinjas.Studio.IO.Catalogue.Load(args[2]);
+            var levels = MiniNinjas.Studio.IO.PlaceAsset.ShippedLevels(args[1]);
+            var log = new List<string> { $"{rows.Count} catalogue rows" };
+            foreach (var id in args[4].Split(','))
+            {
+                try { log.Add(id + ": " + MiniNinjas.Studio.IO.Catalogue.Import(args[2], rows.First(r => r.Id == id), levels)); }
+                catch (Exception e) { log.Add(id + ": FAILED " + e); }
+            }
+            File.WriteAllLines(Path.Combine(args[2], "import.log"), log);
+            return;
+        }
+        // --update-test <zip> <out.json>: the studio's own updater, run by the INSTALLED exe on its own folder
+        // (so it must move itself aside); --update-check <out.json>: what the GameBanana page offers
+        if (args.Length >= 3 && args[0] == "--update-test")
+        {
+            try
+            {
+                MiniNinjas.Studio.IO.StudioUpdate.SeedSkeleton(Api.AppDir, Api.CurrentVersion);
+                var plan = MiniNinjas.Studio.IO.StudioUpdate.MakePlan(Api.AppDir, args[1]);
+                var res = MiniNinjas.Studio.IO.StudioUpdate.Apply(Api.AppDir, args[1]);
+                File.WriteAllText(args[2], System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    from = plan.From, to = plan.To, add = plan.Add, replace = plan.Replace, delete = plan.Delete,
+                    refused = plan.Refused.Select(r => r.Path + ": " + r.Why), keep = plan.Keep,
+                    written = res.Written, deleted = res.Deleted, retired = res.Retired, errors = res.Errors.Select(e => e.Path + ": " + e.Error), rejected = res.Rejected,
+                    skeleton = MiniNinjas.Studio.IO.StudioUpdate.ReadSkeleton(Api.AppDir).Files, skeletonVersion = MiniNinjas.Studio.IO.StudioUpdate.ReadSkeleton(Api.AppDir).Version,
+                }));
+            }
+            catch (Exception e) { File.WriteAllText(args[2], "FAILED: " + e); }
+            return;
+        }
+        if (args.Length >= 2 && args[0] == "--update-check")
+        {
+            try
+            {
+                var r = MiniNinjas.Studio.IO.StudioUpdate.LatestAsync(MiniNinjas.Studio.IO.StudioUpdate.GameBananaPage).GetAwaiter().GetResult();
+                File.WriteAllText(args[1], System.Text.Json.JsonSerializer.Serialize(new { current = Api.CurrentVersion, latest = r?.Version, file = r?.File, size = r?.Size, md5 = r?.Md5, newer = r is not null && MiniNinjas.Studio.IO.StudioUpdate.IsNewer(r.Version, Api.CurrentVersion), test_v19 = MiniNinjas.Studio.IO.StudioUpdate.VersionFromFilename("x_v19.zip"), test_newer_110_19 = MiniNinjas.Studio.IO.StudioUpdate.IsNewer("1.10", "1.9") }));
+            }
+            catch (Exception e) { File.WriteAllText(args[1], "FAILED: " + e); }
+            return;
+        }
         // --anim-test <C01 zip> <clipName substring> <frame> <out.json>: Hiro's "body" palette at that frame of
         // that clip, from the files (compared against scripts/python/anm_fk_export.py)
         if (args.Length >= 5 && args[0] == "--anim-test")

@@ -47,6 +47,8 @@
     <!-- Hiro's animation rig: per-bone constants solved live against the game (2026-07-13), the
          engine's bone routing, and his two palettes' slot maps -->
     <EmbeddedResource Include="../io/data/*.json" LogicalName="anim/%(Filename)%(Extension)" />
+    <!-- the ninjas' recipe: which game chunks each part is (SubjectsBuild extracts them from the game) -->
+    <EmbeddedResource Include="../io/recipes/*.json" LogicalName="recipes/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

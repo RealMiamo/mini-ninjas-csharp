@@ -536,7 +536,12 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         return null;
     }
 
-    /// <summary>The nearest placed mesh under this point (its bounds), or null.</summary>
+    /// <summary>
+    /// The nearest placed mesh whose TRIANGLES are under this point, or null. (the author 2026-12-04: "make
+    /// it so an asset only gets selected when directly clicked on" -- the bounding box alone picked a
+    /// big tree from anywhere inside its box, empty air between the branches and the ground under it.)
+    /// The box is only the quick test that skips the triangles of meshes the ray misses entirely.
+    /// </summary>
     public Placed? Pick(Point p)
     {
         var (o, d) = Ray(p);
@@ -548,9 +553,48 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
             if (!Matrix4x4.Invert(it.Model(m), out var inv)) continue;
             var lo = Vector3.Transform(o, inv);
             var ld = Vector3.TransformNormal(d, inv);
-            if (RayBox(lo, ld, m.Min, m.Max, out float t) && t < bestT) { bestT = t; best = it; }
+            if (!RayBox(lo, ld, m.Min, m.Max, out float tb) || tb >= bestT) continue;
+            List<Part>? parts; lock (_gate) _data.TryGetValue(it.Key, out parts);
+            if (parts is null) continue;
+            // the hit in the mesh's own space, measured back in the world (the model may scale)
+            if (RayMesh(lo, ld, parts) is not { } tl) continue;
+            var hitW = Vector3.Transform(lo + ld * tl, it.Model(m));
+            float t = Vector3.Dot(hitW - o, d) / d.LengthSquared();
+            if (t >= 0 && t < bestT) { bestT = t; best = it; }
         }
         return best;
+    }
+
+    /// <summary>The nearest triangle of these parts along a ray (Möller–Trumbore, both faces), as the ray's t.</summary>
+    static float? RayMesh(Vector3 o, Vector3 d, List<Part> parts)
+    {
+        float best = float.MaxValue;
+        foreach (var part in parts)
+        {
+            var pos = part.Pos; var idx = part.Idx;
+            int nv = pos.Length / 3;
+            for (int i = 0; i + 2 < idx.Length; i += 3)
+            {
+                int a = idx[i], b = idx[i + 1], c = idx[i + 2];
+                if ((uint)a >= nv || (uint)b >= nv || (uint)c >= nv) continue;
+                var v0 = new Vector3(pos[a * 3], pos[a * 3 + 1], pos[a * 3 + 2]);
+                var e1 = new Vector3(pos[b * 3], pos[b * 3 + 1], pos[b * 3 + 2]) - v0;
+                var e2 = new Vector3(pos[c * 3], pos[c * 3 + 1], pos[c * 3 + 2]) - v0;
+                var pv = Vector3.Cross(d, e2);
+                float det = Vector3.Dot(e1, pv);
+                if (MathF.Abs(det) < 1e-12f) continue;
+                float inv = 1f / det;
+                var tv = o - v0;
+                float u = Vector3.Dot(tv, pv) * inv;
+                if (u < 0 || u > 1) continue;
+                var qv = Vector3.Cross(tv, e1);
+                float v = Vector3.Dot(d, qv) * inv;
+                if (v < 0 || u + v > 1) continue;
+                float t = Vector3.Dot(e2, qv) * inv;
+                if (t > 0 && t < best) best = t;
+            }
+        }
+        return best < float.MaxValue ? best : null;
     }
 
     static bool RayBox(Vector3 o, Vector3 d, Vector3 min, Vector3 max, out float t)

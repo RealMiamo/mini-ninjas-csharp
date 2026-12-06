@@ -51,6 +51,10 @@ static class Breakables
         public int I, Group, PosIdx; public int? RotIdx;
         public string Key = "", Label = "";
         public int WholeI, WholePrim, WholePrimIdx; public bool WholeOn, On;
+        public int? RemainsPrimIdx, SoundIdx;              // the remains' PrimId instruction; its Audio_PlaySound id
+        public int WholeObj, RemainsObj;                   // PRP object indices
+        public int? ThirdPrimIdx; public int ThirdI = -1;  // the group's other child with a mesh (a vase's shadow): a tent's DESTROYED stage
+        public string ThirdName = "";
         public List<int> Chest = [];
         public Dictionary<string, int> Loot = [];
         public double[] Pos = [];
@@ -60,7 +64,7 @@ static class Breakables
     public sealed record Kind(string Key, string Label, int Count, Dictionary<string, int> Loot, int WholePrim, string? Asset, double[] BBox);
 
     /// <summary>level_editor.read_level with names: (index, name, type, on).</summary>
-    static Dictionary<int, (string Name, uint Type, bool On)> Entities(LevelFile lv, byte[] gms)
+    internal static Dictionary<int, (string Name, uint Type, bool On)> Entities(LevelFile lv, byte[] gms)
     {
         var buf = lv.Get(".buf");
         int table = LE32.I(gms, 0), count = LE32.I(gms, table);
@@ -77,7 +81,7 @@ static class Breakables
         return d;
     }
 
-    static List<(string? Name, int A, int B)> Controllers(List<PrpIns> ins, SceneGraph.Obj rec)
+    internal static List<(string? Name, int A, int B)> Controllers(List<PrpIns> ins, SceneGraph.Obj rec)
     {
         int ctl = SceneGraph.PropsEnd(ins, rec);
         var outl = new List<(string?, int, int)>();
@@ -91,7 +95,7 @@ static class Breakables
         return outl;
     }
 
-    static (int? Pos, int? Rot) Arrays(List<PrpIns> ins, SceneGraph.Obj rec)
+    internal static (int? Pos, int? Rot) Arrays(List<PrpIns> ins, SceneGraph.Obj rec)
     {
         int pe = SceneGraph.PropsEnd(ins, rec);
         int? pos = null, rot = null;
@@ -142,6 +146,24 @@ static class Breakables
             int? wIdx = null;
             for (int i = rec.First; i < rec.End; i++) if (blocks.ContainsKey(i)) { wIdx = i; break; }
             if (wIdx is null) continue;
+            int? rIdx = null;
+            for (int i = rem.First; i < rem.End; i++) if (blocks.ContainsKey(i)) { rIdx = i; break; }
+            // whether the remains has an Audio_PlaySound (a vase does, a barrel does not): a tent
+            // claiming the group retunes it to the tent's own sound
+            int? snd = null;
+            foreach (var (cn, ca, cb) in Controllers(ins, rem))
+            {
+                if (cn != "Audio_PlaySound") continue;
+                for (int j = ca; j < cb; j++) if (ins[j].Op == PrpOp.Int32) { snd = j; break; }
+                break;
+            }
+            int? tIdx = null; int tI = -1; string tName = "";
+            foreach (var sib in kidsOf.GetValueOrDefault(grp.Index) ?? [])
+            {
+                if (sib.Index == rec.Index || sib.Index == rem.Index) continue;
+                for (int i = sib.First; i < sib.End; i++) if (blocks.ContainsKey(i)) { tIdx = i; break; }
+                if (tIdx is not null) { tI = sib.Index - 1; tName = ents.TryGetValue(tI, out var te) ? te.Name : ""; break; }
+            }
             var slots = Enumerable.Range(chest.A, chest.B - chest.A).Where(j => ins[j].Op == PrpOp.Int32).ToList();
             var loot = new Dictionary<string, int>();
             for (int n = 0; n < Math.Min(slots.Count, Items.Length); n++)
@@ -153,6 +175,8 @@ static class Breakables
             {
                 I = grp.Index - 1, Key = key, Label = Label(key), Group = grp.Index, PosIdx = gp, RotIdx = grot,
                 WholeI = rec.Index - 1, WholePrim = (int)blocks[wIdx.Value].Pid, WholePrimIdx = wIdx.Value, WholeOn = we.On,
+                RemainsPrimIdx = rIdx, SoundIdx = snd, WholeObj = rec.Index, RemainsObj = rem.Index,
+                ThirdPrimIdx = tIdx, ThirdI = tI, ThirdName = tName,
                 Chest = [.. slots.Take(Items.Length)], Loot = loot, On = ge.On,
                 Pos = [.. Enumerable.Range(0, 3).Select(k => (double)ins[gp + 1 + k].F)],
             });
@@ -210,11 +234,62 @@ static class Breakables
         return pos.Count >= 9 ? ([.. pos], [.. idx]) : null;
     }
 
-    /// <summary>One dropped breakable, as the build takes it.</summary>
-    public sealed record Wanted(string Key, double[] Pos, double Yaw, Dictionary<string, int> Loot);
+    /// <summary>One dropped breakable, as the build takes it. <paramref name="Pair"/>: its meshes come from the library (a tent).</summary>
+    public sealed record Wanted(string Key, double[] Pos, double Yaw, Dictionary<string, int> Loot, Pair? Pair = null);
+
+    /// <summary>A library Whole/Remains pair that breaks like the template's own kinds (breakables._asset_breakables).</summary>
+    public sealed record Pair(string WholeAsset, string RemainsAsset, string Label, int? Sound, string? DestroyedAsset = null);
+
+    /// <summary>The tent's own sound, read off C06's Tent_Remains. A vase's is 1025936.</summary>
+    public const int TentSound = 1014000;
+
+    /// <summary>
+    /// Every X_Whole in the library with an X_Remains, matched BY FOOTPRINT: the library holds two
+    /// tents, both called Tent_Whole, and matching on the name gave the big tent the small one's remains.
+    /// </summary>
+    public static List<Pair> Pairs(string assetsDir)
+    {
+        var lib = new List<(string Id, string Name, double[] Size)>();
+        var root = Path.Combine(assetsDir, "entities");
+        if (!Directory.Exists(root)) return [];
+        foreach (var dir in Directory.GetDirectories(root))
+        {
+            try
+            {
+                if (JsonNode.Parse(PyStudio.JsonText(Path.Combine(dir, "asset.json"))) is not JsonObject a) continue;
+                var nm = a["name"]?.ToString() ?? "";
+                if (!(nm.EndsWith("_Whole", StringComparison.OrdinalIgnoreCase) || nm.EndsWith("_Remains", StringComparison.OrdinalIgnoreCase))) continue;
+                double[] sz = a["size"] is JsonArray { Count: 3 } z ? [.. z.Select(v => PyStudio.N(v))] : [60, 60, 60];
+                lib.Add((Path.GetFileName(dir), nm, sz));
+            }
+            catch { }
+        }
+        var outl = new List<Pair>();
+        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in lib.Where(x => x.Name.EndsWith("_Whole", StringComparison.OrdinalIgnoreCase)).OrderBy(x => x.Name).ThenBy(x => x.Id))
+        {
+            var stem = w.Name[..^"_Whole".Length];
+            var mates = lib.Where(x => x.Name.Equals(stem + "_Remains", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (mates.Count == 0) continue;
+            var mate = mates.OrderBy(m => Math.Abs(m.Size[0] - w.Size[0]) + Math.Abs(m.Size[2] - w.Size[2])).First();
+            var label = stem.Replace('_', ' ').Trim();
+            int n = seen[label] = seen.GetValueOrDefault(label) + 1;
+            // its DESTROYED stage (a tent's flattened canvas), from the library or the catalogue, by footprint
+            string? destroyed = null;
+            try
+            {
+                var cands = IO.Catalogue.Load(assetsDir).Where(e => e.Name.Equals(stem + "_Destroyed", StringComparison.OrdinalIgnoreCase)).ToList();
+                if (cands.Count > 0) destroyed = cands.OrderBy(e => Math.Abs(e.Size[0] - w.Size[0]) + Math.Abs(e.Size[2] - w.Size[2])).First().Id;
+            }
+            catch { }
+            outl.Add(new Pair(w.Id, mate.Id, n == 1 ? $"{label} (breakable)" : $"{label} {n} (breakable)",
+                              stem.Contains("tent", StringComparison.OrdinalIgnoreCase) ? TentSound : null, destroyed));
+        }
+        return outl;
+    }
 
     /// <summary>breakables.apply_breakables: claim a group per dropped breakable. Returns the build log lines.</summary>
-    public static List<string> Apply(LevelFile lv, List<Wanted> wanted)
+    public static List<string> Apply(LevelFile lv, List<Wanted> wanted, string? assetsDir = null, Dictionary<string, PlaceAsset.Source>? levels = null)
     {
         var steps = new List<string>();
         if (wanted.Count == 0) return steps;
@@ -231,9 +306,24 @@ static class Breakables
         var used = new HashSet<int>();
         int done = 0, moved = 0;
         var missing = new Dictionary<string, int>();
-        foreach (var w in wanted)
+        int silent = 0, staged = 0;
+        var meshNotes = new List<string>();
+        var stage2 = new List<(int RemainsObj, string Destroyed, string Remains, int ThirdObj)>();
+        // the template's own kinds first, so a tent never takes the last vase someone placed
+        foreach (var w in wanted.OrderBy(x => x.Pair is null ? 0 : 1))
         {
-            var h = all.Where(c => c.Key == w.Key && !used.Contains(c.I)).OrderBy(c => c.I).FirstOrDefault();
+            Host? h;
+            if (w.Pair is { } pair)
+            {
+                // a tent is a vase with other meshes and another sound: it claims a group of any
+                // kind, one whose remains has a sound to retune when it wants its own
+                var free = all.Where(c => !used.Contains(c.I)).ToList();
+                var sounded = free.Where(c => c.SoundIdx is not null).ToList();
+                var pool = pair.Sound is not null && sounded.Count > 0 ? sounded : free;
+                h = pool.GroupBy(c => c.Key).OrderByDescending(g => g.Count()).FirstOrDefault()?.OrderBy(c => c.I).First();
+                if (h is not null && pair.Sound is not null && h.SoundIdx is null) silent++;
+            }
+            else h = all.Where(c => c.Key == w.Key && !used.Contains(c.I)).OrderBy(c => c.I).FirstOrDefault();
             if (h is null) { missing[w.Key] = missing.GetValueOrDefault(w.Key) + 1; continue; }
             used.Add(h.I);
             var rec = by[h.Group];
@@ -250,19 +340,150 @@ static class Breakables
             ActivateChain(gms, by, rec);
             for (int n = 0; n < h.Chest.Count; n++)
                 if (ins[h.Chest[n]].Op == PrpOp.Int32) ins[h.Chest[n]].Num = w.Loot.GetValueOrDefault(Items[n].Key);
+            double[]? bbAs = null;
+            if (w.Pair is { } pr)
+            {
+                if (assetsDir is null || levels is null) meshNotes.Add($"{pr.Label}: no asset library to read its meshes from");
+                else
+                {
+                    try
+                    {
+                        var whole = PlaceAsset.AppendAsset(lv, assetsDir, pr.WholeAsset, levels);
+                        ins[h.WholePrimIdx].Num = whole.Prim;
+                        (int Prim, List<int> CollDescs, double[] BBox)? remains = null;
+                        if (h.RemainsPrimIdx is { } rpi)
+                        {
+                            remains = PlaceAsset.AppendAsset(lv, assetsDir, pr.RemainsAsset, levels);
+                            ins[rpi].Num = remains.Value.Prim;
+                        }
+                        if (pr.Sound is { } snd && h.SoundIdx is { } si) ins[si].Num = snd;
+                        // their own collision -- the claimed whole's record as the template, shaped round
+                        // each: the COLLAPSED tent is solid too (the author 2026-12-02: "i can walk frouh the
+                        // tent once i hit it once whitch is wrong"; a vase's remains are shards, no record)
+                        var p2 = lv.Get(".prm");
+                        var (t2, _) = Prm.Toc(p2);
+                        uint donor = LE32.U(p2, Prm.Chunk(p2, t2, h.WholePrim, 64)!.Value + 28);
+                        foreach (var (prim, coll) in new[] { (whole.Prim, whole.CollDescs) }.Concat(remains is { } rm ? [(rm.Prim, rm.CollDescs)] : []))
+                        {
+                            int po = Prm.Chunk(p2, t2, prim, 64)!.Value;
+                            LE32.PutU(p2, po + 28, donor);
+                            if (coll.Count > 0 && donor != 0) oct = Coll.OwnRecord(p2, oct, prim, coll);
+                            else LE32.PutU(p2, po + 28, 0);
+                        }
+                        lv.Set(".prm", p2);
+                        bbAs = whole.BBox;
+                        // as tough as the game's tent: whole 35 (a vase is 10), remains 55
+                        var shot = Controllers(ins, by[h.WholeObj]).FirstOrDefault(c => c.Name == Shot);
+                        var fl = Enumerable.Range(shot.A, Math.Max(0, shot.B - shot.A)).Where(j => ins[j].Op == PrpOp.Float32).ToList();
+                        if (fl.Count >= 2) { ins[fl[0]].Num = 35; ins[fl[1]].Num = 15; }
+                        // the second stage: the group's third child (a vase's shadow) re-meshed as the
+                        // DESTROYED tent, off until the remains is broken; the remains gets a ShotActivate
+                        // of its own (inserted after this loop, so no index here moves)
+                        var remainsName = RemainsName(lv, gms, h);
+                        string? remainsPath = Enumerable.Range(shot.A, Math.Max(0, shot.B - shot.A)).Select(j => ins[j].Text)
+                            .FirstOrDefault(t => t is not null && t.EndsWith("\\" + remainsName, StringComparison.Ordinal));
+                        if (pr.DestroyedAsset is { } da && h.ThirdPrimIdx is { } tpi && h.ThirdName.Length > 0 && remainsPath is not null)
+                        {
+                            if (!Directory.Exists(Path.Combine(assetsDir, "entities", da)) && IO.Catalogue.Load(assetsDir).FirstOrDefault(e => e.Id == da) is { } ce)
+                                IO.Catalogue.Import(assetsDir, ce, levels);
+                            var dest = PlaceAsset.AppendAsset(lv, assetsDir, da, levels);
+                            ins[tpi].Num = dest.Prim;
+                            SceneGraph.SetActive(gms, h.ThirdI, false);
+                            stage2.Add((h.RemainsObj, remainsPath[..(remainsPath.LastIndexOf('\\') + 1)] + h.ThirdName, remainsPath, h.ThirdI + 1));
+                            staged++;
+                        }
+                    }
+                    catch (Exception e) { meshNotes.Add($"{pr.Label}: {e.Message} (it breaks, but looks like the {h.Label.ToLowerInvariant()})"); }
+                }
+            }
+            // every breakable is a hole in the navmesh, so samurai path round it (the author 2026-12-03: "they
+            // can walk frouh tents vases"): a tent by its own box, a vase or barrel by its whole mesh's
+            if ((bbAs ?? primBox.GetValueOrDefault(h.WholePrim)) is { } fbLocal)
+            {
+                var fb = YawBox(fbLocal, w.Yaw);
+                lv.Footprints.Add([w.Pos[0] + fb[0], w.Pos[1] + fb[1], w.Pos[2] + fb[2], w.Pos[0] + fb[3], w.Pos[1] + fb[4], w.Pos[2] + fb[5]]);
+            }
             if (index is not null && primBox.TryGetValue(h.WholePrim, out var bb))
             {
                 double[] was = [h.Pos[0] + bb[0], h.Pos[1] + bb[1], h.Pos[2] + bb[2], h.Pos[0] + bb[3], h.Pos[1] + bb[4], h.Pos[2] + bb[5]];
-                double[] now = [w.Pos[0] + bb[0], w.Pos[1] + bb[1], w.Pos[2] + bb[2], w.Pos[0] + bb[3], w.Pos[1] + bb[4], w.Pos[2] + bb[5]];
-                try { if (Oct.Relocate(oct, index, was, now, lv.ClaimedOct)) moved++; } catch { }
+                var nb = bbAs is not null ? YawBox(bbAs, w.Yaw) : bb;
+                double[] now = [w.Pos[0] + nb[0], w.Pos[1] + nb[1], w.Pos[2] + nb[2], w.Pos[0] + nb[3], w.Pos[1] + nb[4], w.Pos[2] + nb[5]];
+                try { if (Oct.Relocate(oct, index, was, now, lv.ClaimedOct) is not null) moved++; } catch { }
             }
             done++;
         }
+        // the remains' own ShotActivate, inserted last and from the back, so no index above moves
+        // (each tent's three edits all lie inside its own group, so going group by group from the back
+        // keeps every lower index where it was)
+        foreach (var (remObj, destroyedPath, remainsPath, thirdObj) in stage2.OrderByDescending(s => Math.Min(s.RemainsObj, s.ThirdObj)))
+        {
+            var rec = SceneGraph.Walk(ins).First(o => o.Index == remObj);
+            int ctl = SceneGraph.PropsEnd(ins, rec);
+            var cs = Controllers(ins, rec);
+            int at = cs.Count > 0 ? cs[^1].B + 1 : ctl + 1;
+            ins.InsertRange(at,
+            [
+                new PrpIns(PrpOp.String) { Text = Shot }, new PrpIns(PrpOp.BeginObject),
+                new PrpIns(PrpOp.Bool) { Num = 1 }, new PrpIns(PrpOp.String) { Text = "" }, new PrpIns(PrpOp.Int8) { Num = 0 },
+                new PrpIns(PrpOp.Container) { Num = 1 }, new PrpIns(PrpOp.String) { Text = destroyedPath },
+                new PrpIns(PrpOp.Container) { Num = 1 }, new PrpIns(PrpOp.String) { Text = remainsPath },
+                new PrpIns(PrpOp.Float32) { Num = 55 }, new PrpIns(PrpOp.Float32) { Num = 15 },
+                new PrpIns(PrpOp.EndObject),
+            ]);
+            ins[ctl].Num += 1;
+            // the LOOT drops when the tent is destroyed, as a shipped tent's does (its ItemChest is
+            // switched on by the remains' ShotActivate), not at the first hit as a vase's: the chest
+            // controller moves from the remains to the destroyed stage
+            // both places read from ONE walk (a walk in between would meet a controller count that
+            // no longer matches), then the later edit first so the earlier one's indices hold
+            var walk = SceneGraph.Walk(ins);
+            rec = walk.First(o => o.Index == remObj);
+            var third = walk.First(o => o.Index == thirdObj);
+            var chest = Controllers(ins, rec).FirstOrDefault(c => c.Name == Chest);
+            if (chest.Name is null) continue;
+            int rctl = SceneGraph.PropsEnd(ins, rec);
+            int from = chest.A - 2, count = chest.B - from + 1;
+            var moving = ins.GetRange(from, count);
+            int tctl = SceneGraph.PropsEnd(ins, third);
+            var tcs = Controllers(ins, third);
+            int into = tcs.Count > 0 ? tcs[^1].B + 1 : tctl + 1;
+            if (into > from)
+            {
+                ins.InsertRange(into, moving); ins[tctl].Num += 1;
+                ins.RemoveRange(from, count); ins[rctl].Num -= 1;
+            }
+            else
+            {
+                ins.RemoveRange(from, count); ins[rctl].Num -= 1;
+                ins.InsertRange(into, moving); ins[tctl].Num += 1;
+            }
+        }
         lv.Set(".gms", SceneGraph.GmsCompress(gms, slack));
-        if (moved > 0) lv.Set(".oct", oct);
+        lv.Set(".oct", oct);
         steps.Add($"{done} breakable{(done == 1 ? "" : "s")} ({moved} solid where they stand)");
+        if (staged > 0) steps.Add($"{staged} tent{(staged == 1 ? "" : "s")} break in two stages, as in the game (whole → collapsed, still solid → destroyed)");
+        int pairs = wanted.Count(x => x.Pair is not null);
+        if (pairs > 0) steps.Add($"{pairs} library breakable{(pairs == 1 ? "" : "s")} (tents) built on the template's breakable groups" + (silent > 0 ? $" — {silent} on a barrel's group, which has no sound to give it" : ""));
+        steps.AddRange(meshNotes.Select(n => "⚠ " + n));
         foreach (var (k, n) in missing) steps.Add($"⚠ {n} × {Label(k)}: the level has no more of those to claim");
         return steps;
+    }
+
+    static string RemainsName(LevelFile lv, byte[] gms, Host h) =>
+        Entities(lv, gms).TryGetValue(h.RemainsObj - 1, out var e) ? e.Name : "\u0000";
+
+    /// <summary>A local box turned by the build's yaw matrix (the one written to the group).</summary>
+    static double[] YawBox(double[] bb, double yawDeg)
+    {
+        double a = yawDeg * Math.PI / 180, c = Math.Cos(a), s = Math.Sin(a);
+        double[] m = [c, 0, s, 0, 1, 0, s, 0, -c];
+        double[] lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+        foreach (var x in new[] { bb[0], bb[3] }) foreach (var y in new[] { bb[1], bb[4] }) foreach (var z in new[] { bb[2], bb[5] })
+                {
+                    double[] v = [m[0] * x + m[3] * y + m[6] * z, m[1] * x + m[4] * y + m[7] * z, m[2] * x + m[5] * y + m[8] * z];
+                    for (int k = 0; k < 3; k++) { lo[k] = Math.Min(lo[k], v[k]); hi[k] = Math.Max(hi[k], v[k]); }
+                }
+        return [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
     }
 
     /// <summary>Sum of the ancestors' positions (entities._origin).</summary>

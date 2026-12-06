@@ -810,16 +810,26 @@ static class Oct
         LE32.PutH(oct, t.TreeAt + 24, 0);
     }
 
-    /// <summary>Move a geom in the static world: its entry found by its authored box, given the new one.</summary>
-    public static bool Relocate(byte[] oct, Index idx, double[] authored, double[] newBox, HashSet<(int G, int T, int K)>? claimed = null)
+    /// <summary>Move a geom in the static world: its entry found by its authored box, given the new one. Null when it has none.</summary>
+    public static Hit? Relocate(byte[] oct, Index idx, double[] authored, double[] newBox, HashSet<(int G, int T, int K)>? claimed = null)
     {
         var hit = Match(idx, authored, null, claimed);
-        if (hit is null) return false;
+        if (hit is null) return null;
         claimed?.Add((hit.Group, hit.Type, hit.Index));
         if (!Fits(hit.T, newBox)) Widen(oct, idx, hit.Group, newBox);
         SetBox(oct, hit.T, hit.Index, newBox);
         Flatten(oct, hit.T);
-        return true;
+        return hit;
+    }
+
+    /// <summary>Set the box of a KNOWN entry (group, tree, index), widening its group's range if it must.</summary>
+    public static void SetEntryBox(byte[] oct, byte[] prm, (int G, int T, int K) at, double[] box)
+    {
+        var idx = new Index(oct, Walk(oct, FirstRecord(prm)));
+        var hit = idx.Cells.Values.SelectMany(l => l).FirstOrDefault(h => h.Group == at.G && h.Type == at.T && h.Index == at.K)
+                  ?? throw new InvalidOperationException("the band's static entry is gone");
+        if (!Fits(hit.T, box)) Widen(oct, idx, hit.Group, box);
+        SetBox(oct, hit.T, hit.Index, box);
     }
 }
 
@@ -836,6 +846,41 @@ static class Coll
         int end = last + (int)LE32.U(oct, last);
         if (LE32.U(oct, end) == 0xFFFFFFFF) end += 4;
         return end;
+    }
+
+    /// <summary>
+    /// The mesh descriptions a prim's collision record TESTS (its strip entries' desc chunks): the
+    /// prop's real hitbox. ⚠ Most shipped props have no "_Glacier/Collision" pass at all -- their record
+    /// tests the VISIBLE mesh (C01+C09: 1260 of 1748 prims; walls, roofs, rocks, floors, cages), so the
+    /// old material rule called them walk-through (the author 2026-12-04: "research on hitbox each").
+    /// </summary>
+    /// <summary>Description word-5 bits that make a pass block characters (collision meshes 0x70/0x60, walls 0x7A, ground 0x172).</summary>
+    public const uint BlockBits = 0x70;
+
+    public static HashSet<int> RecordDescs(byte[] prm, byte[] oct, int prim)
+    {
+        var outs = new HashSet<int>();
+        try
+        {
+            var (toc, _) = Prm.Toc(prm);
+            if (Prm.Chunk(prm, toc, prim, 64) is not { } o) return outs;
+            uint w7 = LE32.U(prm, o + 28);
+            if (w7 == 0) return outs;
+            int off = (int)w7 - 5;
+            if (off < 0 || off + 0x40 > oct.Length) return outs;
+            int size = (int)LE32.U(oct, off), ob = (int)LE32.U(oct, off + 0x20);
+            if (size < 0x40 || off + size > oct.Length) return outs;
+            int bas = RecordsEnd(prm, oct) ?? -1;
+            if (bas < 0) return outs;
+            int n = (size - 0x20 - ob) / 16;
+            for (int k = 0; k < n; k++)
+            {
+                uint r = LE32.U(oct, off + 0x20 + ob + k * 16);
+                if (bas + r + 8 <= oct.Length) outs.Add((int)LE32.U(oct, bas + (int)r + 4));
+            }
+        }
+        catch { }
+        return outs;
     }
 
     /// <summary>How many collision objects a prim's record holds (asset_library._record_objects).</summary>

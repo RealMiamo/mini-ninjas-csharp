@@ -45,6 +45,9 @@ public partial class StudioWindow : Window, IStudioHost
         Title = "Mini Ninjas Mod Studio " + Api.CurrentVersion;
         Opened += (_, _) => DarkTitleBar();
         this.FindControl<ContentControl>("Root")!.Content = BuildShell();
+        UpdatesAtStart();
+        EnsureGameData();
+        if (Program.Has("--settings")) Dispatcher.UIThread.Post(async () => { await Task.Delay(800); OpenSettings(); await CheckUpdates(quiet: false); });
         ShowMode(Program.Has("--anim") ? "anim" : Program.StartLevel || Program.StartEditor || Program.Has("--new-level") ? "level" : "model");
         // test: --open-project <file> opens a project the way the toolbar's Open does, from whatever tab is up
         if (Program.Arg("--open-project") is { } op)
@@ -55,6 +58,32 @@ public partial class StudioWindow : Window, IStudioHost
                 {
                     bool ok = await OpenProject(op);
                     if (Program.Has("--then-level")) { await Task.Delay(500); ShowMode("level"); await Task.Delay(1500); }
+                    // --pal-cat <key> [--pal-search <text>]: a palette tab shown, for screenshots; logs what it lists
+                    if (Program.Arg("--pal-cat") is { } pc)
+                    {
+                        _palCat = pc;
+                        foreach (var (ck, cb) in _palChips) cb.Classes.Set("on", ck == pc);
+                        if (Program.Arg("--pal-search") is { } ps) _palSearch.Text = ps;
+                        EnsureBreakables();
+                        for (int w = 0; w < 100 && _brkKinds is null; w++) await Task.Delay(100);
+                        if (_palNamed.Count == 0) FillPalette(); else FilterPalette();
+                        var names = _palText.ToList();
+                        App.Log("pal test", new Exception($"{pc}: {names.Count} tiles: " + string.Join(" | ", names.Take(40))));
+                        // --pal-pick <row>: that tile picked (its preview shown), for screenshots
+                        if (int.TryParse(Program.Arg("--pal-pick"), out int pick) && pick >= 0 && pick < names.Count)
+                        { _pickOverride = pick; await StartPlacingSafe(); ShowTiles(_palText, pick); await Task.Delay(4000); }
+                        // --enemy-parts: which pieces each enemy kind's editor model is made of
+                        if (Program.Has("--enemy-parts"))
+                            foreach (var k in MiniNinjas.Studio.IO.Enemies.Kinds)
+                            {
+                                var body = EnemyBody(k.Key);
+                                if (body is not null && !System.IO.Directory.Exists(System.IO.Path.Combine(Api.AppDir, "game assets", "entities", body))) await Task.Run(() => _api.ImportCatalogue(body));
+                                var eps = await Task.Run(() => EnemyParts(k.Key, body));
+                                var aj = body is null ? null : JsonNode.Parse(MiniNinjas.Studio.IO.PyStudio.JsonText(System.IO.Path.Combine(Api.AppDir, "game assets", "entities", body, "asset.json")))?["parts"] as JsonArray;
+                                string Mat(string g) => int.TryParse(g.Replace("part", ""), out int i) && aj is not null && i < aj.Count ? (aj[i]?["material_name"]?.ToString() ?? "").Split('/')[^1] : "?";
+                                App.Log("enemy parts", new Exception($"{k.Key} (body {body}): {eps?.Count ?? 0} pieces: " + string.Join(", ", (eps ?? []).Select(p => $"{p.Group}={Mat(p.Group)}/{p.Pos.Length / 3}v"))));
+                            }
+                    }
                     App.Log("open-project test", new Exception(ok ? "opened: " + _projLevels.Count + " level(s) [" + string.Join(", ", _projLevels.Select(l => l["name"]?.ToString())) + "], current " + (_levelName ?? "none") + ", " + _level.Count + " pieces" : "refused"));
                 }
                 catch (Exception e) { App.Log("open-project test", e); }
@@ -121,6 +150,9 @@ public partial class StudioWindow : Window, IStudioHost
         var proj = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0), Children = { _projName, _projState } };
         var ver = new Button { Content = new TextBlock { Text = "v" + Api.CurrentVersion, FontSize = 10 }, Width = double.NaN, Padding = new Thickness(8, 0) };
         ver.Classes.Add("iconbtn");
+        ToolTip.SetTip(ver, "Version — click to check for updates");
+        ver.Click += (_, _) => OpenSettings();
+        _verChip = ver;
         var settings = Tb("⚙  Settings", OpenSettings);
 
         var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center, Children = { proj, ver, settings, _actions } };
@@ -312,17 +344,13 @@ public partial class StudioWindow : Window, IStudioHost
     readonly TextBlock _assetsLine = Hint("");
     DispatcherTimer? _poll;
     Control? _settingsBox;
-    readonly TextBox _pyPath = Inp("…\\Mini Ninjas Mod Studio (the Python one)", mono: true);
-    readonly TextBlock _pyState = Hint("—");
-    readonly Button _pyImport = Sbtn("Copy its ninjas & props");
-    DispatcherTimer? _pyPoll;
 
     void OpenSettings()
     {
         _settingsBox ??= BuildSettings();
         RefreshSettings();
         RefreshAssets();
-        RefreshPy();
+        RefreshGameData();
         ShowDialog(_settingsBox);
     }
 
@@ -337,7 +365,7 @@ public partial class StudioWindow : Window, IStudioHost
         {
             var r = Call(_api.set_game_path(_gamePath.Text));
             if (r["ok"]?.GetValue<bool>() != true) SetHint(_gameState, Str(r, "error"), "bad");
-            else { RefreshSettings(); RefreshAssets(); }
+            else { RefreshSettings(); RefreshAssets(); EnsureGameData(); }
         };
         _import.Click += (_, _) => StartImport();
         _cancel.Click += (_, _) => _api.cancel_import();
@@ -355,11 +383,14 @@ public partial class StudioWindow : Window, IStudioHost
 
         var box = new Border
         {
-            Child = new StackPanel
+            Child = new ScrollViewer { MaxHeight = 640, Content = new StackPanel
             {
+                Margin = new Thickness(0, 0, 12, 0),
                 Children =
                 {
                     new TextBlock { Text = "Settings", FontSize = 15, FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 0, 0, 18) },
+                    UpdatesSection(),
+                    new Border { Height = 18 },
                     new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 7), Children = { Lab("Mini Ninjas game path", 0), req } },
                     pathRow,
                     WithTop(_gameState, 8),
@@ -372,84 +403,17 @@ public partial class StudioWindow : Window, IStudioHost
                     WithTop(_importState, 8),
                     WithTop(_assetsLine, 4),
 
-                    Lab("Python Mod Studio", 22),
-                    Hint("The ninjas, the named props and your .mnstudio projects come from the Python studio. It is found by itself when it sits in the usual place; copying its ninjas & props in makes this studio stand on its own."),
-                    WithTop(PyRow(), 10),
-                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, Margin = new Thickness(0, 8, 0, 0), Children = { _pyImport } },
-                    WithTop(_pyState, 8),
+                    GameDataSection(),
 
                     new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 22, 0, 0), Children = { close } },
                 },
-            },
+            } },
         };
         box.Classes.Add("dialog");
         return box;
     }
 
     static Control WithTop(Control c, double top) { c.Margin = new Thickness(0, top, 0, 0); return c; }
-
-    Control PyRow()
-    {
-        var browse = Sbtn("Browse", false);
-        var use = Sbtn("Use", false);
-        browse.Click += async (_, _) =>
-        {
-            try
-            {
-                var picked = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "Where is the Python Mod Studio?", AllowMultiple = false });
-                if (picked.FirstOrDefault()?.TryGetLocalPath() is { } path) { _pyPath.Text = path; UsePy(); }
-            }
-            catch (Exception e) { SetHint(_pyState, e.Message, "bad"); }
-        };
-        use.Click += (_, _) => UsePy();
-        _pyImport.Click += (_, _) => StartPyImport();
-        var row = new DockPanel();
-        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, Margin = new Thickness(7, 0, 0, 0), Children = { browse, use } };
-        DockPanel.SetDock(btns, Dock.Right);
-        row.Children.Add(btns);
-        row.Children.Add(_pyPath);
-        return row;
-    }
-
-    void UsePy()
-    {
-        var r = Call(_api.set_py_studio_path(_pyPath.Text));
-        if (r["ok"]?.GetValue<bool>() != true) SetHint(_pyState, Str(r, "error"), "bad");
-        RefreshPy();
-    }
-
-    void RefreshPy()
-    {
-        var r = Call(_api.py_studio());
-        var folder = Str(r, "folder");
-        if (!_pyPath.IsFocused) _pyPath.Text = folder;
-        int here = r["entities_here"]?.GetValue<int>() ?? 0;
-        bool subj = r["subjects_here"]?.GetValue<bool>() == true;
-        _pyImport.IsEnabled = folder.Length > 0 && _pyPoll is null;
-        if (folder.Length == 0) SetHint(_pyState, "Not found — point at the Python Mod Studio's folder (the one with 'game assets').", "warn");
-        else if (here > 0 || subj) SetHint(_pyState, $"✓ here: {(subj ? "the ninjas, " : "")}{here} props. Copy again to pick up new ones.", "ok");
-        else SetHint(_pyState, "Found. Copy its ninjas & props in to browse them and to open its projects.", "");
-    }
-
-    void StartPyImport()
-    {
-        var r = Call(_api.import_py_studio());
-        if (r["ok"]?.GetValue<bool>() != true) { SetHint(_pyState, Str(r, "error"), "bad"); return; }
-        _pyImport.IsEnabled = false;
-        _pyPoll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-        _pyPoll.Tick += (_, _) =>
-        {
-            var p = Call(_api.py_import_progress());
-            if (p["finished"]?.GetValue<bool>() != true) { SetHint(_pyState, "copying " + Str(p, "current") + "…", ""); return; }
-            _pyPoll?.Stop(); _pyPoll = null;
-            var err = Str(p, "error");
-            if (err.Length > 0) SetHint(_pyState, err, "bad");
-            else { RefreshPy(); Toast("Copied " + Str(p, "current") + " from the Python studio."); }
-            if (_mBrowse.SelectedIndex == 0) FillNamed();
-            LevelLibraryChanged();
-        };
-        _pyPoll.Start();
-    }
 
     void RefreshSettings()
     {

@@ -167,6 +167,19 @@ public interface IModCompiler
     ModOverrides Compile(ModPackage mod, ArchiveInventory inv, Action<string>? log = null);
 }
 
+/// <summary>Builds a level a mod ships as its Mod Studio source (see <see cref="ModCompiler.LevelBaker"/>).</summary>
+public interface ILevelBaker
+{
+    /// <summary>Changes whenever a level it builds would come out different (template, builder).</summary>
+    int Version { get; }
+
+    /// <summary>
+    /// The level archive's bytes, built from the mod's entries under <paramref name="source"/> and
+    /// the game at <paramref name="gameRoot"/>, under folder <paramref name="code"/> as <paramref name="stem"/>.
+    /// </summary>
+    byte[] Bake(ModPackage mod, string source, string code, string stem, string gameRoot, Action<string>? log);
+}
+
 /// <summary>Raised for a change this port cannot build yet, naming what is missing.</summary>
 public sealed class NotPortedException(string what)
     : NotSupportedException($"{what} is still only in the Python baker (scripts/python/import_studio_mod.py)");
@@ -178,7 +191,80 @@ public sealed class NotPortedException(string what)
 /// </summary>
 public sealed class ModCompiler : IModCompiler
 {
-    public int Version => 4;   // textures + meshes ported; cache stores edits where it can
+    // 5: levels shipped as studio source are baked; level sound banks. The baker's own version rides
+    // along, so a new level template or builder redoes the cached builds of source-only levels.
+    public int Version => 5_000_000 + (LevelBaker?.Version ?? 0);
+
+    /// <summary>
+    /// Builds a level a mod ships as its Mod Studio SOURCE (no prebaked copy) from the player's own
+    /// game. Set by the launcher (the builder is the studio's, compiled into it); none means such a
+    /// level cannot be played here and says so.
+    /// </summary>
+    public static ILevelBaker? LevelBaker { get; set; }
+
+    /// <summary>
+    /// The levels a mod declares (<c>changes.levels</c>): a level shipped as source and not prebaked
+    /// is BAKED here, and every level gets its sound bank from the player's game (<c>audio_from</c>:
+    /// the game loads &lt;stem&gt;.WAV/.WHD from beside the level, and a mod does not carry 38 MB of
+    /// the game's own audio).
+    /// </summary>
+    static void CompileLevelRecords(ModPackage mod, ArchiveInventory inv, List<JsonElement>? levels,
+                                    Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        foreach (var rec in levels ?? [])
+        {
+            if (rec.ValueKind != JsonValueKind.Object) continue;
+            string? S(string k) => rec.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            var code = S("code");
+            if (code is null || code.Length != 3) continue;
+            // the level's file name: the record's stem, else the name of the zip it ships
+            var stem = S("stem");
+            if (stem is null && rec.TryGetProperty("files", out var fl) && fl.ValueKind == JsonValueKind.Array)
+                foreach (var f in fl.EnumerateArray())
+                    if (f.GetString() is { } fs && fs.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) { stem = System.IO.Path.GetFileNameWithoutExtension(fs); break; }
+            stem ??= S("name");
+            if (string.IsNullOrWhiteSpace(stem)) continue;
+            string dir = $"Scenes/Locations/{code}/";
+            var key = new OverrideKey(dir + stem + ".zip", WholeFile);
+            if (!items.ContainsKey(key) && S("source") is { } src)
+            {
+                if (LevelBaker is null)
+                    throw new InvalidOperationException($"{mod.Id}: the level \"{S("name") ?? stem}\" is shipped as a Mod Studio source, and this launcher cannot build levels");
+                log?.Invoke($"  {mod.Id}: building the level \"{S("name") ?? stem}\" from its source (first time only)…");
+                items[key] = new Ovr(LevelBaker.Bake(mod, src, code, stem, inv.Root, log), mod.Id);
+            }
+            if (!items.ContainsKey(key)) continue;
+            // the sound bank, from the player's own copy of the level it was made from
+            if (S("audio_from") is { } af)
+            {
+                var parts = af.Split('/', 2);
+                var from = parts.Length == 2 ? parts : ["TES", af];
+                foreach (var ext in new[] { ".WAV", ".WHD" })
+                {
+                    var dst = new OverrideKey(dir + stem + ext, WholeFile);
+                    if (items.ContainsKey(dst)) continue;           // the mod carries its own
+                    var srcFile = AudioSource(inv.Root, from[0], from[1], ext);
+                    if (srcFile is null) { log?.Invoke($"  {mod.Id}: no {ext} for \"{stem}\" in the game — it will play silent"); continue; }
+                    items[dst] = new Ovr(File.ReadAllBytes(srcFile), mod.Id);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A level's sound bank in the game. The Python studio's levels name the launcher's own test
+    /// level (TES/test_level), which a plain install does not have: its audio IS C02's, so that is
+    /// the fallback.
+    /// </summary>
+    static string? AudioSource(string root, string code, string stem, string ext)
+    {
+        foreach (var (c, s) in new[] { (code, stem), ("C02", "C02_LeavingHome_Main") })
+        {
+            var p = System.IO.Path.Combine(root, "Scenes", "Locations", c, s + ext);
+            if (File.Exists(p)) return p;
+        }
+        return null;
+    }
 
     public ModOverrides Compile(ModPackage mod, ArchiveInventory inv, Action<string>? log = null)
     {
@@ -213,6 +299,7 @@ public sealed class ModCompiler : IModCompiler
             lv++;
         }
         if (lv > 0) log?.Invoke($"  {mod.Id}: {lv} custom-level file(s)");
+        CompileLevelRecords(mod, inv, ch?.levels, items, log);
 
         if (ch?.textures is { Count: > 0 } texes)
             CompileTextures(mod, inv, texes, items, log);
