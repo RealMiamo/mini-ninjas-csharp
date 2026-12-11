@@ -53,8 +53,28 @@ public sealed class SamuraiWorld
     public const double RebalanceNear = 1200;
     /// <summary>A target further than this for LoseAfter seconds is given up.</summary>
     public const double LoseRange = 2200, LoseAfter = 4;
-    /// <summary>A samurai that has run this far from its post gives up (it would chase across the map).</summary>
+    /// <summary>
+    /// A samurai that has run this far from WHERE ITS CHASE BEGAN gives up (it would chase across the map).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ FROM WHERE THE CHASE BEGAN, NOT ITS POST: a patrol's "post" is where it spawned (the start of
+    /// its route), and a squad that noticed a player 4000 along its route gave up the moment it moved
+    /// -- C08's patrol gave up 4 s into the chase, one samurai after another (the author 2026-12-09: "their
+    /// behaviour is much more passive").
+    /// </remarks>
     public const double LeashRange = 4000;
+    /// <summary>
+    /// Walking back after giving up ends here at the latest (seconds): at home, or this long after it
+    /// set off (the walk's own time x ReturnSlack, at least ReturnMin, at most ReturnMax).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ A SAMURAI STUCK "GOING BACK" IS DEAF: it noticed nobody, and every copy had its own senses
+    /// off -- C08's patrol (the GAME walks it: nothing took it to its post) went back for the rest of
+    /// the session and the players killed all five without a fight (2026-12-09 15:07-15:09).
+    /// </remarks>
+    public const double ReturnMin = 6, ReturnMax = 40, ReturnSlack = 1.5;
+    /// <summary>Walking back, it notices players again once it is this much of the leash from where its chase began.</summary>
+    public const double RenoticeLeash = 0.6;
     /// <summary>A position report older than this is not trusted; the server's own reckoning is used.</summary>
     public const double ReportFresh = 1.0;
 
@@ -72,6 +92,9 @@ public sealed class SamuraiWorld
         public double FarSince;                 // the target has been beyond LoseRange since then
         public double OutSince;                 // fighting, the target has been beyond DisengageRange since then
         public double TargetAt;                 // when it took its current target
+        public double Ax, Ay, Az;               // where its chase began (the leash is from here)
+        public bool Anchored;                   // Ax.. are set (it has chased since it was last at its post)
+        public double ReturnBy;                 // walking back: at its post by then, or it is at peace anyway
         public bool Dead;
         public long Squad;
     }
@@ -83,12 +106,25 @@ public sealed class SamuraiWorld
         public List<(double X, double Y, double Z)> Route = new();
         public bool EndAsIdle;
         public int MoveSet;
+        /// <summary>
+        /// Its own behaviour is the GAME's on the copies (a patrol whose route could not be read): the
+        /// server only notices for it and runs its chases; walking back is to where the chase began.
+        /// </summary>
+        public bool GameRuns;
         // the patrol's state, run here
         public int Target = -1;
         public double LeaveAt;                  // when it sets off for the next waypoint
         public double ArriveAt;                 // when it is reckoned to be at the current one
         public double Px, Py, Pz;               // where the squad is reckoned to be
         public bool Patrolling => Route.Count >= 2;
+        // ⚠ ITS AUTHORITY: the copy that runs (and reports) its samurai while nobody is being chased --
+        // the player NEAREST the squad, not the lowest player number. A copy whose player is far away
+        // does not move its samurai's drawn position at all (ZActor::UpdatePosition 0x518320 returns
+        // at once for an actor off its screen and further than [0x7717f0] from its camera) while its
+        // pathfinder walks on, so it reported a samurai frozen in place, then a jump when it came into
+        // view -- the other copy showed that as samurai teleporting (the author 2026-12-08).
+        public int Auth, AuthWant;
+        public double AuthWantSince;
     }
 
     public readonly int Level;
@@ -99,13 +135,69 @@ public sealed class SamuraiWorld
     /// 2 = chase player `target` (its copy runs at it; the others follow the samurai, (sx,sy,sz));
     /// 3 = engage player `target` (its copy's own AI fights; the others follow (sx,sy,sz)).
     /// </summary>
-    public readonly Dictionary<long, (int Seq, int Kind, double X, double Y, double Z, double Dx, double Dz, int Target, double Sx, double Sy, double Sz)> Orders = new();
+    /// <para>Auth = the player whose copy runs this samurai and reports where it is (orders v3).</para>
+    public readonly Dictionary<long, (int Seq, int Kind, double X, double Y, double Z, double Dx, double Dz, int Target, double Sx, double Sy, double Sz, int Auth)> Orders = new();
     private int _seq;
     private double _lastStep;
     public bool Changed;
     /// <summary>The players the last step saw on this level (sent with the orders: the copies log it).</summary>
     public List<int> SeenPlayers = new();
-    public int Notices, GiveUps, Rebalances;
+    /// <summary>The players the last step had as HIDDEN (their copy says so: "hid": 1 in "pos").</summary>
+    public List<int> HiddenPlayers = new();
+    /// <summary>How often a hidden player would have been noticed / picked, had they not been hidden.</summary>
+    public int HiddenUnseen, HiddenNotPicked;
+    private static readonly HashSet<int> NoneHidden = new();
+    public int Notices, GiveUps, Rebalances, AuthSwitches;
+    /// <summary>Why it gave up: its target far for a while, the leash, its target gone; and walks back ended by time.</summary>
+    public int GiveUpsLost, GiveUpsLeash, GiveUpsGone, ReturnTimeouts, Renotices;
+    /// <summary>A squad's authority moves to a player this much nearer to it, once that has held this long.</summary>
+    public const double AuthSwitchCloser = 500, AuthSwitchAfter = 1.5;
+
+    /// <summary>
+    /// The player whose copy runs this samurai: its target's while it is after someone (that copy runs
+    /// the fight), else its squad's authority (the nearest player). 0 = none picked yet.
+    /// </summary>
+    public int AuthOf(Member m)
+    {
+        if (m.Mode is Mode.Chase or Mode.Engage) return m.Target;
+        return Squads.TryGetValue(m.Squad, out var sq) ? sq.Auth : 0;
+    }
+
+    /// <summary>The squad's authority: the player nearest its living samurai, held unless another is much nearer for a while.</summary>
+    private void PickAuthority(Squad sq, List<(int Pid, double X, double Y, double Z)> players, double now)
+    {
+        if (players.Count == 0) return;
+        double cx = 0, cz = 0; int n = 0;
+        foreach (var m in sq.Members) if (!m.Dead) { cx += m.Px; cz += m.Pz; n++; }
+        if (n == 0) return;
+        cx /= n; cz /= n;
+        double D(int pid) { foreach (var p in players) if (p.Pid == pid) return Math.Sqrt((p.X - cx) * (p.X - cx) + (p.Z - cz) * (p.Z - cz)); return double.MaxValue; }
+        int nearest = players.OrderBy(p => (p.X - cx) * (p.X - cx) + (p.Z - cz) * (p.Z - cz)).First().Pid;
+        if (sq.Auth == 0 || !players.Any(p => p.Pid == sq.Auth))
+        {
+            if (sq.Auth != 0) AuthSwitches++;
+            sq.Auth = nearest; sq.AuthWant = 0;
+            return;
+        }
+        if (nearest == sq.Auth || D(sq.Auth) - D(nearest) < AuthSwitchCloser) { sq.AuthWant = 0; return; }
+        if (sq.AuthWant != nearest) { sq.AuthWant = nearest; sq.AuthWantSince = now; return; }
+        if (now - sq.AuthWantSince < AuthSwitchAfter) return;
+        sq.Auth = nearest; sq.AuthWant = 0;
+        AuthSwitches++;
+    }
+
+    /// <summary>An order whose authority changed is sent again (a new seq) with the new one.</summary>
+    private void SyncAuth(Squad sq)
+    {
+        foreach (var m in sq.Members)
+        {
+            if (m.Dead || !Orders.TryGetValue(m.Id, out var o)) continue;
+            int a = AuthOf(m);
+            if (o.Auth == a) continue;
+            Orders[m.Id] = (++_seq, o.Kind, o.X, o.Y, o.Z, o.Dx, o.Dz, o.Target, o.Sx, o.Sy, o.Sz, a);
+            Changed = true;
+        }
+    }
 
     public SamuraiWorld(int level) => Level = level;
 
@@ -138,6 +230,7 @@ public sealed class SamuraiWorld
             sq.EndAsIdle = (p[0]?.GetValue<double>() ?? 0) != 0;
             sq.MoveSet = (int)(p[1]?.GetValue<double>() ?? 0);
         }
+        sq.GameRuns = (msg["g"]?.GetValue<double>() ?? 0) != 0;
         if (sq.Members.Count == 0) return false;
         Squads[sid] = sq;
         foreach (var mem in sq.Members) _members[mem.Id] = mem;
@@ -161,8 +254,10 @@ public sealed class SamuraiWorld
         {
             if (!_members.TryGetValue((long)v[i], out var m) || m.Dead) continue;
             if (!double.IsFinite(v[i + 1]) || !double.IsFinite(v[i + 2]) || !double.IsFinite(v[i + 3])) continue;
-            // the samurai's authority: its target's copy while it is after someone, else the lowest player
-            bool auth = m.Mode is Mode.Chase or Mode.Engage ? fromPid == m.Target : fromPid == lowestPid;
+            // the samurai's authority: its target's copy while it is after someone, else the player
+            // nearest its squad (the lowest player only until the first step has picked one)
+            int a = AuthOf(m);
+            bool auth = a != 0 ? fromPid == a : fromPid == lowestPid;
             if (!auth) continue;
             double dx = v[i + 1] - m.Px, dz = v[i + 3] - m.Pz;
             if (width >= 6 && double.IsFinite(v[i + 4]) && double.IsFinite(v[i + 5]) && v[i + 4] * v[i + 4] + v[i + 5] * v[i + 5] > 1e-4)
@@ -188,21 +283,34 @@ public sealed class SamuraiWorld
     private void Order(Member m, int kind, double x, double y, double z, double dx, double dz, int target = 0)
     {
         if (m.Dead) return;
-        if (Orders.TryGetValue(m.Id, out var o) && o.Kind == kind && o.Target == target
+        int auth = AuthOf(m);
+        // ⚠ WHERE IT IS (Sx..) MATTERS ONLY TO A CHASE / FIGHT (the copies that are not its target
+        // run it there when no position is coming in). For a stand or walk order it made a NEW order
+        // every 30 units the samurai walked, and the authority copy re-gave the same walk each time.
+        if (Orders.TryGetValue(m.Id, out var o) && o.Kind == kind && o.Target == target && o.Auth == auth
             && Math.Abs(o.X - x) < 1 && Math.Abs(o.Y - y) < 1 && Math.Abs(o.Z - z) < 1
-            && Math.Abs(o.Sx - m.Px) < 30 && Math.Abs(o.Sz - m.Pz) < 30) return;
-        Orders[m.Id] = (++_seq, kind, x, y, z, dx, dz, target, m.Px, m.Py, m.Pz);
+            && (kind < 2 || (Math.Abs(o.Sx - m.Px) < 30 && Math.Abs(o.Sz - m.Pz) < 30))) return;
+        Orders[m.Id] = (++_seq, kind, x, y, z, dx, dz, target, m.Px, m.Py, m.Pz, auth);
         Changed = true;
     }
 
     /// <summary>Run every samurai: patrols, noticing, chasing, engaging, giving up.</summary>
     /// <param name="players">The players on THIS level: (pid, x, y, z).</param>
-    public void Step(double now, List<(int Pid, double X, double Y, double Z)> players)
+    /// <param name="hidden">
+    /// The players whose ninja is HIDDEN (in grass, camouflaged, on a balance rope). ⚠ A hidden ninja
+    /// is never a NEW target -- not noticed, not split onto, not switched or rebalanced to (the author
+    /// 2026-12-09: "when a ninja is hidden and the samurais havent seem it then dont make the samurais
+    /// target it"). A samurai already after a ninja who hides has seen them: it keeps them.
+    /// </param>
+    public void Step(double now, List<(int Pid, double X, double Y, double Z)> players, ISet<int>? hidden = null)
     {
         double dt = _lastStep == 0 ? 0.1 : Math.Clamp(now - _lastStep, 0, 0.5);
         _lastStep = now;
+        var hid = hidden ?? NoneHidden;
         var byPid = players.ToDictionary(p => p.Pid);
         SeenPlayers = players.Select(p => p.Pid).OrderBy(p => p).ToList();
+        HiddenPlayers = players.Where(p => hid.Contains(p.Pid)).Select(p => p.Pid).OrderBy(p => p).ToList();
+        var visible = players.Where(p => !hid.Contains(p.Pid)).ToList();
         // how many samurai are already on each player: targets are spread evenly (the author's choice)
         var load = players.ToDictionary(p => p.Pid, _ => 0);
         foreach (var m in _members.Values)
@@ -210,24 +318,33 @@ public sealed class SamuraiWorld
 
         foreach (var sq in Squads.Values)
         {
+            PickAuthority(sq, players, now);
             // ── noticing: one member seeing a player wakes the whole squad ──
             int spotted = 0;
             foreach (var m in sq.Members)
             {
-                if (m.Dead || m.Mode != Mode.Post) continue;
-                int who = Notice(m, players);
+                if (m.Dead || !CanNotice(m)) continue;
+                int who = Notice(m, visible);
+                if (who == 0 && HiddenPlayers.Count > 0 && Notice(m, players) != 0) HiddenUnseen++;
                 if (who != 0) { spotted = who; break; }
             }
             if (spotted != 0)
                 foreach (var m in sq.Members)
                 {
-                    if (m.Dead || m.Mode is Mode.Chase or Mode.Engage) continue;
+                    if (m.Dead || m.Mode is Mode.Chase or Mode.Engage || !CanNotice(m)) continue;
+                    // a samurai walking back keeps where its last chase began (its leash): one at its post starts a new one
+                    if (m.Mode == Mode.Return) Renotices++;
+                    else { m.Ax = m.Px; m.Ay = m.Py; m.Az = m.Pz; m.Anchored = true; }
                     // ⚠ SPLIT EVENLY (the author 2026-11-24: "they dont attack split between the players"): the
                     // player in reach with the FEWEST samurai on them; the noticed one wins a tie. It was
                     // "only if another has two fewer", which gave 4 to the noticed player and 2 to the other.
                     int t = spotted;
                     foreach (var p in players)
-                        if (p.Pid != t && Dist(m, p) < NoticeFar * 1.5 && load.GetValueOrDefault(p.Pid) < load.GetValueOrDefault(t)) t = p.Pid;
+                        if (p.Pid != t && Dist(m, p) < NoticeFar * 1.5 && load.GetValueOrDefault(p.Pid) < load.GetValueOrDefault(t))
+                        {
+                            if (hid.Contains(p.Pid)) { HiddenNotPicked++; continue; }   // not seen: not split onto
+                            t = p.Pid;
+                        }
                     m.Mode = Mode.Chase; m.Target = t; m.FarSince = 0; m.OutSince = 0; m.TargetAt = now;
                     load[t] = load.GetValueOrDefault(t) + 1;
                     Notices++;
@@ -241,7 +358,7 @@ public sealed class SamuraiWorld
                     case Mode.Chase:
                     case Mode.Engage:
                     {
-                        if (!byPid.TryGetValue(m.Target, out var p)) { GiveUp(m); break; }
+                        if (!byPid.TryGetValue(m.Target, out var p)) { GiveUp(sq, m, now, 2); break; }
                         double d = Dist(m, p);
                         // ⚠ ITS TARGET IS SUDDENLY FAR (died and started over at the level's start, or ran
                         // off): another player close by is fought instead of walking home -- giving up
@@ -249,7 +366,7 @@ public sealed class SamuraiWorld
                         if (d > NoticeFar)
                         {
                             int best = 0; double bestD = NoticeFar;
-                            foreach (var q in players)
+                            foreach (var q in visible)
                             {
                                 if (q.Pid == m.Target) continue;
                                 double dq = Dist(m, q);
@@ -264,14 +381,14 @@ public sealed class SamuraiWorld
                                 if (m.Mode == Mode.Engage && d > EngageRange) m.Mode = Mode.Chase;
                             }
                         }
-                        if (d > LoseRange) { if (m.FarSince == 0) m.FarSince = now; else if (now - m.FarSince > LoseAfter) { GiveUp(m); break; } }
+                        if (d > LoseRange) { if (m.FarSince == 0) m.FarSince = now; else if (now - m.FarSince > LoseAfter) { GiveUp(sq, m, now, 0); break; } }
                         else m.FarSince = 0;
-                        if (DistPost(m) > LeashRange) { GiveUp(m); break; }
+                        if (DistAnchor(m) > LeashRange) { GiveUp(sq, m, now, 1); break; }
                         // reckon it on, if its authority has gone quiet
                         if (now - m.ReportAt > ReportFresh && m.Mode == Mode.Chase) Advance(m, p.X, p.Y, p.Z, RunSpeed, dt, EngageRange * 0.8);
                         // chasing: the player standing much nearer is the one it goes for (not while fighting)
                         if (m.Mode == Mode.Chase && now - m.TargetAt > RetargetEvery)
-                            foreach (var q in players)
+                            foreach (var q in visible)
                             {
                                 if (q.Pid == m.Target) continue;
                                 double dq = Dist(m, q);
@@ -299,7 +416,14 @@ public sealed class SamuraiWorld
                     {
                         var (hx, hy, hz) = Home(sq, m);
                         if (now - m.ReportAt > ReportFresh) Advance(m, hx, hy, hz, WalkSpeed, dt, 0);
-                        if (Math.Abs(m.Px - hx) + Math.Abs(m.Pz - hz) < 120) { m.Mode = Mode.Post; m.Target = 0; }
+                        bool home = Math.Abs(m.Px - hx) + Math.Abs(m.Pz - hz) < 120;
+                        // ⚠ NEVER BACK FOREVER: a samurai nothing walks home (its squad is the game's, or
+                        // its path is blocked) is at peace once its time is up -- noticing again from there
+                        if (home || now >= m.ReturnBy)
+                        {
+                            if (!home) ReturnTimeouts++;
+                            m.Mode = Mode.Post; m.Target = 0; m.Anchored = false;
+                        }
                         else Order(m, 1, hx, hy, hz, m.Dx, m.Dz);
                         break;
                     }
@@ -312,10 +436,10 @@ public sealed class SamuraiWorld
             // Now, while one player has 2+ more samurai on them than another player who is close to
             // some of them, one of those samurai (the nearest to the lighter player) goes over --
             // one every RetargetEvery seconds at most per samurai, so it settles evenly.
-            if (players.Count >= 2)
+            if (players.Count >= 2 && visible.Count >= 1)
             {
                 var heavy = players.OrderByDescending(p => load.GetValueOrDefault(p.Pid)).First();
-                var light = players.OrderBy(p => load.GetValueOrDefault(p.Pid)).First();
+                var light = visible.OrderBy(p => load.GetValueOrDefault(p.Pid)).First();     // never onto a hidden ninja
                 if (heavy.Pid != light.Pid && load.GetValueOrDefault(heavy.Pid) - load.GetValueOrDefault(light.Pid) >= 2)
                 {
                     Member? pick = null; double best = RebalanceNear;
@@ -345,6 +469,8 @@ public sealed class SamuraiWorld
             }
             StepPatrol(sq, now);
         }
+        // a samurai whose authority changed (its squad's nearest player, or the end of a chase) is re-sent
+        foreach (var sq in Squads.Values) SyncAuth(sq);
     }
 
     /// <summary>The player this samurai notices now, or 0.</summary>
@@ -368,16 +494,29 @@ public sealed class SamuraiWorld
         return best;
     }
 
-    private void GiveUp(Member m)
+    /// <param name="why">0 its target far for a while, 1 the leash, 2 its target gone from the level.</param>
+    private void GiveUp(Squad sq, Member m, double now, int why)
     {
         if (m.Mode == Mode.Return) return;
         m.Mode = Mode.Return; m.Target = 0; m.FarSince = 0; m.OutSince = 0;
         GiveUps++;
+        if (why == 0) GiveUpsLost++; else if (why == 1) GiveUpsLeash++; else GiveUpsGone++;
+        var (hx, _, hz) = Home(sq, m);
+        double walk = Math.Sqrt((m.Px - hx) * (m.Px - hx) + (m.Pz - hz) * (m.Pz - hz)) / WalkSpeed;
+        m.ReturnBy = now + Math.Clamp(walk * ReturnSlack, ReturnMin, ReturnMax);
     }
 
-    /// <summary>Where a samurai goes back to: its idle spot, or its squad's current waypoint.</summary>
+    /// <summary>At its post, or walking back and well inside the leash of its last chase.</summary>
+    private static bool CanNotice(Member m) =>
+        m.Mode == Mode.Post || (m.Mode == Mode.Return && DistAnchor(m) < LeashRange * RenoticeLeash);
+
+    /// <summary>
+    /// Where a samurai goes back to: its idle spot, or its squad's current waypoint; for a squad the
+    /// game runs, where its chase began (its route is the game's: that spot is on it).
+    /// </summary>
     private static (double, double, double) Home(Squad sq, Member m)
     {
+        if (sq.GameRuns && m.Anchored) return (m.Ax, m.Ay, m.Az);
         if (!sq.Patrolling || sq.Target < 0) return (m.X, m.Y, m.Z);
         var w = sq.Route[sq.Target];
         return (w.X, w.Y, w.Z);
@@ -440,15 +579,19 @@ public sealed class SamuraiWorld
         Math.Sqrt((x - p.X) * (x - p.X) + (y - p.Y) * (y - p.Y) + (z - p.Z) * (z - p.Z));
     private static double Dist(Member m, (int Pid, double X, double Y, double Z) p) =>
         Math.Sqrt((m.Px - p.X) * (m.Px - p.X) + (m.Pz - p.Z) * (m.Pz - p.Z));
-    private static double DistPost(Member m) =>
-        Math.Sqrt((m.Px - m.X) * (m.Px - m.X) + (m.Pz - m.Z) * (m.Pz - m.Z));
+    /// <summary>How far it is from where its chase began (its post, if it has not chased since).</summary>
+    private static double DistAnchor(Member m)
+    {
+        double ax = m.Anchored ? m.Ax : m.X, az = m.Anchored ? m.Az : m.Z;
+        return Math.Sqrt((m.Px - ax) * (m.Px - ax) + (m.Pz - az) * (m.Pz - az));
+    }
 
-    /// <summary>Every order, as "eord" packets of at most 40 samurai: [id, seq, kind, x, y, z, dx, dz, target, sx, sy, sz].</summary>
+    /// <summary>Every order, as "eord" v3 packets of at most 12 samurai: [id, seq, kind, x, y, z, dx, dz, target, sx, sy, sz, auth].</summary>
     public List<JsonObject> OrderPackets()
     {
         var list = new List<JsonObject>();
         var rows = Orders.ToList();
-        // ⚠ 12 ROWS A PACKET: a row is up to ~75 bytes of JSON, and 40 made a 1432-byte packet on a
+        // ⚠ 12 ROWS A PACKET: a row is up to ~80 bytes of JSON, and 40 made a 1432-byte packet on a
         // 22-samurai level -- over the 1200 datagram limit, so it was never sent and no copy got an order
         const int perPacket = 12;
         for (int at = 0; at == 0 || at < rows.Count; at += perPacket)
@@ -461,10 +604,11 @@ public sealed class SamuraiWorld
                 o.Add((JsonNode)Math.Round(v.Dx, 3)); o.Add((JsonNode)Math.Round(v.Dz, 3));
                 o.Add((JsonNode)v.Target);
                 o.Add((JsonNode)Math.Round(v.Sx, 1)); o.Add((JsonNode)Math.Round(v.Sy, 1)); o.Add((JsonNode)Math.Round(v.Sz, 1));
+                o.Add((JsonNode)v.Auth);
             }
             var pl = new JsonArray();
             foreach (var pid in SeenPlayers) pl.Add((JsonNode)pid);
-            list.Add(new JsonObject { ["t"] = "eord", ["lvl"] = Level, ["o"] = o, ["v"] = 2, ["pl"] = pl });
+            list.Add(new JsonObject { ["t"] = "eord", ["lvl"] = Level, ["o"] = o, ["v"] = 3, ["pl"] = pl });
             if (rows.Count == 0) break;
         }
         return list;
@@ -474,6 +618,11 @@ public sealed class SamuraiWorld
         $"level {Level}: {Squads.Count} squad(s), {_members.Count} samurai " +
         $"({_members.Values.Count(m => m.Mode == Mode.Chase)} chasing, {_members.Values.Count(m => m.Mode == Mode.Engage)} fighting, " +
         $"{_members.Values.Count(m => m.Mode == Mode.Return)} going back, {_members.Values.Count(m => m.Dead)} dead), " +
-        $"{Squads.Values.Count(s => s.Patrolling)} patrolling; noticed {Notices}, gave up {GiveUps}, rebalanced {Rebalances}; on players: " +
-        string.Join(", ", _members.Values.Where(m => !m.Dead && m.Mode is Mode.Chase or Mode.Engage).GroupBy(m => m.Target).OrderBy(g => g.Key).Select(g => $"p{g.Key} x{g.Count()}"));
+        $"{Squads.Values.Count(s => s.Patrolling)} patrolling, {Squads.Values.Count(s => s.GameRuns)} run by the game; noticed {Notices} ({Renotices} while going back), " +
+        $"gave up {GiveUps} (target far {GiveUpsLost}, leash {GiveUpsLeash}, target gone {GiveUpsGone}), back by time {ReturnTimeouts}, rebalanced {Rebalances}; on players: " +
+        string.Join(", ", _members.Values.Where(m => !m.Dead && m.Mode is Mode.Chase or Mode.Engage).GroupBy(m => m.Target).OrderBy(g => g.Key).Select(g => $"p{g.Key} x{g.Count()}")) +
+        $"; run by: " + string.Join(", ", _members.Values.Where(m => !m.Dead).GroupBy(AuthOf).OrderBy(g => g.Key).Select(g => $"p{g.Key} x{g.Count()}")) +
+        $" (authority moved {AuthSwitches}x)" +
+        (HiddenPlayers.Count > 0 || HiddenUnseen + HiddenNotPicked > 0
+            ? $"; hidden now: [{string.Join(", ", HiddenPlayers.Select(p => $"p{p}"))}] (unseen while hidden {HiddenUnseen}x, not split onto {HiddenNotPicked}x)" : "");
 }

@@ -28,6 +28,8 @@ public sealed class PrpIns
     public string? Text;
     public byte[]? Raw;
     public List<string>? Strings;
+    /// <summary>Where in the file its value is (as read).</summary>
+    public int At;
     public PrpIns(PrpOp op) { Op = op; }
     public float F => (float)Num;
     public override string ToString() => $"{Op} {(Text ?? (Strings is null ? Num.ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Join(",", Strings)))}";
@@ -113,7 +115,7 @@ public sealed class PrpFile
             byte code = Op();
             if (code == 0 || code > 0x8F || code == 0x80 || (code >= 16 && code <= 123)) throw new InvalidDataException($"PRP: bad instruction 0x{code:x2} at {p - 1}");
             var op = (PrpOp)code;
-            var ins = new PrpIns(op);
+            var ins = new PrpIns(op) { At = p };
             switch (op)
             {
                 case PrpOp.Array or PrpOp.NamedArray or PrpOp.Container or PrpOp.NamedContainer: ins.Num = I32(); break;

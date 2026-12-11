@@ -25,6 +25,9 @@ namespace MiniNinjas.Overlay.Console;
 /// </remarks>
 internal static unsafe class MenuHook
 {
+    /// <summary>When the frontend (main menu) scene was last asked for; 0 = never. See MpClient.TryGoToLevel.</summary>
+    public static long FrontendAt;
+
     const uint FN_SCENE_BY_NAME_A = 0x678c50, FN_SCENE_BY_NAME_B = 0x678d10;
     const uint FN_CHANGE_LEVEL = 0x678ba0;
 
@@ -32,6 +35,7 @@ internal static unsafe class MenuHook
     const string RefreshScene = MiniNinjas.Launcher.ServersPage.RefreshScene;
     const string SlotPrefix = MiniNinjas.Launcher.ServersPage.SlotPrefix;
     const string JoinPrefix = MiniNinjas.Launcher.ServersPage.JoinPrefix;
+    const string LanRefreshScene = MiniNinjas.Launcher.ServersPage.LanRefreshScene;
 
     static IntPtr _origA, _origB, _origChange;
 
@@ -142,7 +146,11 @@ internal static unsafe class MenuHook
             // the Servers rows move and have to be found again; any other scene means the menu is
             // gone and there is nothing to keep up to date. Watching for this is what replaced
             // polling memory on a timer.
-            if (n.IndexOf("frontend", StringComparison.OrdinalIgnoreCase) >= 0) ServersMenuPage.MenuLoading();
+            if (n.IndexOf("frontend", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                FrontendAt = Environment.TickCount64;
+                ServersMenuPage.MenuLoading();
+            }
             else if (n.EndsWith(".gms", StringComparison.OrdinalIgnoreCase))
             {
                 ServersMenuPage.MenuGone();
@@ -165,6 +173,7 @@ internal static unsafe class MenuHook
                 && !n.StartsWith(SlotPrefix, StringComparison.OrdinalIgnoreCase)
                 && !n.StartsWith(JoinPrefix, StringComparison.OrdinalIgnoreCase)
                 && !n.Equals(RefreshScene, StringComparison.OrdinalIgnoreCase)
+                && !n.Equals(LanRefreshScene, StringComparison.OrdinalIgnoreCase)
                 && GameApi.ArmCustomLevel(n, out var lvlPath, out _))
             {
                 _armed = lvlPath;                   // kept alive: the engine holds the pointer
@@ -180,7 +189,8 @@ internal static unsafe class MenuHook
             // from here on it is only OUR OWN entries: anything else is the engine's business
             bool mine = n.StartsWith(SlotPrefix, StringComparison.OrdinalIgnoreCase)
                         || n.StartsWith(JoinPrefix, StringComparison.OrdinalIgnoreCase)
-                        || n.Equals(RefreshScene, StringComparison.OrdinalIgnoreCase);
+                        || n.Equals(RefreshScene, StringComparison.OrdinalIgnoreCase)
+                        || n.Equals(LanRefreshScene, StringComparison.OrdinalIgnoreCase);
             if (!mine) return Answer.NotOurs;
 
             // ⚠ THE IDLE DEMO PRESSES THESE TOO. Left alone at the menu, the game starts its
@@ -201,7 +211,17 @@ internal static unsafe class MenuHook
             {
                 Win32.Log("menu: Refresh pressed on the Servers page");
                 SwallowUntil = Environment.TickCount64 + 1500;
-                ServersMenuPage.RefreshNow();
+                ServersMenuPage.RefreshNow(lan: false);
+                return Answer.Drop;
+            }
+
+            // the LAN page: the same page for the other computers in the house; its rows are ordinary
+            // MP_Join_ rows below, which Servers.ById finds among the LAN sessions too
+            if (n.Equals(LanRefreshScene, StringComparison.OrdinalIgnoreCase))
+            {
+                Win32.Log("menu: Refresh pressed on the LAN page");
+                SwallowUntil = Environment.TickCount64 + 1500;
+                ServersMenuPage.RefreshNow(lan: true);
                 return Answer.Drop;
             }
 

@@ -45,6 +45,13 @@ sealed class LevelFile
     /// <summary>Prims taken over IN PLACE by a prop (their header rewritten): every entity sharing one is spent.</summary>
     public readonly HashSet<int> HijackedPrims = [];
 
+    /// <summary>
+    /// The bounds each hijacked prim had BEFORE its header was rewritten: what the static entries of
+    /// its other (switched-off) entities were authored with, so they can still be found
+    /// (Breakables' tent floors take those entities).
+    /// </summary>
+    public readonly Dictionary<int, double[]> HijackedBoxes = [];
+
     public static LevelFile Read(string zip)
     {
         var l = new LevelFile();

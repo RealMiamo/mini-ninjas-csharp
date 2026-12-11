@@ -67,6 +67,19 @@ internal static unsafe class GameApi
         catch { return IntPtr.Zero; }
     }
 
+    /// <summary>
+    /// Is our ninja HIDDEN the game's way: in tall grass (ZFFPlayer +0x11138 m_bHiddenInGrass),
+    /// camouflaged by Kuji magic (+0x11144 m_bCamouflaged) or hidden on a balance rope (+0x11145)?
+    /// The game's own code tests exactly these three together (0x5c53e0, 0x5c8b10, slot 67 0x5de480).
+    /// </summary>
+    public static bool Hidden()
+    {
+        var pl = Player();
+        if (pl == IntPtr.Zero || !Mem.Readable(pl + 0x11138, 0x10)) return false;
+        try { return *(byte*)(pl + 0x11138) != 0 || *(byte*)(pl + 0x11144) != 0 || *(byte*)(pl + 0x11145) != 0; }
+        catch { return false; }
+    }
+
     /// <summary>The player's ZHitpoints, validated.</summary>
     public static IntPtr Health()
     {

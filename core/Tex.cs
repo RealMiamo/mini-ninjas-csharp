@@ -181,8 +181,9 @@ public static class Tex
     /// pristine bytes and the results simply concatenated.
     /// </para>
     /// </summary>
+    /// <param name="nth">Which of the pictures of that name: 0 = the colours, 1 (if there is one) = where it shines.</param>
     public static (List<Edit> edits, int mips, List<string> skipped) PlanDxt1(
-        byte[] tex, string nameSub, Rgba img, Func<int, int, byte[]>? mipCache = null)
+        byte[] tex, string nameSub, Rgba img, Func<int, int, byte[]>? mipCache = null, int nth = 0)
     {
         var all = Parse(tex);
         var match = all.Where(e => e.Name.Contains(nameSub, StringComparison.Ordinal)
@@ -191,7 +192,8 @@ public static class Tex
             throw new KeyNotFoundException($"no DXT1 TEX entry matching \"{nameSub}\"");
 
         var edits = new List<Edit>();
-        var e0 = match[0];
+        if (nth >= match.Count) return (edits, 0, []);
+        var e0 = match[nth];
         // ⚠ the stored mip layout is TRANSPOSED against the header dimensions
         int w = e0.Height, h = e0.Width;
         int p = e0.PixelStart, mips = 0;
@@ -209,6 +211,40 @@ public static class Tex
             if (w == 1 && h == 1) break;
             w = Math.Max(1, w / 2); h = Math.Max(1, h / 2);
         }
-        return (edits, mips, match.Skip(1).Select(e => $"{e.Name} @0x{e.PixelStart:x}").ToList());
+        return (edits, mips, match.Where(e => e != e0).Select(e => $"{e.Name} @0x{e.PixelStart:x}").ToList());
+    }
+
+    /// <summary>
+    /// The byte runs that paint a picture over one <paramref name="entry"/> of a .TEX, counted from the entry's start.
+    /// </summary>
+    /// <remarks>The hammer's other half is the one picture a ninja carries that is kept as plain R,G,B,A (its A is where it shines, and stays).</remarks>
+    public static List<Edit> PlanEntry(byte[] entry, Rgba img, Func<int, int, byte[]>? dxt = null)
+    {
+        var edits = new List<Edit>();
+        var magic = entry.AsSpan(4, 8);
+        bool dxt1 = magic.SequenceEqual(Magic), plain = magic.SequenceEqual("ABGRABGR"u8);
+        if (!dxt1 && !plain) return edits;
+        // the sizes are kept the other way round
+        int w = BinaryPrimitives.ReadUInt16LittleEndian(entry.AsSpan(18)), h = BinaryPrimitives.ReadUInt16LittleEndian(entry.AsSpan(16));
+        int nul = Array.IndexOf(entry, (byte)0, 36);
+        if (nul < 0 || w == 0 || h == 0) return edits;
+        for (int p = nul + 1; p + 4 <= entry.Length; )
+        {
+            int sz = BinaryPrimitives.ReadInt32LittleEndian(entry.AsSpan(p));
+            if (sz != (dxt1 ? Math.Max(1, w / 4) * Math.Max(1, h / 4) * 8 : w * h * 4) || p + 4 + sz > entry.Length) break;
+            byte[] enc;
+            if (dxt1) enc = dxt?.Invoke(w, h) ?? EncodeDxt1(img.Resize(w, h));
+            else
+            {
+                enc = (byte[])img.Resize(w, h).Pixels.Clone();
+                for (int i = 3; i < sz; i += 4) enc[i] = entry[p + 4 + i];
+            }
+            if (enc.Length != sz) throw new InvalidDataException($"encoded {enc.Length} bytes for a {w}x{h} mip the file reserves {sz} for");
+            edits.Add(new Edit(p + 4, enc));
+            p += 4 + sz;
+            if (w == 1 && h == 1) break;
+            w = Math.Max(1, w / 2); h = Math.Max(1, h / 2);
+        }
+        return edits;
     }
 }

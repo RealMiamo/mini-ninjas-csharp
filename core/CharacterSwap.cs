@@ -1,0 +1,311 @@
+using System.Buffers.Binary;
+using System.Numerics;
+
+namespace MiniNinjas.Mods;
+
+/// <summary>
+/// Puts one character's model on another one's skeleton: a Tengu that moves with Futo's animations.
+/// </summary>
+/// <remarks>
+/// ⚠ THE SKELETON IS NOT TOUCHED. Futo keeps his 51 bones (the hammer, the hat and the game's own code count on
+/// them), and every animation of his carries the length of every one of his bones, so a Tengu skeleton would
+/// be pulled to Futo's size anyway. The Tengu's points are moved to where Futo's bones are instead: every bone's
+/// piece is turned and stretched onto Futo's bone of the same name.
+/// </remarks>
+public static class CharacterSwap
+{
+    /// <summary>The donor's bone names that go by another name on the one wearing it.</summary>
+    static readonly Dictionary<string, string> Also = new()
+    {
+        // a beak is not a chin: Futo's bones for his face would pull it about
+        ["fa_jaw"] = "HEAD", ["fa_mouth_edge_l"] = "HEAD", ["fa_mouth_edge_r"] = "HEAD",
+    };
+
+    /// <summary>Which of <paramref name="on"/>'s bones each of the donor's goes by: the same name, else its parent's.</summary>
+    public static int[] BoneMap(Character donor, Character on)
+    {
+        var map = new int[donor.Bones.Length];
+        for (int b = 0; b < map.Length; b++)
+        {
+            int at = b, to = -1;
+            for (; at >= 0 && to < 0; at = donor.Bones[at].Parent)
+                to = on.Bone(Also.GetValueOrDefault(donor.Bones[at].Name) ?? donor.Bones[at].Name);
+            map[b] = Math.Max(to, 0);
+        }
+        return map;
+    }
+
+    static readonly (string Bone, string To)[] Along =
+    [
+        ("PELVIS", "SPINE"), ("SPINE", "SPINE_1"), ("SPINE_1", "NECK"), ("NECK", "HEAD"),
+        ("LEFT_CLAVICLE", "LEFT_UPPER_ARM"), ("LEFT_UPPER_ARM", "LEFT_FOREARM"), ("LEFT_FOREARM", "LEFT_HAND"), ("LEFT_HAND", "LEFT_FINGER_2"),
+        ("RIGHT_CLAVICLE", "RIGHT_UPPER_ARM"), ("RIGHT_UPPER_ARM", "RIGHT_FOREARM"), ("RIGHT_FOREARM", "RIGHT_HAND"), ("RIGHT_HAND", "RIGHT_FINGER_2"),
+        ("LEFT_THIGH", "LEFT_CALF"), ("LEFT_CALF", "LEFT_FOOT"),
+        ("RIGHT_THIGH", "RIGHT_CALF"), ("RIGHT_CALF", "RIGHT_FOOT"),
+        ("LEFT_FINGER_0", "LEFT_FINGER_0_1"), ("LEFT_FINGER_1", "LEFT_FINGER_1_1"), ("LEFT_FINGER_2", "LEFT_FINGER_2_1"), ("LEFT_FINGER_3", "LEFT_FINGER_3_1"),
+        ("RIGHT_FINGER_0", "RIGHT_FINGER_0_1"), ("RIGHT_FINGER_1", "RIGHT_FINGER_1_1"), ("RIGHT_FINGER_2", "RIGHT_FINGER_2_1"), ("RIGHT_FINGER_3", "RIGHT_FINGER_3_1"),
+    ];
+
+    /// <summary>How the one wearing it stands when their neck is straight, as it is in all their animations (Futo's model has it bent).</summary>
+    static Matrix4x4[] Standing(Character on)
+    {
+        var w = new Matrix4x4[on.Bones.Length];
+        for (int b = 0; b < w.Length; b++)
+        {
+            var (name, parent, world, rest) = on.Bones[b];
+            if (parent < 0 || parent >= b) { w[b] = world; continue; }
+            if (name is "NECK" or "HEAD") rest = Matrix4x4.CreateTranslation(rest.Translation);
+            w[b] = rest * w[parent];
+        }
+        return w;
+    }
+
+    /// <summary>For every bone of the donor, how its piece moves from the donor's model to the model of the one wearing it.</summary>
+    /// <param name="size">How much bigger the wearer is, sideways of the bones.</param>
+    public static Matrix4x4[] Fit(Character donor, Character on, int[] map, float size = 1.15f)
+    {
+        var stand = Standing(on);
+        var turn = new Matrix4x4[donor.Bones.Length];
+        var outp = new Matrix4x4[donor.Bones.Length];
+        for (int b = 0; b < donor.Bones.Length; b++)
+        {
+            var bone = donor.Bones[b];
+            var from = bone.World.Translation;
+            int to = map[b];
+            bool own = on.Bones[to].Name == bone.Name;
+            // the toes stay on the foot (a bird's are nowhere near a person's)
+            if ((!own || bone.Name.EndsWith("_TOE", StringComparison.Ordinal)) && bone.Parent >= 0 && bone.Parent < b) { outp[b] = outp[bone.Parent]; turn[b] = turn[bone.Parent]; continue; }
+            var at = stand[to].Translation;
+            var m = Matrix4x4.CreateScale(size);
+            var t = Matrix4x4.Identity;
+            if (Along.FirstOrDefault(a => a.Bone == bone.Name) is { To: { } next } && donor.Bone(next) is >= 0 and var dn && on.Bone(next) is >= 0 and var tn)
+            {
+                var d = donor.Bones[dn].World.Translation - from; var e = stand[tn].Translation - at;
+                float len = e.Length() / Math.Max(d.Length(), 1e-3f);
+                t = Turn(Vector3.Normalize(d), Vector3.Normalize(e));
+                m = Stretch(Vector3.Normalize(d), len, size) * t;
+            }
+            // flat on the ground, whichever way the leg comes down on it
+            else if (bone.Name.EndsWith("_FOOT", StringComparison.Ordinal)) m = Stretch(Vector3.UnitY, at.Y / Math.Max(from.Y, 1f), size);
+            else if (bone.Parent >= 0 && bone.Parent < b && bone.Name != "HEAD") { t = turn[bone.Parent]; m *= t; }
+            // Futo looks at the ground when he stands, and a beak is a long thing to look at the ground with
+            else if (bone.Name == "HEAD") { t = Matrix4x4.CreateRotationX(0.2f); m *= t; }
+            turn[b] = t;
+            outp[b] = Matrix4x4.CreateTranslation(-from) * m * Matrix4x4.CreateTranslation(at);
+            // it was fitted to the one wearing it standing; the model is kept with the neck bent
+            if (Matrix4x4.Invert(stand[to], out var inv)) outp[b] *= inv * on.Bones[to].World;
+        }
+        return outp;
+    }
+
+    /// <summary>The shortest turn that takes one direction to another.</summary>
+    static Matrix4x4 Turn(Vector3 a, Vector3 b)
+    {
+        float d = Vector3.Dot(a, b);
+        if (d > 0.99999f) return Matrix4x4.Identity;
+        if (d < -0.9999f) return Matrix4x4.CreateRotationX(MathF.PI);
+        var ax = Vector3.Normalize(Vector3.Cross(a, b));
+        return Matrix4x4.CreateFromAxisAngle(ax, MathF.Acos(Math.Clamp(d, -1, 1)));
+    }
+
+    /// <summary><paramref name="along"/> times longer along a direction, <paramref name="across"/> times wider.</summary>
+    static Matrix4x4 Stretch(Vector3 dir, float along, float across)
+    {
+        float k = along - across;
+        return new(across + k * dir.X * dir.X, k * dir.X * dir.Y, k * dir.X * dir.Z, 0,
+                   k * dir.Y * dir.X, across + k * dir.Y * dir.Y, k * dir.Y * dir.Z, 0,
+                   k * dir.Z * dir.X, k * dir.Z * dir.Y, across + k * dir.Z * dir.Z, 0, 0, 0, 0, 1);
+    }
+
+    /// <summary>The donor's points, moved onto the one wearing it, their bones counted the wearer's way.</summary>
+    public static Character.Vert[] Move(Character.Vert[] verts, Matrix4x4[] fit, int[] map)
+    {
+        var outp = new Character.Vert[verts.Length];
+        for (int i = 0; i < verts.Length; i++)
+        {
+            var v = verts[i];
+            Vector3 p = default, n = default;
+            float sum = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                var (b, w) = v[k];
+                if (w <= 0) continue;
+                p += w * Vector3.Transform(v.P, fit[b]);
+                n += w * Vector3.TransformNormal(v.N, fit[b]);
+                sum += w;
+            }
+            if (sum <= 0) { p = Vector3.Transform(v.P, fit[v.A.Bone]); n = v.N; sum = 1; }
+            v.P = p / sum; v.N = n;
+            v.A.Bone = map[v.A.Bone]; v.B.Bone = map[v.B.Bone]; v.C.Bone = map[v.C.Bone]; v.D.Bone = map[v.D.Bone];
+            outp[i] = v;
+        }
+        return outp;
+    }
+
+    /// <summary>How a point's directions (which way it faces) come out, given where its bones take it.</summary>
+    public delegate Vector3 Turner(ReadOnlySpan<byte> dir);
+    public static Turner Turned(Character.Vert v, Matrix4x4[] fit) => dir =>
+    {
+        var d = Character.Dir(dir); Vector3 n = default;
+        for (int k = 0; k < 4; k++) if (v[k].W > 0) n += v[k].W * Vector3.TransformNormal(d, fit[v[k].Bone]);
+        return n.LengthSquared() > 1e-8f ? n : d;
+    };
+
+    // ── into a level ────────────────────────────────────────────────────────────────────────
+
+    static readonly string[] Legs = ["THIGH", "CALF", "FOOT", "TOE"];
+
+    /// <summary>
+    /// The chunks of a level's .prm that change when a ninja wears <paramref name="skin"/> (none: they are not in it).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOTHING BUT POINTS AND TRIANGLES IS WRITTEN. Which bones a mesh may use is a list the game shares between
+    /// characters, so it stays as it is, and a point on a bone that is not in it rides the next one up (the far-away
+    /// copy has no fingers, the one sitting in the boat no legs: those are left out).
+    /// </remarks>
+    public static ChunkEdit[] Patch(byte[] prm, byte[] mat, CharacterSkin skin, Action<string>? log = null)
+    {
+        var outp = new SortedDictionary<int, byte[]>();
+        var p = new Character.Chunks(prm);
+        foreach (var c in Character.Find(prm, mat, skin.Material))
+        {
+            if (!c.Bones.Select(b => b.Name).SequenceEqual(skin.Bones)) { log?.Invoke($"character {c.Root} has other bones ({c.Bones.Length}): left alone"); continue; }
+            int Points(CharMesh m) => p.I(m.Sidecar, 0);
+            // the biggest mesh of every look (with a hat, in the boat...) and distance is the body; the rest are
+            // the hat, the mask and the like, and are not shown
+            var bodies = c.Meshes.GroupBy(m => (m.Variant, m.Lod)).Select(g => g.MaxBy(Points)!).Where(m => Points(m) > 800).ToList();
+            var body = bodies.Select(m => m.Vertex).ToHashSet();
+            if (body.Count == 0) continue;
+            foreach (int v in c.Meshes.Select(m => m.Vertex).Distinct())
+                if (!body.Contains(v)) outp[v] = new byte[p.Size(v)];
+
+            foreach (var same in c.Meshes.Where(m => body.Contains(m.Vertex)).GroupBy(m => m.Index))
+            {
+                bool legs = same.All(m => m.Bones.Any(b => c.Bones[b].Name.EndsWith("_CALF", StringComparison.Ordinal)));
+                var isLeg = c.Bones.Select(b => Legs.Any(l => b.Name.Contains(l, StringComparison.Ordinal))).ToArray();
+                bool Leg(int v) => isLeg[skin.Points[v * 52 + 24]];
+                var tris = new List<int>(skin.Triangles.Length);
+                for (int t = 0; t + 2 < skin.Triangles.Length; t += 3)
+                {
+                    var (x, y, z) = (skin.Triangles[t], skin.Triangles[t + 1], skin.Triangles[t + 2]);
+                    if (!legs && (Leg(x) ? 1 : 0) + (Leg(y) ? 1 : 0) + (Leg(z) ? 1 : 0) >= 2) continue;
+                    tris.Add(x); tris.Add(y); tris.Add(z);
+                }
+                outp[same.Key] = Prm.BuildIndex(tris, BinaryPrimitives.ReadUInt16LittleEndian(p.Data(same.Key)));
+                foreach (var m in same.DistinctBy(m => m.Vertex)) outp[m.Vertex] = Worn(skin.Points, m, c);
+                foreach (var m in same.DistinctBy(m => m.Sidecar))
+                {
+                    var side = p.Data(m.Sidecar).ToArray();
+                    BinaryPrimitives.WriteInt32LittleEndian(side, skin.Points.Length / 52);
+                    BinaryPrimitives.WriteInt32LittleEndian(side.AsSpan(8), skin.Points.Length / 52);
+                    outp[m.Sidecar] = side;
+                }
+            }
+        }
+        return [.. outp.Select(x => new ChunkEdit(x.Key, x.Value))];
+    }
+
+    /// <summary>The points with their bones counted the way one mesh counts them.</summary>
+    static byte[] Worn(byte[] points, CharMesh m, Character c)
+    {
+        var slot = new byte[c.Bones.Length];
+        for (int b = 0; b < slot.Length; b++)
+        {
+            int at = b, s = -1;
+            for (; at >= 0 && s < 0; at = c.Bones[at].Parent) s = Array.IndexOf(m.Bones, at);
+            slot[b] = (byte)(Math.Max(s, 0) * 3);
+        }
+        var d = (byte[])points.Clone();
+        for (int o = 24; o + 4 <= d.Length; o += 52)
+            for (int k = 0; k < 4; k++) d[o + k] = d[o + k] < slot.Length ? slot[d[o + k]] : (byte)0;
+        return d;
+    }
+}
+
+/// <summary>Another character's look, ready for a ninja to wear: its model on the ninja's bones, its pictures on one sheet.</summary>
+public sealed class CharacterSkin
+{
+    /// <summary>The material (and the name of the picture) of the ninja who wears it.</summary>
+    public required string Material { get; init; }
+    /// <summary>The wearer's bones, in order. A character with any others is left alone.</summary>
+    public required string[] Bones { get; init; }
+    /// <summary>52 bytes a point, as the game has them, except that the four bones are the skeleton's own numbers. The first is the one it follows most.</summary>
+    public required byte[] Points { get; init; }
+    public required int[] Triangles { get; init; }
+    public required Rgba Picture { get; init; }
+
+    /// <summary>One of the character's meshes, and the part of the sheet its picture is on (0..1).</summary>
+    public sealed record Piece(CharMesh Mesh, float X, float Y, float W, float H, bool BothSides);
+
+    /// <summary>A donor out of a level, fitted onto the wearer.</summary>
+    public static CharacterSkin Make(string material, byte[] prm, Character donor, Character on, IEnumerable<Piece> pieces, Rgba picture)
+    {
+        var map = CharacterSwap.BoneMap(donor, on);
+        var fit = CharacterSwap.Fit(donor, on, map);
+        var points = new List<byte>(); var tris = new List<int>();
+        foreach (var piece in pieces)
+        {
+            var (from, idx) = Character.Points(prm, piece.Mesh);
+            var moved = CharacterSwap.Move(from, fit, map);
+            for (int side = 0; side < (piece.BothSides ? 2 : 1); side++)
+            {
+                int first = points.Count / 52;
+                for (int i = 0; i < moved.Length; i++)
+                {
+                    var v = moved[i]; var raw = (byte[])v.Raw.Clone();
+                    var by = Enumerable.Range(0, 4).Select(k => v[k]).Where(x => x.W > 0).OrderByDescending(x => x.W).ToList();
+                    if (by.Count == 0) by.Add((v.A.Bone, 1));
+                    float sum = by.Sum(x => x.W);
+                    BinaryPrimitives.WriteSingleLittleEndian(raw, v.P.X); BinaryPrimitives.WriteSingleLittleEndian(raw.AsSpan(4), v.P.Y); BinaryPrimitives.WriteSingleLittleEndian(raw.AsSpan(8), v.P.Z);
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (k < 3) BinaryPrimitives.WriteSingleLittleEndian(raw.AsSpan(12 + k * 4), k < by.Count ? by[k].W / sum : 0);
+                        raw[24 + k] = (byte)(k < by.Count ? by[k].Bone : by[0].Bone);
+                    }
+                    var turned = CharacterSwap.Turned(from[i], fit);
+                    float flip = side == 0 ? 1 : -1;
+                    Character.PutDir(raw.AsSpan(28), turned(v.Raw.AsSpan(28)) * flip);
+                    Character.PutDir(raw.AsSpan(44), turned(v.Raw.AsSpan(44)));
+                    Character.PutDir(raw.AsSpan(48), turned(v.Raw.AsSpan(48)) * flip);
+                    BinaryPrimitives.WriteSingleLittleEndian(raw.AsSpan(36), piece.X + v.Uv.X * piece.W);
+                    BinaryPrimitives.WriteSingleLittleEndian(raw.AsSpan(40), piece.Y + v.Uv.Y * piece.H);
+                    points.AddRange(raw);
+                }
+                for (int t = 0; t + 2 < idx.Length; t += 3)
+                {
+                    tris.Add(first + idx[t]);
+                    tris.Add(first + idx[side == 0 ? t + 1 : t + 2]);
+                    tris.Add(first + idx[side == 0 ? t + 2 : t + 1]);
+                }
+            }
+        }
+        return new CharacterSkin { Material = material, Bones = [.. on.Bones.Select(b => b.Name)], Points = [.. points], Triangles = [.. tris], Picture = picture };
+    }
+
+    // ── kept on disk ────────────────────────────────────────────────────────────────────────
+
+    public void Save(string path)
+    {
+        using (var w = new BinaryWriter(File.Create(path + ".part")))
+        {
+            w.Write("character-1"); w.Write(Material);
+            w.Write(Bones.Length); foreach (var b in Bones) w.Write(b);
+            w.Write(Points.Length); w.Write(Points);
+            w.Write(Triangles.Length); foreach (int t in Triangles) w.Write((ushort)t);
+            var png = Png.Encode(Picture);
+            w.Write(png.Length); w.Write(png);
+        }
+        File.Move(path + ".part", path, overwrite: true);
+    }
+
+    public static CharacterSkin Load(string path)
+    {
+        using var r = new BinaryReader(File.OpenRead(path));
+        if (r.ReadString() != "character-1") throw new InvalidDataException("not a character skin");
+        var material = r.ReadString();
+        var bones = new string[r.ReadInt32()]; for (int i = 0; i < bones.Length; i++) bones[i] = r.ReadString();
+        var points = r.ReadBytes(r.ReadInt32());
+        var tris = new int[r.ReadInt32()]; for (int i = 0; i < tris.Length; i++) tris[i] = r.ReadUInt16();
+        return new CharacterSkin { Material = material, Bones = bones, Points = points, Triangles = tris, Picture = Png.Decode(r.ReadBytes(r.ReadInt32())) };
+    }
+}

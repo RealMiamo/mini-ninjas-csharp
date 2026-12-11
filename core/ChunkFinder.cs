@@ -59,18 +59,18 @@ public static class ChunkFinder
     static Dictionary<string, List<(float, float, float)>>? _refs;
 
     /// <summary>
-    /// Reference vertex positions, from the precomputed <c>level_chunk_refs.json</c> that ships
-    /// beside the scripts — so neither a 34 MB level backup nor a particular working directory is
-    /// needed. Loaded lazily: touching the filesystem at startup is what kills a frozen app.
+    /// Reference vertex positions, from the precomputed <c>level_chunk_refs.json</c> inside this
+    /// program — so neither a 34 MB level backup nor a file that a release can forget is needed.
     /// </summary>
     public static Dictionary<string, List<(float, float, float)>> References(string? searchFrom = null)
     {
         if (_refs is not null) return _refs;
-        var path = FindRefJson(searchFrom);
-        if (path is null)
+        using var own = typeof(ChunkFinder).Assembly.GetManifestResourceStream("level_chunk_refs.json");
+        var path = own is null ? FindRefJson(searchFrom) : null;
+        if (own is null && path is null)
             throw new FileNotFoundException(
                 "level_chunk_refs.json not found — mesh swaps need it to identify chunks by signature");
-        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        using var doc = own is not null ? JsonDocument.Parse(own) : JsonDocument.Parse(File.ReadAllText(path!));
         var outp = new Dictionary<string, List<(float, float, float)>>();
         foreach (var name in RefChunks.Keys)
         {

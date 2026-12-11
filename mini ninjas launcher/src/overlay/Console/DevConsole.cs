@@ -44,6 +44,12 @@ internal static class DevConsole
         }
     }
 
+    /// <summary>What Ctrl+C takes when nothing is selected, until the next command. Null = all of the output.</summary>
+    static string? _toCopy;
+
+    /// <summary>Log an answer that is wanted by itself: Ctrl+C copies just this, not everything above it.</summary>
+    public static void LogToCopy(string s) { Log(s); _toCopy = s; }
+
     // ── mouse, fed by InputBlock from the DirectInput deltas it is suppressing ──────────
     public static int VX { get; private set; }
     public static int VY { get; private set; }
@@ -137,6 +143,11 @@ internal static class DevConsole
                 ? "\"" + text.Replace("\r", "").Replace("\n", " ") + "\""
                 : text.Length + " characters";
         }
+        else if (_toCopy is { } only)
+        {
+            text = only;
+            what = "\"" + only + "\"";
+        }
         else
         {
             string[] lines = Lines;
@@ -161,7 +172,7 @@ internal static class DevConsole
     /// <summary>Open the console because something else asked — the menu's Servers button.</summary>
     public static void ForceOpen() { Open = true; }
 
-    public static void Clear() { lock (_gate) { _lines.Clear(); _scroll = 0; } }
+    public static void Clear() { lock (_gate) { _lines.Clear(); _scroll = 0; } _toCopy = null; }
 
     public static string[] Lines { get { lock (_gate) return [.. _lines]; } }
     public static string Input => _input;
@@ -400,6 +411,7 @@ internal static class DevConsole
     /// </remarks>
     public static void Run(string line, bool echo = true)
     {
+        _toCopy = null;
         if (echo) Log("] " + line);
         // ⚠ THE SCROLLBACK IS NOT A LOG. If a command throws before printing, or the table is
         // empty, the console looks identical to one that simply ignored the key. This says which.

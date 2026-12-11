@@ -17,6 +17,8 @@ public sealed class LauncherHost(MainWindow window) : ILauncherHost
 
     public void Status(string msg) => Dispatcher.UIThread.Post(() => _window.SetStatus(msg));
 
+    public void Problem(string title, string text) => Dispatcher.UIThread.Post(() => _window.ShowProblem(title, text));
+
     /// <remarks>
     /// ⚠ THE ONE MESSAGE THAT MATTERS IS THE LAUNCH BUTTON COMING BACK. The backend re-enables it
     /// by pushing <c>window.__launchEnable()</c> at the HTML page; read here, a refused launch

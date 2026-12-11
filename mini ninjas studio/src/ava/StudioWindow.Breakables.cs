@@ -74,17 +74,12 @@ public partial class StudioWindow
         return new LevelItem { Breakable = k.Key, Loot = new(k.Loot), P = new Placed { Key = key, Label = name, Ghost = true } };
     }
 
-    /// <summary>How many of a kind the level already has, against how many the level file can hold.</summary>
-    bool BreakableRoom(string key, out string why)
-    {
-        why = "";
-        var k = KindOf(key);
-        if (k is null) return true;
-        int have = _level.Count(x => x.Breakable == key);
-        if (have < k.Count) return true;
-        why = $"This level can hold {k.Count} of those — the template ships {k.Count} {k.Label.ToLowerInvariant()} groups to claim.";
-        return false;
-    }
+    /// <summary>
+    /// Whether another of a kind fits. ALWAYS, now: past the template's own groups the build MAKES
+    /// more of C02's switched-off props (Breakables.ReuseHosts; the author 2026-12-07: "can you fix the
+    /// limit then") -- the build log says if it ever runs out.
+    /// </summary>
+    bool BreakableRoom(string key, out string why) { why = ""; return true; }
 
     /// <summary>A breakable's mesh by kind, for drawing one that came without a library entity.</summary>
     async Task<SceneView.MeshInfo?> BreakableMesh(string kindKey)
@@ -133,8 +128,6 @@ public partial class StudioWindow
         ToolTip.SetTip(reset, "The loot the level's own copies of this carry");
         reset.Click += (_, _) => { if (KindOf(it.Breakable) is { } k) { Remember(); it.Loot = new(k.Loot); _levelDirty = true; ShowProps(); ShowLevelState(); } };
         _props.Children.Add(WithTop(reset, 6));
-        var kind = KindOf(it.Breakable);
-        if (kind is not null) _props.Children.Add(WithTop(Hint($"{_level.Count(x => x.Breakable == it.Breakable)} of {kind.Count} used in this level."), 6));
     }
 
     // ── palette categories ──────────────────────────────────────────────────────────────────
@@ -177,7 +170,7 @@ public partial class StudioWindow
             var kind = _brkKinds[k];
             if (q.Length > 0 && !kind.Label.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
             _palShown.Add(BrkBase - k);
-            rows.Add($"{kind.Label} ×{kind.Count}");
+            rows.Add(kind.Label);
         }
     }
 

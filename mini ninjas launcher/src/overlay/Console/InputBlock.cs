@@ -289,7 +289,17 @@ internal static unsafe class InputBlock
     {
         try
         {
-            var create = Mem.Export("dinput8.dll", "DirectInput8Create");
+            // ⚠ THE "dinput8.dll" IN THE GAME IS OUR PROXY when the launcher started it (it is how
+            // the overlay gets in -- see src/proxy). Detour the REAL DirectInput8Create it forwards
+            // to, which it hands over through MnRealModule, not the proxy's tiny stub.
+            var create = IntPtr.Zero;
+            var real = Mem.Export("dinput8.dll", "MnRealModule");
+            if (real != IntPtr.Zero)
+            {
+                var mod = ((delegate* unmanaged[Stdcall]<IntPtr>)real)();
+                if (mod != IntPtr.Zero) create = Mem.ProcAddress(mod, "DirectInput8Create");
+            }
+            if (create == IntPtr.Zero) create = Mem.Export("dinput8.dll", "DirectInput8Create");
             if (create == IntPtr.Zero) { Win32.Log("input: dinput8 not loaded"); return; }
             delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr*, IntPtr, int> d = &Di8CreateDetour;
             _origDi8Create = Detour.Install(create, (IntPtr)d);

@@ -81,9 +81,16 @@ internal static unsafe class Costume
         [14386] = 13746, [14502] = 13746,
     };
 
+    /// <summary>
+    /// Futo's model id on every level (scanned 2026-12-11: the kind-7 root whose meshes wear material Futo_01). He is the
+    /// ninja the launcher can dress as a Tengu (Options.Looks), and only while the player IS him do the others see one.
+    /// </summary>
+    static readonly HashSet<uint> Futos = [10872, 4523, 508, 8927, 4747, 10210, 13931, 4473, 4600, 4634, 5302, 198, 4126, 138, 194, 1370, 139];
+
     // ⚠ CHOSEN BY NAME, RESOLVED PER LEVEL (the author: "make the costumes work cross levels"): ids are per level,
     // so the choice is kept as a name and looked up again on every level or ninja change (Tick)
     static string _choice = "";          // a costume name, "#<id>" for a raw id, "" = none
+    static bool _none;                   // `costume off`: not even the one the launcher dressed us in
     static uint _resolvedFor;            // the ninja model id the current resolution was made for
     static string _saidFor = "";
 
@@ -94,10 +101,12 @@ internal static unsafe class Costume
         {
             DevConsole.Log("usage: costume master | tengu | tengu_winged | tengu_wanderer | villager | <model id> | off  (what the OTHER players see, on every level that has it)");
             if (Here() is { } here) DevConsole.Log($"on {here.Level}: {string.Join(", ", here.Ids.Keys)}");
-            DevConsole.Log(_choice.Length == 0 ? "no costume now" : $"costume: {_choice} (model {P2Body.Costume} here)");
+            var now = Wanted(MyRealPrim());
+            DevConsole.Log(now.Length == 0 ? "no costume now" : $"costume: {now} (model {P2Body.Costume} here){(_choice.Length == 0 ? " -- from your Inventory" : "")}");
             return;
         }
-        if (what is "off" or "reset" or "none") { _choice = ""; Apply(true); return; }
+        if (what is "off" or "reset" or "none") { _choice = ""; _none = true; Apply(true); return; }
+        _none = false;
         if (uint.TryParse(what, out var id) && id > 0) { _choice = "#" + id; Apply(true); return; }
         if (what == "tengu2") what = "tengu_winged";
         if (!What.ContainsKey(what)) { DevConsole.Log($"unknown costume '{a[1]}' -- master, tengu, tengu_winged, tengu_wanderer, villager, a model id, or off"); return; }
@@ -108,10 +117,15 @@ internal static unsafe class Costume
     /// <summary>The player's engine step: a new level or ninja re-resolves the costume.</summary>
     public static void Tick()
     {
-        if (_choice.Length == 0) return;
+        if (_choice.Length == 0 && Options.Looks.Count == 0) return;
         uint mine = MyRealPrim();
         if (mine != 0 && mine != _resolvedFor) Apply(false);
     }
+
+    /// <summary>The costume asked for in the console, else the character the launcher dressed this ninja as.</summary>
+    static string Wanted(uint mine) =>
+        _choice.Length > 0 ? _choice :
+        !_none && Futos.Contains(mine) && Options.Looks.TryGetValue("futo", out var look) && What.ContainsKey(look) ? look : "";
 
     static (string Level, Dictionary<string, uint> Ids)? Here()
     {
@@ -124,30 +138,32 @@ internal static unsafe class Costume
     {
         uint mine = MyRealPrim();
         _resolvedFor = mine;
+        string choice = Wanted(mine);
+        bool dressed = _choice.Length == 0;          // by the launcher, not asked for here: nothing to say about it
         uint prim = 0; string what = "your own ninja", why = "";
-        if (_choice.StartsWith('#')) { prim = uint.Parse(_choice[1..]); what = $"model {prim}"; }
-        else if (_choice.Length > 0)
+        if (choice.StartsWith('#')) { prim = uint.Parse(choice[1..]); what = $"model {prim}"; }
+        else if (choice.Length > 0)
         {
             var here = Here();
             if (here is null) why = $"this level is not in the costume table (you are model {mine})";
-            else if (here.Value.Ids.TryGetValue(_choice, out var cid)) { prim = cid; what = What[_choice]; }
-            else why = $"{What[_choice]} is not in {here.Value.Level}'s files -- this level has: {string.Join(", ", here.Value.Ids.Keys)}";
+            else if (here.Value.Ids.TryGetValue(choice, out var cid)) { prim = cid; what = What[choice]; }
+            else why = $"{What[choice]} is not in {here.Value.Level}'s files -- this level has: {string.Join(", ", here.Value.Ids.Keys)}";
         }
         bool changed = P2Body.Costume != prim;
         P2Body.Costume = prim;
         if (why.Length > 0)
         {
-            string key = $"{_choice}@{mine}";
-            if (asked || _saidFor != key)
+            string key = $"{choice}@{mine}";
+            if (asked || (!dressed && _saidFor != key))
             {
                 _saidFor = key;
                 DevConsole.Log($"{why} -- the others see your own ninja here; the costume comes back on a level that has it");
             }
         }
-        else if (asked || changed)
+        else if (asked || (changed && !dressed))
             DevConsole.Log(prim == 0 ? "costume off: the others see your own ninja again"
                                      : $"the others see you as {what} (model {prim}){(asked ? " -- it follows you to other levels; `costume off` to stop" : " on this level")}");
-        if (changed || asked) Win32.Log($"costume: {(_choice.Length == 0 ? "off" : _choice)} -> model {prim} (ninja {mine})");
+        if (changed || asked) Win32.Log($"costume: {(choice.Length == 0 ? "off" : choice)} -> model {prim} (ninja {mine})");
         if (asked && !MpClient.InSession) DevConsole.Log("(not in a session -- it shows once you join one)");
     }
 

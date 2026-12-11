@@ -67,8 +67,12 @@ internal static class CustomLevelsMenu
         return outv;
     }
 
+    /// <summary>The page Mod Studio's Build &amp; Play levels are on, for the launch Build &amp; Play makes.</summary>
+    public const string StudioPage = "Mod Studio (Build & Play)";
+
     /// <summary>
-    /// The ENABLED mods that install levels, in each mod's own order.
+    /// The ENABLED mods that install levels, in each mod's own order -- and, only when Mod Studio's
+    /// Build &amp; Play is starting the game, the levels it just built (<paramref name="studio"/>).
     /// </summary>
     /// <remarks>
     /// ⚠ MODS ONLY, AND ENABLED ONES ONLY. The page answers "which of my mods do I want to play",
@@ -76,12 +80,20 @@ internal static class CustomLevelsMenu
     /// listed — that is the whole point, and listing it is the bug this fixes. The console's
     /// <c>load</c> still reaches anything else.
     /// <para>
+    /// ⚠ NO "LEVELS IN YOUR GAME" PAGE ANY MORE. It listed every level no mod claims, which put old
+    /// Build &amp; Play levels (and the Python tools' test levels the game folder still holds) in every
+    /// launch. The author 2026-12-08: "the mod studio build and play levels are only supposed too show in the
+    /// game when u click on build and play for them, they arent supposed too just be in the game". So
+    /// Build &amp; Play passes its levels in for its own launch, and the launcher's Launch takes them
+    /// out of the game (Studio.IO.PlayStage).
+    /// </para>
+    /// <para>
     /// ⚠ MATCH BY CODE FIRST. A mod names its level ("The Domain") and the game holds it as
     /// <c>Locations/&lt;code&gt;/&lt;stem&gt;.zip</c> — the stem can be sanitised on the way in, but
     /// the code is exact.
     /// </para>
     /// </remarks>
-    public static List<ModLevels> ForMods(string game, IEnumerable<string> enabledPaths)
+    public static List<ModLevels> ForMods(string game, IEnumerable<string> enabledPaths, IReadOnlyCollection<Level>? studio = null)
     {
         var have = Installed(game);
         var byCode = have.GroupBy(l => l.Code, StringComparer.OrdinalIgnoreCase)
@@ -116,13 +128,12 @@ internal static class CustomLevelsMenu
             if (rows.Count > 0) outv.Add(new ModLevels(modName, rows));
         }
 
-        // ⚠ AND THE ONES NO MOD CLAIMS. A level staged by Mod Studio's Build & Play is in the game
-        // but in no mod, and the Python build left those out — so a page could be empty, or the
-        // button missing entirely, while the game had levels in it. The author: "we dont have custom
-        // level button that we had in the python version".
-        var claimed = outv.SelectMany(m => m.Levels).Select(l => l.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var loose = have.Where(l => !claimed.Contains(l.Name)).ToList();
-        if (loose.Count > 0) outv.Add(new ModLevels("Levels in your game", loose));
+        // Build & Play's levels, FIRST (they are what is being tried), and only those that are
+        // really there: a page entry with no file behind it takes the game down when picked
+        var mine = (studio ?? []).Where(l => have.Any(h => string.Equals(h.Code, l.Code, StringComparison.OrdinalIgnoreCase)
+                                                          && string.Equals(h.Name, l.Name, StringComparison.OrdinalIgnoreCase)))
+                                 .ToList();
+        if (mine.Count > 0) outv.Insert(0, new ModLevels(StudioPage, mine));
 
         return outv;
     }
@@ -237,6 +248,8 @@ internal static class CustomLevelsMenu
     {
         xml = Regex.Replace(xml, @"\n[ \t]*<GuiElement Type=""OpenWindow"" Window=""CustomLevelsMenu""[^>]*/>", "");
         xml = Regex.Replace(xml, @"\n[ \t]*<GuiElement Type=""OpenWindow"" Window=""ServersMenu""[^>]*/>", "");
+        xml = Regex.Replace(xml, @"\n[ \t]*<GuiElement Type=""OpenWindow"" Window=""LanMenu""[^>]*/>", "");
+        xml = Regex.Replace(xml, @"[ \t]*<Window Name=""LanMenu"".*?</Window>\n", "", RegexOptions.Singleline);
         xml = Regex.Replace(xml, @"\n[ \t]*<GuiElement Type=""LoadScene"" Scene=""MP_Servers""[^>]*/>", "");
         xml = Regex.Replace(xml, @"[ \t]*<Window Name=""ServersMenu"".*?</Window>\n", "", RegexOptions.Singleline);
         xml = Regex.Replace(xml, @"[ \t]*<Window Name=""ServersMenu"".*?</Window>\n", "", RegexOptions.Singleline);
@@ -308,8 +321,12 @@ internal static class CustomLevelsMenu
     /// Add the Servers button, which is independent of the levels: it opens the overlay's live
     /// session list, so it is useful with no mods enabled at all.
     /// </param>
+    /// <param name="studio">
+    /// Mod Studio's Build &amp; Play levels, ONLY from Build &amp; Play itself: they get their own page
+    /// for that launch. The launcher never passes any (see <see cref="ForMods"/>).
+    /// </param>
     public static string Apply(string game, bool enable, IEnumerable<string> enabledPaths,
-                               bool servers = true)
+                               bool servers = true, IReadOnlyCollection<Level>? studio = null)
     // ⚠ `enable` is the Custom levels switch and `servers` is the Servers one: they are separate
     // because the two buttons have nothing to do with each other, and turning one off used to
     // take the other with it.
@@ -335,7 +352,7 @@ internal static class CustomLevelsMenu
                 }
             }
 
-            var mods = enable ? ForMods(game, enabledPaths) : [];
+            var mods = enable ? ForMods(game, enabledPaths, studio) : [];
 
             // ⚠ NOTHING ENABLED MEANS RESTORE, NOT "LEAVE IT". An empty page would still show the
             // button, and a stale patched menu would still list levels no enabled mod provides —
@@ -375,7 +392,8 @@ internal static class CustomLevelsMenu
             if (mods.Count > 0)
                 buttons.Add("<GuiElement Type=\"OpenWindow\" Window=\"CustomLevelsMenu\""
                             + " Text=\"Custom levels\" Template=\"CenteredMenuTextEntry\" />");
-            if (servers) buttons.Add(ServersPage.Button);
+            // LAN sits under Servers: the same page for the sessions on the other computers in the house
+            if (servers) { buttons.Add(ServersPage.Button); buttons.Add(ServersPage.ButtonFor(ServersPage.Lan)); }
 
             var btn = string.Concat(buttons.Select(b => "\n      " + b));
             xml = xml[..play.Index] + play.Value + btn + xml[(play.Index + play.Length)..];
@@ -392,6 +410,10 @@ internal static class CustomLevelsMenu
             // the Servers page itself, listing whatever is running right now. It is rewritten
             // from inside the game when Refresh is pressed; this is the copy you start with.
             if (servers) add += ServersPage.Build(RunningServers());
+            // ⚠ THE LAN PAGE STARTS EMPTY. Asking the network takes the better part of a second, which a
+            // launch should not wait for; the overlay asks as the menu comes up, and an empty page with
+            // something to show is written again then (ServersMenuPage).
+            if (servers) add += ServersPage.Build([], ServersPage.Lan);
             if (add.Length > 0) xml = ReplaceFirst(xml, "</Windows>", add + "</Windows>");
 
             try
@@ -409,8 +431,8 @@ internal static class CustomLevelsMenu
             int n = mods.Sum(m => m.Levels.Count);
             // say what the menu actually got: with no level mods the only thing added is Servers
             return mods.Count > 0
-                ? $"Game menu: {mods.Count} mod(s), {n} level(s)" + (servers ? ", and the Servers button" : "")
-                : servers ? "Game menu: the Servers button" : "";
+                ? $"Game menu: {mods.Count} mod(s), {n} level(s)" + (servers ? ", and the Servers + LAN buttons" : "")
+                : servers ? "Game menu: the Servers + LAN buttons" : "";
         }
         catch (Exception e) { return "custom levels menu: " + e.Message; }
     }

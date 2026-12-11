@@ -20,6 +20,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MiniNinjasOverlay</AssemblyName>
+    <!-- who this file is, for anyone (and any antivirus) looking at it -->
+    <Version>2.5.0</Version>
+    <Product>Mini Ninjas Magic Mod Launcher</Product>
+    <AssemblyTitle>Mini Ninjas Magic Mod Launcher - in-game console</AssemblyTitle>
+    <Company>Mini Ninjas Magic Mod Launcher</Company>
     <!-- no reflection, no stack traces: keep the payload small and predictable inside the game -->
     <IlcDisableReflection>false</IlcDisableReflection>
     <StackTraceSupport>false</StackTraceSupport>
@@ -34,6 +39,9 @@
          dependencies, so it compiles into the native build unchanged. -->
     <Compile Include="../shared/ServersPage.cs" />
     <Compile Include="../shared/ZipWrite.cs" />
+    <Compile Include="../shared/LanFinder.cs" />
+    <!-- the crosshairs made in the launcher: drawn by the same code there and here -->
+    <Compile Include="../shared/Skins/Crosshair.cs" />
   </ItemGroup>
 
   <!-- a RELEASE overlay: `dotnet publish -c Release -p:ShipBuild=true` drops the dev-only diagnostic hooks -->

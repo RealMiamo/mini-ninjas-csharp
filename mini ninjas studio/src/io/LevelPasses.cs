@@ -196,6 +196,21 @@ static class Prm
         return seen.Values.Any(v => v == 1);
     }
 
+    /// <summary>The same triangle list with every triangle turned to face the other way, or null if it is not one.</summary>
+    public static byte[]? ReversedIdx(byte[] idx)
+    {
+        if (idx.Length < 4) return null;
+        int count = LE32.H(idx, 2);
+        if (count == 0 || count % 3 != 0 || 4 + count * 2 > idx.Length) return null;
+        var o = (byte[])idx.Clone();
+        for (int i = 0; i < count; i += 3)
+        {
+            LE32.PutH(o, 4 + (i + 1) * 2, (ushort)LE32.H(idx, 4 + (i + 2) * 2));
+            LE32.PutH(o, 4 + (i + 2) * 2, (ushort)LE32.H(idx, 4 + (i + 1) * 2));
+        }
+        return o;
+    }
+
     public static byte[] DoubleSidedIdx(byte[] idx)
     {
         if (idx.Length < 4) return idx;
@@ -216,7 +231,14 @@ static class Prm
     /// Append a complete prop -- meshes, descriptions, a draw list and a prim header -- and a new TOC
     /// (asset_library.append_prop_chunks). Returns the new prm and the ids.
     /// </summary>
-    public static (byte[] Prm, int Prim, List<int> Descs, int List, double[] BBox) AppendPropChunks(byte[] prm, List<PrmPart> parts, Func<PrmPart, int> materialFor, uint[]? srcPrimWords = null)
+    /// <param name="doubleSheets">
+    /// Give an open sheet whose material culls one side a reversed copy of every triangle (a prop dropped
+    /// mirrored would show its back). ⚠ false = the triangles exactly as shipped: a breakable is only ever
+    /// TURNED, and the copy fights with geometry the artists already put behind a one-sided sheet -- the
+    /// tent's flag has a 4-triangle backing patch 0.08..0.65 off it, so from behind the copied flag and
+    /// the patch flickered (the author 2026-12-08: "the tent with a flag on has texture flickering").
+    /// </param>
+    public static (byte[] Prm, int Prim, List<int> Descs, int List, double[] BBox) AppendPropChunks(byte[] prm, List<PrmPart> parts, Func<PrmPart, int> materialFor, uint[]? srcPrimWords = null, bool doubleSheets = true)
     {
         var (toc, num) = Toc(prm);
         var outb = new List<byte>(prm.Length + 65536);
@@ -241,7 +263,7 @@ static class Prm
             LE32.PutU(desc, 4 * 4, (part.Words[4] & 0xFFFF) | ((uint)materialFor(part) << 16));
             var idx = part.Idx;
             // a sheet gets its back -- unless its material already draws both faces
-            if (!part.MatTwoSided && IsOpenSheet(idx)) idx = DoubleSidedIdx(idx);
+            if (doubleSheets && !part.MatTwoSided && IsOpenSheet(idx)) idx = DoubleSidedIdx(idx);
             foreach (var data in new[] { part.Verts, idx, sidecar, meshrec, desc })
             {
                 Pad();
@@ -672,7 +694,12 @@ static class Oct
     public static double[] WorldBox(List<PrpIns> ins, int[] posIdx, int primIdx, byte[] prm, int prim, List<(int PrimIdx, int[] Row)> mats)
     {
         var (o, _) = Prm.PrimHeadersAll(prm)[prim];
-        double[] bb = [.. Enumerable.Range(0, 6).Select(i => (double)LE32.F(prm, o + 32 + i * 4))];
+        return WorldBox(ins, posIdx, primIdx, [.. Enumerable.Range(0, 6).Select(i => (double)LE32.F(prm, o + 32 + i * 4))], mats);
+    }
+
+    /// <summary>The same for a prim whose bounds are given (a hijacked prim's, as they were authored).</summary>
+    public static double[] WorldBox(List<PrpIns> ins, int[] posIdx, int primIdx, double[] bb, List<(int PrimIdx, int[] Row)> mats)
+    {
         double[] q = [.. posIdx.Select(k => (double)ins[k].F)];
         int[]? row = mats.FirstOrDefault(m => m.PrimIdx == primIdx).Row;
         double[]? m = row?.Select(k => (double)ins[k].F).ToArray();

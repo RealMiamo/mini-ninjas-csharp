@@ -1230,6 +1230,64 @@ internal static unsafe class P2Items
     }
 
 
+    /// <summary>
+    /// Every engine geom our item copies hold -- the copy's geom, its cloth piece, a weapon's two
+    /// pieces -- live, parked or spare. For the scene teardown's room sweep (P2Body.UnfileFromRoomSets).
+    /// </summary>
+    public static List<IntPtr> AllGeoms()
+    {
+        var l = new List<IntPtr>();
+        lock (_gate)
+        {
+            foreach (var o in _owned.Values.SelectMany(d => d.Values).Concat(_retired.SelectMany(r => r.Items)).Concat(_spare.Values))
+            {
+                l.Add(o.Geom); l.Add(o.Child);
+                try
+                {
+                    if (!Plausible(o.Dup) || !Mem.Readable(o.Dup, 0x44)) continue;
+                    string cls = Rtti.Name(U32(o.Dup));
+                    if (cls != "ZFFItemWeapon" && cls != "ZFFItem") continue;
+                    l.Add((IntPtr)U32(o.Dup + 0x3c)); l.Add((IntPtr)U32(o.Dup + 0x40));
+                }
+                catch { }
+            }
+        }
+        return l;
+    }
+
+    /// <summary>
+    /// Which item copy <paramref name="g"/> belongs to ("" if none) -- for CrashGuard's reports.
+    /// Never blocks: called from inside an exception on the game thread.
+    /// </summary>
+    public static string WhoseGeom(IntPtr g)
+    {
+        if (!Plausible(g) || !Monitor.TryEnter(_gate, 20)) return "";
+        try
+        {
+            foreach (var kv in _owned)
+                foreach (var o in kv.Value.Values)
+                    if (Match(o, g) is string s) return $"{s} (on body 0x{(nint)kv.Key:x})";
+            foreach (var (body, items) in _retired)
+                foreach (var o in items)
+                    if (Match(o, g) is string s) return $"{s} (on a PARKED body 0x{(nint)body:x})";
+            foreach (var o in _spare.Values)
+                if (Match(o, g) is string s) return $"{s} (a spare)";
+        }
+        catch { }
+        finally { Monitor.Exit(_gate); }
+        return "";
+
+        static string? Match(Owned o, IntPtr g)
+        {
+            if (g == o.Geom) return $"OUR item copy \"{o.Name}\" (its geom)";
+            if (g == o.Child) return $"OUR item copy \"{o.Name}\" (its cloth piece)";
+            if (Plausible(o.Dup) && Mem.Readable(o.Dup, 0x44)
+                && (g == (IntPtr)U32(o.Dup + 0x3c) || g == (IntPtr)U32(o.Dup + 0x40)))
+                return $"OUR item copy \"{o.Name}\" (one of its pieces)";
+            return null;
+        }
+    }
+
     /// <summary>A body has gone for good: its duplicates become spares.</summary>
     public static void Forget(IntPtr body) => Release(body);
 
@@ -1239,6 +1297,7 @@ internal static unsafe class P2Items
         {
             _mine.Clear(); _byBone.Clear(); _owned.Clear(); _spare.Clear(); _retired.Clear(); _playerSwordBone = 0;
             _foundGeom.Clear(); _missAt.Clear(); _storeWhy.Clear();
+            _searchWant.Clear(); _searchGen++;      // a search still running belongs to the old level
         }
     }
 
@@ -1763,30 +1822,94 @@ internal static unsafe class P2Items
     static readonly Dictionary<string, IntPtr> _foundGeom = [];
     static readonly Dictionary<string, long> _missAt = [];
 
-    /// <summary>The search, at most once per name per level (a miss is retried after 20 s).</summary>
+    /// <summary>Names waiting for the background search, and whether it is running.</summary>
+    static readonly HashSet<string> _searchWant = [];
+    static bool _searching;
+    static int _searchGen;
+    static int _foundGen;
+
+    /// <summary>Bumped whenever the background search finds an item: bodies given before it get a second pass.</summary>
+    public static int FoundGen => Volatile.Read(ref _foundGen);
+
+    /// <summary>
+    /// A found item geom, or zero -- NEVER searches here. A name not known yet is handed to the
+    /// background search (at most once per name per level; a miss is retried after 20 s).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOT ON THE GAME THREAD (2026-12-09, C07): each search reads all of memory (~700-850 ms), one per
+    /// name, and a ninja switch to a model this copy never wore asked for four -- the game froze ~3 s per
+    /// switch once the give moved to the game thread (it froze the drawing before that). One background
+    /// pass now looks for every wanted name at once, and <see cref="FoundGen"/> tells the bodies to
+    /// take what it found.
+    /// </remarks>
     static IntPtr FindItemGeom(string name)
     {
         long now = Environment.TickCount64;
+        bool start;
         lock (_gate)
         {
             if (_foundGeom.TryGetValue(name, out var g) && Plausible(g)
                 && U32((IntPtr)U32(g + G_RESOURCE) + 0) != 0) return g;
             if (_missAt.TryGetValue(name, out var at) && now - at < 20000) return IntPtr.Zero;
+            _searchWant.Add(name);
+            start = !_searching;
+            if (start) _searching = true;
         }
-        var t = Environment.TickCount64;
-        var found = SearchItemGeom(name);
-        Win32.Log($"p2 items: searched memory for \"{name}\" in {Environment.TickCount64 - t} ms -> "
-                  + (found != IntPtr.Zero ? $"0x{(nint)found:x}" : "not found"));
-        lock (_gate)
+        if (start)
         {
-            if (found != IntPtr.Zero) _foundGeom[name] = found;
-            else _missAt[name] = now;
+            try { new Thread(SearchLoop) { IsBackground = true, Name = "p2 item search", Priority = ThreadPriority.BelowNormal }.Start(); }
+            catch (Exception e) { lock (_gate) _searching = false; Win32.Log("p2 items: could not start the memory search: " + e.Message); }
         }
-        return found;
+        return IntPtr.Zero;
     }
 
-    static IntPtr SearchItemGeom(string name)
+    /// <summary>The background search: every wanted name in one pass, until nothing more is wanted.</summary>
+    static void SearchLoop()
     {
+        try
+        {
+            while (true)
+            {
+                HashSet<string> names;
+                int gen;
+                lock (_gate)
+                {
+                    if (_searchWant.Count == 0) { _searching = false; return; }
+                    names = [.. _searchWant];
+                    _searchWant.Clear();
+                    gen = _searchGen;
+                }
+                long t = Environment.TickCount64;
+                var found = SearchItemGeoms(names);
+                long ms = Environment.TickCount64 - t;
+                bool any = false;
+                lock (_gate)
+                {
+                    if (gen != _searchGen) continue;              // the level changed under it: stale
+                    long at = Environment.TickCount64;
+                    foreach (var n in names)
+                    {
+                        if (found.TryGetValue(n, out var g)) { _foundGeom[n] = g; any = true; }
+                        else _missAt[n] = at;
+                    }
+                }
+                Win32.Log($"p2 items: searched memory (background) for {names.Count} item(s) in {ms} ms -> "
+                          + string.Join(", ", names.Select(n => found.TryGetValue(n, out var g)
+                                                                    ? $"\"{n}\" 0x{(nint)g:x}" : $"\"{n}\" not found")));
+                if (any) Interlocked.Increment(ref _foundGen);
+            }
+        }
+        catch (Exception e)
+        {
+            lock (_gate) _searching = false;
+            Win32.Log("p2 items: the background memory search threw " + e.Message);
+        }
+    }
+
+    static Dictionary<string, IntPtr> SearchItemGeoms(HashSet<string> names)
+    {
+        var res = new Dictionary<string, IntPtr>();
+        int maxLen = names.Count == 0 ? 0 : names.Max(n => n.Length);
         try
         {
             var vts = new HashSet<uint>();
@@ -1802,7 +1925,7 @@ internal static unsafe class P2Items
                 ours = [.. _owned.Values.SelectMany(d => d.Values).Select(o => o.Geom)
                         .Concat(_retired.SelectMany(r => r.Items).Select(o => o.Geom))];
             }
-            if (vts.Count == 0) { StoreWhy("no item class captured yet to search memory by"); return IntPtr.Zero; }
+            if (vts.Count == 0) { StoreWhy("no item class captured yet to search memory by"); return res; }
 
             var proc = GetCurrentProcess();
             const int CHUNK = 0x10000;
@@ -1829,14 +1952,20 @@ internal static unsafe class P2Items
                             if (!Plausible(np) || ReadProcessMemory(proc, np, n, 63, out var g3) == 0) continue;
                             int ln = 0;
                             while (ln < (int)g3 && n[ln] != 0) ln++;
-                            if (ln == name.Length && new string((sbyte*)n, 0, ln) == name) return geom;
+                            if (ln == 0 || ln > maxLen) continue;
+                            var nm = new string((sbyte*)n, 0, ln);
+                            if (names.Contains(nm) && !res.ContainsKey(nm))
+                            {
+                                res[nm] = geom;
+                                if (res.Count == names.Count) return res;      // all of them: done early
+                            }
                         }
                     }
                 }
             }
         }
         catch (Exception e) { Win32.Log("p2 items: memory search threw " + e.Message); }
-        return IntPtr.Zero;
+        return res;
     }
 
     /// <summary>

@@ -44,7 +44,8 @@ internal static unsafe class SamuraiOrders
     static long _nextTick;
     static readonly List<IntPtr> _held = [];                 // squad scripts we put on hold
     static readonly object _gate = new();
-    struct Ord { public int Seq, Kind, Target; public float X, Y, Z, Dx, Dz, Sx, Sy, Sz; }
+    /// <summary>A server order. Auth (v3) = the player whose copy runs this samurai; 0 = an old server (the lowest player).</summary>
+    struct Ord { public int Seq, Kind, Target, Auth; public float X, Y, Z, Dx, Dz, Sx, Sy, Sz; }
     static readonly Dictionary<uint, Ord> _orders = [];
     static int _ordersLvl = int.MinValue;
     sealed class Given
@@ -57,6 +58,12 @@ internal static unsafe class SamuraiOrders
     static int _issued, _waitingFight, _reportSquads, _behLogs;
     /// <summary>Samurai of squads the GAME runs here (a behaviour not decoded): orders 0/1 are not given.</summary>
     static readonly HashSet<uint> _gameRun = [];
+    /// <summary>
+    /// Those squads, and the ones of them put on hold HERE because another copy runs them: their
+    /// behaviour (a patrol, a formation) walked them its own way under the placing -- the pathfinder
+    /// went one way while the samurai was shown another. Let go when this copy runs one of them.
+    /// </summary>
+    static readonly HashSet<IntPtr> _gameRunSquads = [], _folHeld = [];
 
     static List<uint> Vec(IntPtr at, int max = 64)
     {
@@ -73,6 +80,30 @@ internal static unsafe class SamuraiOrders
         return Mem.Readable((IntPtr)fn, 4) && *fn == (uint)(nint)Mem.Va(FN_SCRIPT_DAMAGE);
     }
 
+    /// <summary>Every actor pointer this class holds, dropped -- without touching a single actor.</summary>
+    static void Forget()
+    {
+        SamuraiPlace.Clear();
+        _held.Clear(); _given.Clear(); _reportedSquads.Clear(); _quiet.Clear(); _gameRun.Clear(); _gameRunSquads.Clear(); _folHeld.Clear();
+        _behLogs = 0; _sped.Clear(); _placed.Clear(); _stopped.Clear(); _tooFarLogged.Clear(); _pst.Clear(); _lastSpdSet.Clear();
+    }
+
+    /// <summary>
+    /// From P2Body's scene-teardown hook, while the level is still whole: the actors are about to be
+    /// freed. ⚠ The same level loaded again keeps its level number, so Tick would never notice --
+    /// a freed samurai's address reused by a new actor would be moved to an old samurai's spot.
+    /// </summary>
+    public static void OnSceneTeardown()
+    {
+        try
+        {
+            Forget();
+            _lvl = int.MinValue;
+            lock (_gate) { _orders.Clear(); _trk.Clear(); _skew.Clear(); _ordersLvl = int.MinValue; }
+        }
+        catch { }
+    }
+
     /// <summary>On the player's engine step.</summary>
     public static void Tick()
     {
@@ -87,8 +118,8 @@ internal static unsafe class SamuraiOrders
             if (lvl != _lvl)
             {
                 _lvl = lvl;
-                _held.Clear(); _given.Clear(); _reportedSquads.Clear(); _quiet.Clear(); _gameRun.Clear(); _behLogs = 0; _sped.Clear(); _placed.Clear(); _stopped.Clear(); _tooFarLogged.Clear(); _fullPlaceAt.Clear(); _off.Clear();
-                lock (_gate) { _orders.Clear(); _fol.Clear(); _ordersLvl = lvl; }
+                Forget();
+                lock (_gate) { _orders.Clear(); _trk.Clear(); _skew.Clear(); _ordersLvl = lvl; }
                 return;
             }
             if (!MpClient.InSession) { Release(); return; }
@@ -161,7 +192,8 @@ internal static unsafe class SamuraiOrders
             if (!serverRuns)
             {
                 foreach (var (_, mid, _, _) in members) _gameRun.Add(mid);
-                MpClient.SendSamuraiSquad(lvl, sid, m, [], endIdle, moveSet);
+                _gameRunSquads.Add((IntPtr)sq);
+                MpClient.SendSamuraiSquad(lvl, sid, m, [], endIdle, moveSet, gameRuns: true);
                 _reportedSquads.Add(sq);
                 _reportSquads++;
                 continue;
@@ -208,9 +240,11 @@ internal static unsafe class SamuraiOrders
     static void Release()
     {
         foreach (var a in _quiet.Keys.ToList()) { Unquiet(a); EnemySync.StopShow(a); NormalSpeed(a, null); }
-        foreach (var sq in _held)
+        SamuraiPlace.Clear();
+        _placed.Clear(); _pst.Clear();
+        foreach (var sq in _held.Concat(_folHeld))
             try { if (Mem.Readable(sq + SQ_DISABLED, 1)) *(byte*)(sq + SQ_DISABLED) = 0; } catch { }
-        _held.Clear();
+        _held.Clear(); _folHeld.Clear();
         _reportedSquads.Clear();
         _reportedLvl = int.MinValue;
     }
@@ -226,14 +260,17 @@ internal static unsafe class SamuraiOrders
             string pl = string.Join(", ", seen.Select(v => ((int)v).ToString()));
             if (pl != _lastSeen) { _lastSeen = pl; Win32.Log($"samurai brain: the server sees player(s) [{pl}] on level {lvl} -- only they can be noticed"); }
         }
-        int w = version >= 2 ? 12 : 8;
+        int w = version >= 3 ? 13 : version >= 2 ? 12 : 8;
         lock (_gate)
         {
             if (lvl != _ordersLvl) return;
             for (int i = 0; i + w - 1 < o.Length; i += w)
             {
                 var r = new Ord { Seq = (int)o[i + 1], Kind = (int)o[i + 2], X = (float)o[i + 3], Y = (float)o[i + 4], Z = (float)o[i + 5], Dx = (float)o[i + 6], Dz = (float)o[i + 7] };
-                if (w == 12) { r.Target = (int)o[i + 8]; r.Sx = (float)o[i + 9]; r.Sy = (float)o[i + 10]; r.Sz = (float)o[i + 11]; }
+                if (w >= 12) { r.Target = (int)o[i + 8]; r.Sx = (float)o[i + 9]; r.Sy = (float)o[i + 10]; r.Sz = (float)o[i + 11]; }
+                if (w >= 13) r.Auth = (int)o[i + 12];
+                if (_orders.TryGetValue((uint)o[i], out var before) && before.Auth != r.Auth && r.Auth > 0 && _authLogs++ < 30)
+                    Win32.Log($"samurai brain: samurai {(uint)o[i]} is now run by player {r.Auth}'s copy (was {(before.Auth > 0 ? $"player {before.Auth}" : "nobody yet")}){(r.Auth == MpClient.Pid ? " -- that's us" : "")}");
                 if (!_orders.TryGetValue((uint)o[i], out var was) || was.Kind != r.Kind) _kindChanges++;
                 _orders[(uint)o[i]] = r;
             }
@@ -244,13 +281,7 @@ internal static unsafe class SamuraiOrders
         }
     }
     static string _lastSum = "", _lastMatch = "", _lastSeen = "";
-
-    // ── the authority's samurai, shown on the other copies ──────────────────────────────────
-    struct Fol
-    {
-        public int From, Ms; public uint Key; public float X, Y, Z, Fx, Fz, Frame, Rate; public long At;
-        public bool HasPrev; public float PX, PY, PZ, PFx, PFz; public long PAt;
-    }
+    static int _authLogs;
 
     // ── clips: the authority's ActivateAnimSegment calls, replayed on the other copies ────────
     /// <summary>The samurai this copy is the authority for this tick (actor -> id).</summary>
@@ -259,6 +290,8 @@ internal static unsafe class SamuraiOrders
     static readonly List<(uint Id, uint Key, int I2, float F3, float F4, float F5)> _animIn = [];
     static bool _replayingClip;
     static int _clipsSent, _clipsPlayed, _clipsMissing, _clipLogs;
+    static int _ownStarts, _clipsSeenAt, _playedSeenAt, _missingSeenAt;
+    static uint _ownLastKey;
     const uint FN_ACTIVATE_SEGMENT = 0x516a80;
     const int SLOT_ACTIVATE_SEGMENT = 100;
 
@@ -270,6 +303,9 @@ internal static unsafe class SamuraiOrders
     /// </summary>
     public static void OnClipStart(IntPtr a, uint key, int i2, float f3, float f4, float f5)
     {
+        // RE (2026-12-09 "some animations dont align up all the way"): a samurai SHOWN here starting a
+        // clip of its OWN (not one its authority started) -- its own script still runs on this copy
+        if (!_replayingClip && _placed.ContainsKey(a)) { _ownStarts++; _ownLastKey = key; }
         if (_replayingClip || !_authActors.TryGetValue(a, out uint id)) return;
         if (!float.IsFinite(f3) || !float.IsFinite(f4) || !float.IsFinite(f5)) return;
         lock (_gate) { if (_animOut.Count < 600) _animOut.AddRange([id, key, i2, f3, f4, f5]); }
@@ -318,18 +354,48 @@ internal static unsafe class SamuraiOrders
         }
     }
 
-    // ── placing: a followed samurai is put where its authority's was, every frame ─────────────
-    /// <summary>The samurai this copy shows from another copy (actor -> id), placed every frame.</summary>
+    // ── placing: a followed samurai is put where its authority has it, every frame ─────────────
+    /// <summary>The samurai this copy shows from another copy (actor -> id).</summary>
     static readonly Dictionary<IntPtr, uint> _placed = [];
     static readonly HashSet<IntPtr> _placedNow = [];
     static readonly HashSet<IntPtr> _stopped = [];
-    const long PLACE_DELAY_MS = 110;
+    /// <summary>
+    /// ⚠ HOW FAR BEHIND ITS AUTHORITY A FOLLOWED SAMURAI IS SHOWN. Rows come about every 100 ms (one
+    /// per Follow tick), so the moment shown must stay behind the newest row by more than that plus
+    /// the network's jitter -- otherwise it runs out of rows and has to guess ahead.
+    /// </summary>
+    const double PLACE_DELAY_MS = 150;
     const uint FN_CALC_CEN_SIZE = 0x50cf10, FN_MOVE_TO_MAT_POS = 0x517df0, FN_STOP_PATH = 0x517010;
     const int SLOT_MOVE_TO_MAT_POS = 144, SLOT_STOP_PATH = 341, SLOT_SET_ROOT_TM = 317;
-    const uint FN_SET_ROOT_TM = 0x516850;
-    static readonly Dictionary<IntPtr, long> _fullPlaceAt = [];
-    sealed class Off { public bool Placed; public float Px, Py, Pz, X, Y, Z; public int N; }
-    static readonly Dictionary<IntPtr, Off> _off = [];
+
+    /// <summary>What the placing keeps per followed samurai.</summary>
+    sealed class PState
+    {
+        public float S;                                     // the sign of row 0 of its own 3x3 (0 = not read yet)
+        public int LastHits = -1; public double LastHitAt;  // the engine's own update placing it through the stub
+        public double OutsideAt, ResyncAt;
+        public float OutX = float.NaN, OutY, OutZ, OutH;    // the last placing from here
+        public bool HasCur; public float Cx, Cy, Cz;        // where it was drawn last frame
+        public bool HasT; public float Tx, Ty, Tz;          // where we put it last frame
+        public readonly SamuraiTrack.Smoother Sm = new();   // eases it over a new track or a jump in its target
+        public bool HasH; public float LastH;               // the heading we put it at last frame
+    }
+    static readonly Dictionary<IntPtr, PState> _pst = [];
+    // what the placing did, for the 5 s log line
+    static int _hookPlaces, _outsidePlaces, _resyncs, _bigSteps, _displaced, _releaseResyncs, _frames, _eases, _snaps;
+    static float _maxStep, _maxDrift;
+    // the turn and the walk: facing checks / how far off; walk speed set; speed overwritten here; walk-cycle checks / sum off
+    static int _faceN, _faceOff20, _spdSets, _spdLost, _phN;
+    static float _faceMax, _faceSum, _phSum, _spdOurs, _spdTheirs;
+    static int _spdN;
+    /// <summary>Its move set's walk speed: m_LCMoveSet (+0x4c0) .m_PreferredSpeed (+0x28) x .m_MoveSpeedMultiplier (+0x2c).</summary>
+    const int MS_PREFERRED_SPEED = 0x4e8, MS_SPEED_MULT = 0x4ec;
+    /// <summary>m_LCState (+0x4a1: 1 = walking), m_LCMovePhase (+0x4a4: where in its walk cycle, 0..1), m_LCSpeed (+0x4b8).</summary>
+    const int LC_STATE = 0x4a1, LC_MOVE_PHASE = 0x4a4, LC_SPEED = 0x4b8;
+    static uint _maxStepId;
+
+    /// <summary>A clock with sub-millisecond steps: TickCount64 moves in 15.6 ms steps, and a samurai placed by it moved in lumps.</summary>
+    static double NowMs() => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     /// <summary>
     /// The samurai's ROOT position: its geom's +0x24 -- the point MoveToMatPos / SetRootTMParent set.
@@ -341,7 +407,7 @@ internal static unsafe class SamuraiOrders
 
     /// <summary>
     /// ZActor::GetActorWorldPosition(float* out) -- slot 320, 0x516900: the actor's model origin
-    /// through its transform (0x42f090) = where the actor REALLY is.
+    /// through its transform (0x42f090) = where the actor REALLY is (where it is drawn).
     /// </summary>
     /// <remarks>
     /// ⚠ +0x458 IS NOT THE POSITION: the prototype PDB names it m_LastShootIntoGroundPosition, the
@@ -358,152 +424,331 @@ internal static unsafe class SamuraiOrders
         return Sane(o[0]) && Sane(o[1]) && Sane(o[2]) && !NearOrigin(o[0], o[1], o[2]);
     }
 
-    static bool RootPos(IntPtr a, float* o)
-    {
-        var geom = (IntPtr)U(a + 4);
-        if (!Plausible((uint)(nint)geom) || !Mem.Readable(geom + 0x24, 12)) return false;
-        var p = (float*)(geom + 0x24);
-        if (!Sane(p[0]) || !Sane(p[1]) || !Sane(p[2])) return false;
-        o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
-        return true;
-    }
-    static int _places, _placeSkips, _layoutLogs, _shownLogs, _rootLogs, _offLogs;
+    static int _places, _placeSkips, _layoutLogs, _shownLogs, _rootLogs;
     static long _shownLogAt, _lcLogAt;
     static int _lcLogs;
     static bool Sane(float v) => float.IsFinite(v) && MathF.Abs(v) < 500000f;
     static bool NearOrigin(float x, float y, float z) => MathF.Abs(x) < 1f && MathF.Abs(y) < 1f && MathF.Abs(z) < 1f;
-    /// <summary>Never teleported further than this: the two copies disagree that much only when one is wrong.</summary>
+    /// <summary>Never teleported further than this when following begins: the two copies disagree that much only when one is wrong.</summary>
     const float PLACE_MAX_JUMP = 1500f;
     static readonly HashSet<uint> _tooFarLogged = [];
+    /// <summary>Its pathfinder (where its own walk has it) is moved to where it is shown once they are this far apart.</summary>
+    const float RESYNC_DRIFT = 120f;
 
     /// <summary>
-    /// ⚠ PLACED, NOT WALKED (the author 2026-11-24: "correction movement is too slow. animation seems too
-    /// speed up"): ordering the samurai to walk after its authority's could not keep up -- its own
-    /// locomotion sets its pace, and neither the move set nor SetMoveSpeedMultiplier made it match,
-    /// while the authority's clip played at the authority's speed over it. Now the authority's
-    /// samples are replayed: every frame, 110 ms behind, the position and heading between its last
-    /// two samples, through MoveToMatPos (slot 144) + CalcCenSize -- the old EnemySync snap.
+    /// Every frame, for each followed samurai: where its authority had it PLACE_DELAY_MS ago (between
+    /// the two rows around that moment, on the authority's own clock) goes into SamuraiPlace's table,
+    /// and the samurai's own update puts it there (see SamuraiPlace). One the engine is NOT updating
+    /// -- standing, so UpdatePosition sets nothing -- is placed from here, only when its spot changed.
     /// </summary>
     /// <remarks>
     /// ⚠ THE THREE OLD CRASHES (engine position assert 0x5110bc) were a NaN/huge position (16:27) and a
     /// samurai placed in the very frame it had loaded, one of them hidden (17:41, 17:45). So: never a
     /// value that is not finite and under 500000, never in the level's first 3 s, never while hidden,
-    /// and never from a stale sample.
+    /// and never from a stale row.
+    /// <para>
+    /// ⚠ ITS OWN WALK STILL RUNS (WalkAfter's move orders), so the walk/run cycle plays; where its
+    /// pathfinder gets more than RESYNC_DRIFT from where it is shown, MoveToMatPos (slot 144: navmesh
+    /// lookup + the pathfinder's Teleport + the same SetRootTMParent) moves the pathfinder there and
+    /// the walk is given again.
+    /// </para>
+    /// <para>
+    /// ⚠ NO "LEARNED OFFSET" ANY MORE: the drawn position and the placed one are the same point (a
+    /// standing samurai learned 0). The offset the moving ones learned was the engine putting them
+    /// back at their pathfinder's spot each frame -- it ran away to its 300 cap and was itself a jump.
+    /// </para>
     /// </remarks>
     static void PlaceFrame(long now)
     {
-        if (_placed.Count == 0 || now - EnemyHp.LevelAt < 3000) return;
+        if (_placed.Count == 0) { if (SamuraiPlace.Count > 0) SamuraiPlace.Clear(); return; }
+        if (now - EnemyHp.LevelAt < 3000) return;
+        double nowMs = NowMs(), rt = nowMs - PLACE_DELAY_MS;
+        _frames++;
+        var cur = stackalloc float[3];
+        var eng = stackalloc float[3];
+        var mat = stackalloc float[9];
         foreach (var (a, id) in _placed)
         {
-            Fol f;
+            float x, y, z, h, spd = -1, ph = -1;
             bool ok;
-            lock (_gate) ok = _fol.TryGetValue(id, out f) && now - f.At < FOL_FRESH_MS;
-            if (!ok) continue;
-            if (EnemyHp.IsDeadPublic(a) || EnemyHp.HiddenPublic(a) || !Mem.Readable(a + ACTOR_POS, 12)
-                || !Sane(*(float*)(a + ACTOR_POS)) || !Sane(*(float*)(a + ACTOR_POS + 8))) { _placeSkips++; continue; }
-            long t = now - PLACE_DELAY_MS;
-            float x, y, z, h = MathF.Atan2(f.Fx, f.Fz);
-            if (f.HasPrev && f.At > f.PAt && t < f.At)
+            int epoch = 0;
+            lock (_gate)
             {
-                float u = Math.Clamp((t - f.PAt) / (float)(f.At - f.PAt), 0f, 1f);
-                x = f.PX + (f.X - f.PX) * u; y = f.PY + (f.Y - f.PY) * u; z = f.PZ + (f.Z - f.PZ) * u;
-                float ph = MathF.Atan2(f.PFx, f.PFz), dh = h - ph;
-                while (dh > MathF.PI) dh -= 2f * MathF.PI;
-                while (dh < -MathF.PI) dh += 2f * MathF.PI;
-                h = ph + dh * u;
+                ok = _trk.TryGetValue(id, out var tr) && now - tr.RecvAt < FOL_FRESH_MS;
+                x = y = z = h = 0;
+                if (ok) { ok = tr!.SampleAt(rt, out x, out y, out z, out h); epoch = tr.Epoch; tr.MotionAt(rt, out spd, out ph); }
             }
-            else if (f.HasPrev && f.At > f.PAt)
+            if (!ok) continue;                                   // gone quiet: it stays where it was put last
+            if (EnemyHp.IsDeadPublic(a) || EnemyHp.HiddenPublic(a))
             {
-                // a sample late: carry it on along its last velocity, at most 150 ms
-                float dt = (f.At - f.PAt) / 1000f, ahead = Math.Min((t - f.At) / 1000f, 0.15f);
-                x = f.X + (f.X - f.PX) / dt * ahead; y = f.Y; z = f.Z + (f.Z - f.PZ) / dt * ahead;
-            }
-            else { x = f.X; y = f.Y; z = f.Z; }
-            if (!Sane(x) || !Sane(y) || !Sane(z) || !float.IsFinite(h) || NearOrigin(x, y, z)) { _placeSkips++; continue; }
-            var cur = stackalloc float[3];
-            if (!WorldPos(a, cur)) { _placeSkips++; continue; }          // not in the world here
-            // ⚠ THE OFFSET OF PLACING, LEARNED: where the game says it is (+0x458) after we put it at
-            // P, minus P. The authority reports +0x458 too, so the samurai is put at (target - offset).
-            // Without it the samurai floated up (the author 20:30); reading geom +0x24 instead sent nothing.
-            if (!_off.TryGetValue(a, out var off)) _off[a] = off = new Off();
-            if (off.Placed)
-            {
-                float ox = cur[0] - off.Px, oy = cur[1] - off.Py, oz = cur[2] - off.Pz;
-                if (MathF.Abs(ox) < 300f && MathF.Abs(oy) < 300f && MathF.Abs(oz) < 300f)
-                {
-                    off.X += (ox - off.X) * 0.2f; off.Y += (oy - off.Y) * 0.2f; off.Z += (oz - off.Z) * 0.2f;
-                    if (++off.N == 60 && _offLogs++ < 5) Win32.Log($"samurai brain: samurai {id} placing offset learned: {off.X:0.#},{off.Y:0.#},{off.Z:0.#}");
-                }
-            }
-            x -= off.X; y -= off.Y; z -= off.Z;
-            float jx = x - cur[0], jy = y - cur[1], jz = z - cur[2];
-            if (jx * jx + jy * jy + jz * jz > PLACE_MAX_JUMP * PLACE_MAX_JUMP)
-            {
-                _placeSkips++;
-                if (_tooFarLogged.Add(id)) Win32.Log($"samurai brain: NOT placing samurai {id}: its authority has it at {x:0},{y:0},{z:0}, {MathF.Sqrt(jx * jx + jy * jy + jz * jz):0} units from ours ({cur[0]:0},{cur[1]:0},{cur[2]:0})");
+                SamuraiPlace.Remove(a); _placeSkips++;
+                if (_pst.TryGetValue(a, out var gone)) gone.Sm.Restart();   // eased in again if it comes back
                 continue;
             }
-            if (Place(a, x, y, z, h)) { _places++; off.Placed = true; off.Px = x; off.Py = y; off.Pz = z; }
-            else off.Placed = false;
+            if (!Sane(x) || !Sane(y) || !Sane(z) || !float.IsFinite(h) || NearOrigin(x, y, z)) { _placeSkips++; continue; }
+            if (!WorldPos(a, cur)) { _placeSkips++; continue; }  // not in the world here
+            if (!_pst.TryGetValue(a, out var ps)) _pst[a] = ps = new PState();
+            bool had = SamuraiPlace.Has(a);
+            float jx = x - cur[0], jy = y - cur[1], jz = z - cur[2], j2 = jx * jx + jy * jy + jz * jz;
+            if (!had && j2 > PLACE_MAX_JUMP * PLACE_MAX_JUMP)
+            {
+                _placeSkips++;
+                if (_tooFarLogged.Add(id)) Win32.Log($"samurai brain: NOT placing samurai {id}: its authority has it at {x:0},{y:0},{z:0}, {MathF.Sqrt(j2):0} units from ours ({cur[0]:0},{cur[1]:0},{cur[2]:0})");
+                continue;
+            }
+            // a new track (following began, or its authority changed / came back) or a jump in its
+            // target: eased onto from where it is drawn, not jumped to (SamuraiTrack.Smoother)
+            switch (ps.Sm.Step(epoch, nowMs, true, cur[0], cur[1], cur[2], ref x, ref y, ref z))
+            {
+                case 1: _eases++; break;
+                case 2: _snaps++; break;
+            }
+            // what was DRAWN: a step of more than 40 units in one frame is a jump the player sees
+            if (ps.HasCur)
+            {
+                float sx = cur[0] - ps.Cx, sy = cur[1] - ps.Cy, sz = cur[2] - ps.Cz, st = MathF.Sqrt(sx * sx + sy * sy + sz * sz);
+                if (st > _maxStep) { _maxStep = st; _maxStepId = id; }
+                if (st > 40f) _bigSteps++;
+            }
+            ps.HasCur = true; ps.Cx = cur[0]; ps.Cy = cur[1]; ps.Cz = cur[2];
+            SamuraiPlace.Engine(a, out int hits, out int engN, eng);
+            if (hits != ps.LastHits)
+            {
+                if (ps.LastHits >= 0 && hits > ps.LastHits) _hookPlaces += hits - ps.LastHits;
+                ps.LastHits = hits; ps.LastHitAt = nowMs;
+            }
+            bool engineDrives = had && nowMs - ps.LastHitAt < 150;
+            // the engine put it through us, yet it is drawn somewhere else: something else moved it
+            if (engineDrives && ps.HasT)
+            {
+                float dx = cur[0] - ps.Tx, dy = cur[1] - ps.Ty, dz = cur[2] - ps.Tz;
+                if (dx * dx + dy * dy + dz * dz > 25f * 25f) _displaced++;
+            }
+            // ⚠ THE TURN WE GAVE IT LAST FRAME, as its root has it now: the check that the facing sticks
+            if (ps.HasH && RootRot(a, mat))
+            {
+                float off = MathF.Abs(SamuraiTrack.WrapHalf((MathF.Atan2(mat[0], mat[2]) - ps.LastH) / (2f * MathF.PI))) * 360f;
+                _faceN++; _faceSum += off;
+                if (off > _faceMax) _faceMax = off;
+                if (off > 20f) _faceOff20++;
+            }
+            WalkLikeAuthority(a, spd, ph);
+            if (!BuildMat(a, h, ps, mat)) { _placeSkips++; continue; }
+            ps.HasH = true; ps.LastH = h;
+            bool covered = SamuraiPlace.Covers(a) && SamuraiPlace.Set(a, mat, x, y, z);
+            ps.HasT = true; ps.Tx = x; ps.Ty = y; ps.Tz = z;
+            _places++;
+            if (!covered)
+            {
+                // no stub for this one: the transform from here, every frame (the old way)
+                if (SetRootTm(a, mat, x, y, z)) _outsidePlaces++;
+                continue;
+            }
+            // standing (its own update sets nothing): placed from here, only when the spot or heading changed
+            if (!engineDrives)
+            {
+                float ox = x - ps.OutX, oy = y - ps.OutY, oz = z - ps.OutZ, oh = MathF.Abs(h - ps.OutH);
+                bool changed = float.IsNaN(ps.OutX) || ox * ox + oy * oy + oz * oz > 0.25f || oh > 0.01f || j2 > 1f;
+                if (changed && SetRootTm(a, mat, x, y, z))
+                {
+                    _outsidePlaces++;
+                    ps.OutsideAt = nowMs; ps.OutX = x; ps.OutY = y; ps.OutZ = z; ps.OutH = h;
+                }
+                continue;
+            }
+            ps.OutX = float.NaN;
+            // its pathfinder, kept near where it is shown
+            if (engN > 0)
+            {
+                float ex = eng[0] - x, ez = eng[2] - z, drift = MathF.Sqrt(ex * ex + ez * ez);
+                if (drift > _maxDrift) _maxDrift = drift;
+                if (drift > RESYNC_DRIFT && nowMs - ps.ResyncAt > 700)
+                {
+                    ps.ResyncAt = nowMs;
+                    if (FullMove(a, mat, x, y, z))
+                    {
+                        _resyncs++;
+                        if (_given.TryGetValue(a, out var g)) g.At = 0;    // its walk is given again at once
+                    }
+                }
+            }
         }
     }
 
-    static bool Place(IntPtr a, float x, float y, float z, float heading)
+    /// <summary>
+    /// Its own walk as its authority's: the same walk speed (so the same walk / jog / run clip, picked
+    /// by speed out of the move set) and the same place in the walk cycle (nudged, not jumped).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ WHY IT RAN WHILE ITS AUTHORITY WALKED (2026-12-09: "their animations dont align"): every frame
+    /// UpdatePosition asks the path follower for m_PreferredSpeed x m_MoveSpeedMultiplier of the actor's
+    /// move set (+0x4e8 x +0x4ec -> path follower slot 50 SetDesiredSpeed), and 0x5173b0 picks the move
+    /// clip whose own pace is nearest the path follower's speed. A patrol sets a walk speed (~100) with
+    /// ZActor::SetMoveSet(set, level); on a copy that only SHOWS the samurai its squad is held, so it
+    /// kept the run speed (315): the run cycle under a walking samurai, and its path follower running
+    /// ahead of where it is shown (pulled back 10-39 times every 5 s).
+    /// </remarks>
+    static void WalkLikeAuthority(IntPtr a, float spd, float ph)
+    {
+        if (!Mem.Readable(a + LC_STATE, LC_SPEED + 4 - LC_STATE) || !Mem.Readable(a + MS_PREFERRED_SPEED, 8)) return;
+        var pref = (float*)(a + MS_PREFERRED_SPEED);
+        if (spd > 0 && spd < 2000f)
+        {
+            float cur = pref[0] * pref[1];
+            if (_lastSpdSet.TryGetValue(a, out float was) && MathF.Abs(cur - was) > 1f) _spdLost++;
+            if (MathF.Abs(cur - spd) > 0.5f || MathF.Abs(pref[1] - 1f) > 1e-3f) { pref[0] = spd; pref[1] = 1f; _spdSets++; }
+            _lastSpdSet[a] = spd;
+            float lc = *(float*)(a + LC_SPEED);
+            if (float.IsFinite(lc) && lc > 1f) { _spdN++; _spdOurs += lc; _spdTheirs += spd; }
+        }
+        // the walk cycle: only while both walk; a fraction of the gap each frame, so the legs never jump
+        if (ph >= 0 && *(sbyte*)(a + LC_STATE) == 1)
+        {
+            var mp = (float*)(a + LC_MOVE_PHASE);
+            float mine = *mp;
+            if (float.IsFinite(mine) && mine >= 0f && mine <= 1f)
+            {
+                float d = SamuraiTrack.WrapHalf(ph - mine);
+                _phN++; _phSum += MathF.Abs(d);
+                if (MathF.Abs(d) > 0.01f) *mp = SamuraiTrack.Wrap01(mine + d * 0.25f);
+            }
+        }
+    }
+    static readonly Dictionary<IntPtr, float> _lastSpdSet = [];
+
+    /// <summary>
+    /// The turn for a heading, in the form SetRootTMParent takes: row 0 = the facing the authority
+    /// reported (row 0 of ITS root turn, RootRot), row 1 = up, row 2 on the side this samurai's own
+    /// root turn has it (read once). A samurai whose root turn is not upright is not placed.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOT THE ACTOR'S OWN GEOM (actor +4): that is a child node whose 3x3 is the model's constant
+    /// axis swap (0 0 1 | 0 1 0 | 1 0 0) -- every authority sent the same "facing" from it, and every
+    /// followed samurai faced one way (the author 2026-12-09: "where they face doesent align"). The turn
+    /// lives on the ROOT node (geom +0x50 -> +0x60 -> +4) that SetRootTMParent writes.
+    /// <para>
+    /// ⚠ MoveToMatPos / SetRootTMParent take a 3x3 ROTATION MATRIX -- nine floats. A 3-float direction
+    /// made them read six floats of stack garbage as the samurai's rotation, and the engine's position
+    /// check (0x5110bc) stopped the game the frame placing began (2026-11-24 20:01, 20:10).
+    /// </para>
+    /// </remarks>
+    static bool BuildMat(IntPtr a, float heading, PState ps, float* mat)
+    {
+        if (ps.S == 0)
+        {
+            var own = stackalloc float[9];
+            if (!RootRot(a, own)) return false;
+            float side = SamuraiTrack.SideSign(own);
+            if (MathF.Abs(side) < 0.9f || own[4] < 0.9f)
+            {
+                if (_layoutLogs++ < 3)
+                    Win32.Log($"samurai brain: NOT placing a samurai -- its root turn is not upright: "
+                              + string.Join(" ", Enumerable.Range(0, 9).Select(i => own[i].ToString("0.###"))));
+                return false;
+            }
+            ps.S = side > 0 ? 1f : -1f;
+            if (_layoutLogs++ < 3)
+                Win32.Log($"samurai brain: root turn of a followed samurai {string.Join(" ", Enumerable.Range(0, 9).Select(i => own[i].ToString("0.###")))} -- row 2 on side {ps.S:+0;-0}");
+        }
+        SamuraiTrack.YawMatrix(MathF.Sin(heading), MathF.Cos(heading), ps.S, mat);
+        for (int i = 0; i < 9; i++) if (!float.IsFinite(mat[i]) || MathF.Abs(mat[i]) > 1.01f) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// The samurai's ROOT turn in the world -- what GetActorRootTM (ZFFActor slot 319, 0x5168d0 ->
+    /// 0x430520) returns and SetRootTMParent takes -- read from memory, no engine call: the root node
+    /// is geom (+4) -> parent (+0x50) -> its owner (+0x60) -> node (+4); its world turn = z, y, x sent
+    /// through the node and each parent (+0x50) by the engine's own rotation (RotateByNode).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ READ, NOT CALLED: 0x42f120 stops the game (int3) for a root it does not like, and a geom with
+    /// no parent would send GetActorRootTM through a null pointer.
+    /// </remarks>
+    static bool RootRot(IntPtr a, float* m)
+    {
+        var geom = (IntPtr)U(a + 4);
+        if (!Plausible((uint)(nint)geom)) return false;
+        var par = (IntPtr)U(geom + 0x50);
+        if (!Plausible((uint)(nint)par)) return false;
+        var owner = (IntPtr)U(par + 0x60);
+        if (!Plausible((uint)(nint)owner)) return false;
+        var node = (IntPtr)U(owner + 4);
+        if (!Plausible((uint)(nint)node)) return false;
+        if (_rootNodeLogs < 2) { _rootNodeLogs++; Win32.Log($"samurai brain: root node of a samurai = 0x{(nint)node:x} (geom's parent 0x{(nint)par:x}{(node == par ? ", the same node" : "")})"); }
+        var v = stackalloc float[3];
+        for (int r = 0; r < 3; r++)
+        {
+            v[0] = r == 2 ? 1f : 0f; v[1] = r == 1 ? 1f : 0f; v[2] = r == 0 ? 1f : 0f;     // row 0 <- z, row 1 <- y, row 2 <- x
+            var n = node;
+            for (int depth = 0; n != IntPtr.Zero && depth < 16; depth++)
+            {
+                if (!Mem.Readable(n, 0x54)) return false;
+                var nm = (float*)n;
+                for (int k = 0; k < 9; k++) if (!float.IsFinite(nm[k])) return false;
+                SamuraiTrack.RotateByNode(nm, v);
+                var up = (IntPtr)U(n + 0x50);
+                n = Plausible((uint)(nint)up) ? up : IntPtr.Zero;
+            }
+            m[r * 3] = v[0]; m[r * 3 + 1] = v[1]; m[r * 3 + 2] = v[2];
+        }
+        for (int k = 0; k < 9; k++) if (!float.IsFinite(m[k]) || MathF.Abs(m[k]) > 1.5f) return false;
+        return true;
+    }
+    static int _rootNodeLogs;
+
+    /// <summary>ZActor::SetRootTMParent (0x516850) called straight -- not through the vtable, so not through our stub.</summary>
+    static bool SetRootTm(IntPtr a, float* mat, float x, float y, float z)
+    {
+        var slot = (IntPtr)U((IntPtr)U(a) + SLOT_SET_ROOT_TM * 4);
+        if (slot != Mem.Va(SamuraiPlace.FN_SET_ROOT_TM) && !SamuraiPlace.Covers(a)) return false;
+        var pos = stackalloc float[3] { x, y, z };
+        try { ((delegate* unmanaged[Thiscall]<IntPtr, float*, float*, void>)Mem.Va(SamuraiPlace.FN_SET_ROOT_TM))(a, mat, pos); return true; }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// ZActor::MoveToMatPos (slot 144, 0x517df0) + CalcCenSize: the navmesh spot for the position, its
+    /// pathfinder Teleported there, then the same SetRootTMParent -- where it is shown becomes where its
+    /// own walk has it.
+    /// </summary>
+    static bool FullMove(IntPtr a, float* mat, float x, float y, float z)
     {
         var fn = (IntPtr)U((IntPtr)U(a) + SLOT_MOVE_TO_MAT_POS * 4);
         if (fn != Mem.Va(FN_MOVE_TO_MAT_POS)) return false;
-        // ⚠ MoveToMatPos(const float* MATRIX, const float* pos): its first argument goes on to
-        // SetRootTMParent (slot 317) as a 3x3 ROTATION MATRIX -- nine floats. A 3-float direction
-        // here made it read six floats of stack garbage as the samurai's rotation, and the engine's
-        // position check (0x5110bc, |pos through the TM| < 1e6) stopped the game the frame placing
-        // began (20:01, 20:10) -- and, it is all but certain, the three old EnemySync crashes too.
-        // ⚠ THE LAYOUT IS THE SAMURAI'S OWN: its geom's 3x3 (geom +0) has the forward direction in
-        // row 2 (+0x18/+0x20 -- what the authority reports as fx, fz) and up in row 1. Row 0 is
-        // then forward x up or up x forward; which one is read off the samurai's OWN matrix, and a
-        // samurai whose matrix is not that shape (tilted, scaled, odd) is not placed at all.
-        var geom = (IntPtr)U(a + 4);
-        if (!Plausible((uint)(nint)geom) || !Mem.Readable(geom, 0x24)) return false;
-        var g = (float*)geom;
-        for (int i = 0; i < 9; i++) if (!float.IsFinite(g[i])) return false;
-        float gl = MathF.Sqrt(g[6] * g[6] + g[8] * g[8]);
-        float side = gl > 1e-3f ? (g[0] * -g[8] + g[2] * g[6]) / gl : 0f;   // own row 0 against (-fz, 0, fx)
-        if (MathF.Abs(side) < 0.9f || g[4] < 0.9f)
-        {
-            if (_layoutLogs++ < 3)
-                Win32.Log($"samurai brain: NOT placing a samurai -- its matrix is not the expected shape: "
-                          + string.Join(" ", Enumerable.Range(0, 9).Select(i => g[i].ToString("0.###"))));
-            return false;
-        }
-        float s = side > 0 ? 1f : -1f, fx = MathF.Sin(heading), fz = MathF.Cos(heading);
         var pos = stackalloc float[3] { x, y, z };
-        var mat = stackalloc float[9] { -fz * s, 0f, fx * s, 0f, 1f, 0f, fx, 0f, fz };
-        if (_layoutLogs == 0)
-        {
-            _layoutLogs++;
-            Win32.Log($"samurai brain: placing -- a samurai's own matrix {string.Join(" ", Enumerable.Range(0, 9).Select(i => g[i].ToString("0.###")))}; "
-                      + $"ours {string.Join(" ", Enumerable.Range(0, 9).Select(i => mat[i].ToString("0.###")))} (row 0 sign {s})");
-        }
         try
         {
-            for (int i = 0; i < 9; i++) if (!float.IsFinite(mat[i]) || MathF.Abs(mat[i]) > 1.01f) return false;
-            // ⚠ EVERY FRAME ONLY THE TRANSFORM: SetRootTMParent (slot 317, 0x516850 -> its geom's
-            // vt+0x84). The full MoveToMatPos (room lookup, the actor's room/path record, then the
-            // same call) every frame left the samurai frozen in one pose (the author 2026-11-24 20:30:
-            // "they arent doing the animation anymore") -- it runs once a second, for the room.
-            long now = Environment.TickCount64;
-            if (!_fullPlaceAt.TryGetValue(a, out long at) || now - at > 1000)
-            {
-                _fullPlaceAt[a] = now;
-                ((delegate* unmanaged[Thiscall]<IntPtr, float*, float*, void>)fn)(a, mat, pos);
-                ((delegate* unmanaged[Thiscall]<IntPtr, void>)Mem.Va(FN_CALC_CEN_SIZE))(a);
-                return true;
-            }
-            var tm = (IntPtr)U((IntPtr)U(a) + SLOT_SET_ROOT_TM * 4);
-            if (tm != Mem.Va(FN_SET_ROOT_TM)) return false;
-            ((delegate* unmanaged[Thiscall]<IntPtr, float*, float*, void>)tm)(a, mat, pos);
+            ((delegate* unmanaged[Thiscall]<IntPtr, float*, float*, void>)fn)(a, mat, pos);
+            ((delegate* unmanaged[Thiscall]<IntPtr, void>)Mem.Va(FN_CALC_CEN_SIZE))(a);
             return true;
         }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// No longer followed here (its own copy now, dead, or the authority went quiet): its pathfinder is
+    /// moved to where it was last shown FIRST, so its own walk goes on from there and not from
+    /// wherever its pathfinder had wandered -- that would be the jump.
+    /// </summary>
+    static void Unfollow(IntPtr a)
+    {
+        try
+        {
+            var mat = stackalloc float[9];
+            var pos = stackalloc float[3];
+            var eng = stackalloc float[3];
+            if (!EnemyHp.IsDeadPublic(a) && !EnemyHp.HiddenPublic(a) && SamuraiPlace.Target(a, mat, pos))
+            {
+                bool engKnown = SamuraiPlace.Engine(a, out _, out int engN, eng) && engN > 0;
+                float ex = eng[0] - pos[0], ez = eng[2] - pos[2];
+                if (!engKnown || ex * ex + ez * ez > 20f * 20f)
+                    if (FullMove(a, mat, pos[0], pos[1], pos[2])) _releaseResyncs++;
+            }
+        }
+        catch { }
+        SamuraiPlace.Remove(a);
+        _pst.Remove(a);
     }
 
     /// <summary>ZActor::StopPathFollowing(0, null) -- slot 341: its own walk would fight the placing.</summary>
@@ -514,31 +759,39 @@ internal static unsafe class SamuraiOrders
         if (fn != Mem.Va(FN_STOP_PATH)) return;
         try { ((delegate* unmanaged[Thiscall]<IntPtr, float, float*, void>)fn)(a, 0f, null); } catch { }
     }
-    static readonly Dictionary<uint, Fol> _fol = [];
-    const long FOL_FRESH_MS = 1000;
-    static int _folRows, _folMoves, _folSets, _folLogs;
 
-    /// <summary>From the network thread: "sfol" -- the rows the server accepted from a samurai's authority.</summary>
-    public static void FromAuthority(int lvl, int from, double[]? v)
+    // ── the authority's rows, kept as a short track per samurai (SamuraiTrack) ──────────────
+    static readonly Dictionary<uint, SamuraiTrack> _trk = [];
+    static readonly Dictionary<int, SamuraiTrack.Skew> _skew = [];
+    const long FOL_FRESH_MS = SamuraiTrack.FreshMs;
+    static int _folRows, _folMoves, _folSets, _folLogs, _folTimed;
+
+    /// <summary>From the network thread: "sfol" -- the rows the server accepted from a samurai's authority (ms = its clock when it sampled them).</summary>
+    public static void FromAuthority(int lvl, int from, double[]? v, double? sentMs = null)
     {
         if (v == null || from <= 0 || from == MpClient.Pid) return;
         long now = Environment.TickCount64;
+        double recv = NowMs();
         lock (_gate)
         {
             if (lvl != _ordersLvl) return;
+            double t = recv;
+            if (sentMs is double sm && double.IsFinite(sm) && sm > 0)
+            {
+                if (!_skew.TryGetValue(from, out var sk)) _skew[from] = sk = new SamuraiTrack.Skew();
+                t = sk.Map(sm, recv);
+                _folTimed++;
+            }
             for (int i = 0; i + 9 < v.Length; i += 10)
             {
-                var r = new Fol
-                {
-                    From = from, X = (float)v[i + 1], Y = (float)v[i + 2], Z = (float)v[i + 3], Fx = (float)v[i + 4], Fz = (float)v[i + 5],
-                    Ms = (int)v[i + 6], Key = (uint)v[i + 7], Frame = (float)v[i + 8], Rate = (float)v[i + 9], At = now,
-                };
-                if (!Sane(r.X) || !Sane(r.Y) || !Sane(r.Z) || NearOrigin(r.X, r.Y, r.Z)) continue;
-                if (!float.IsFinite(r.Fx) || !float.IsFinite(r.Fz) || r.Fx * r.Fx + r.Fz * r.Fz < 1e-6f) { r.Fx = 0; r.Fz = 1; }
+                float x = (float)v[i + 1], y = (float)v[i + 2], z = (float)v[i + 3], fx = (float)v[i + 4], fz = (float)v[i + 5];
+                if (!Sane(x) || !Sane(y) || !Sane(z) || NearOrigin(x, y, z)) continue;
                 uint id = (uint)v[i];
-                if (_fol.TryGetValue(id, out var was) && was.From == from && now - was.At < FOL_FRESH_MS && now > was.At)
-                { r.HasPrev = true; r.PX = was.X; r.PY = was.Y; r.PZ = was.Z; r.PFx = was.Fx; r.PFz = was.Fz; r.PAt = was.At; }
-                _fol[id] = r;
+                if (!_trk.TryGetValue(id, out var tr)) _trk[id] = tr = new SamuraiTrack();
+                // a new authority, or one that was silent, starts a new track (PlaceFrame eases onto it);
+                // a row older than the newest (out of order) is dropped
+                if (!tr.Heard(from, now, t, x, y, z, fx, fz, (float)v[i + 8], (float)v[i + 9])) continue;
+                tr.Ms = (int)v[i + 6]; tr.Key = (uint)v[i + 7];
                 _folRows++;
             }
         }
@@ -623,57 +876,68 @@ internal static unsafe class SamuraiOrders
         SetSpeedMult(a, g.Mult);
     }
 
-    static void FollowAuthority(IntPtr a, uint id, Given g, in Fol f, long now)
+    static void FollowAuthority(IntPtr a, uint id, Given g, SamuraiTrack tr, long now)
     {
-        SetMoveSet(a, f.Ms);
+        int ms, from;
+        lock (_gate) { ms = tr.Ms; from = tr.From; }
+        SetMoveSet(a, ms);
         // ⚠ ITS CLIPS COME AS THE AUTHORITY STARTS THEM (OnClipStart / FromAnim), not by overriding
         // blends: samurai start clips through ActivateAnimSegment and rarely blend by hand
         EnemySync.StopShow(a);
-        // ⚠ PLACED EVERY FRAME (PlaceFrame) AND STILL WALKED: its walk/run cycle is the LOCOMOTION's
-        // (m_LCMoveAnim +0x500, phase +0x4a4/+0x4a8, speed +0x4b8), not a clip start -- with its walk
-        // stopped it played none and slid (21:54). So it keeps getting the move order to where its
-        // authority's is heading; the placing keeps it exactly there.
+        // ⚠ PLACED EVERY FRAME (PlaceFrame, inside its own update) AND STILL WALKED: its walk/run cycle
+        // is the LOCOMOTION's (m_LCMoveAnim +0x500, phase +0x4a4/+0x4a8, speed +0x4b8), not a clip
+        // start -- with its walk stopped it played none and slid (21:54). So it keeps getting the move
+        // order to where its authority's is heading; the placing shows it exactly there.
         NormalSpeed(a, g);
-        WalkAfter(a, id, g, f, now);
+        WalkAfter(a, id, g, tr, now);
         if (now - _folLcAt > 2000 && _folLcLogs < 30)
         {
             _folLcAt = now; _folLcLogs++;
-            Win32.Log($"anim probe: samurai {id} SHOWN here (player {f.From}'s) -- {SamuraiAnimProbe.Lc(a)}; authority move set {f.Ms}");
+            Win32.Log($"anim probe: samurai {id} SHOWN here (player {from}'s) -- {SamuraiAnimProbe.Lc(a)}; authority move set {ms}");
         }
     }
     static long _folLcAt;
     static int _folLcLogs;
 
     /// <summary>The move order after the authority's samurai: its locomotion runs, so its walk/run cycle plays.</summary>
-    static void WalkAfter(IntPtr a, uint id, Given g, in Fol f, long now)
+    static void WalkAfter(IntPtr a, uint id, Given g, SamuraiTrack tr, long now)
     {
-        float vx = 0, vz = 0;
-        if (f.HasPrev && f.At > f.PAt)
+        float nx, ny, nz, nfx, nfz, vx, vz;
+        double age;
+        int from, ms; uint key;
+        lock (_gate)
         {
-            float dt = (f.At - f.PAt) / 1000f;
-            vx = (f.X - f.PX) / dt; vz = (f.Z - f.PZ) / dt;
-            float sp = MathF.Sqrt(vx * vx + vz * vz);
-            if (!float.IsFinite(sp) || sp > 1500f) { vx = vz = 0; }
+            if (tr.S.Count == 0) return;
+            var b = tr.S[^1];
+            nx = b.X; ny = b.Y; nz = b.Z; nfx = b.Fx; nfz = b.Fz;
+            age = Math.Max(0, NowMs() - b.T);
+            tr.Velocity(out vx, out vz);
+            from = tr.From; ms = tr.Ms; key = tr.Key;
         }
         bool still = vx * vx + vz * vz < 25f * 25f;
-        float lead = Math.Clamp((now - f.At) / 1000f + 0.35f, 0f, 0.8f);
-        float tx = still ? f.X : f.X + vx * lead, ty = f.Y, tz = still ? f.Z : f.Z + vz * lead;
-        float dx = f.Fx, dz = f.Fz;
+        // aimed a little ahead of the newest row, so it keeps going between rows instead of stopping at each
+        float lead = (float)Math.Clamp(age / 1000.0 + 0.25, 0.0, 0.6);
+        float tx = still ? nx : nx + vx * lead, ty = ny, tz = still ? nz : nz + vz * lead;
+        float dx = nfx, dz = nfz;
         if (!still) { float l = MathF.Sqrt(vx * vx + vz * vz); dx = vx / l; dz = vz / l; }
         float mdx = tx - g.Tx, mdz = tz - g.Tz;
         bool moved = mdx * mdx + mdz * mdz > (still ? 20f * 20f : 50f * 50f);
         bool due = still ? (moved && now - g.At > 150) || now - g.At > 1000 : (moved && now - g.At > 150) || now - g.At > 600;
         if (!due) return;
+        // ⚠ WHERE ITS OWN WALK HAS IT: the pathfinder's spot (what the engine last asked the stub for),
+        // not where it is SHOWN -- that is always the authority's, so "already there" was always true
         var p = stackalloc float[3];
-        if (still && WorldPos(a, p))
+        bool known = SamuraiPlace.Engine(a, out _, out int engN, p) && engN > 0;
+        if (!known) known = WorldPos(a, p);
+        if (still && known)
         {
             // already there, and the order would only restart its walk: leave it standing
-            float ex = f.X - p[0], ez = f.Z - p[2];
+            float ex = nx - p[0], ez = nz - p[2];
             if (ex * ex + ez * ez < 30f * 30f && !moved) { g.At = now; return; }
         }
         if (MoveTo(a, tx, ty, tz, dx, dz))
         {
-            if (_folLogs++ < 12) Win32.Log($"samurai brain: samurai {id} shown as player {f.From}'s copy runs it -- move set {f.Ms}, clip {f.Key:x8}, heading to {tx:0},{ty:0},{tz:0}{(still ? " (standing)" : "")}");
+            if (_folLogs++ < 12) Win32.Log($"samurai brain: samurai {id} shown as player {from}'s copy runs it -- move set {ms}, clip {key:x8}, heading to {tx:0},{ty:0},{tz:0}{(still ? " (standing)" : "")}");
             g.At = now; g.Tx = tx; g.Ty = ty; g.Tz = tz; _folMoves++;
         }
     }
@@ -742,7 +1006,7 @@ internal static unsafe class SamuraiOrders
         return lo;
     }
 
-    static readonly List<(uint Id, float X, float Y, float Z, float Fx, float Fz, int Ms, uint Key, float Frame, float Rate)> _authRows = [];
+    static readonly List<(uint Id, float X, float Y, float Z, float Fx, float Fz, int Ms, uint Key, float Spd, float Ph)> _authRows = [];
     static long _nextReport;
     static int _engagedHere;
 
@@ -755,8 +1019,9 @@ internal static unsafe class SamuraiOrders
     /// Chasing US: run at our position. Chasing/fighting someone else: follow where the samurai really is
     /// (its target's copy reports it, the server passes it on as Sx..Sz), else run at the target.
     /// Engaging US: the samurai's own AI back -- the fight (blocks, attacks, hits, damage) is the game's.
-    /// The authority for a samurai's position is its target's copy, or the lowest player when no one's
-    /// is chased: that copy reports "spos" five times a second.
+    /// The authority for a samurai's position is the copy the server names (orders v3: its target's
+    /// copy while it is after someone, else the player NEAREST its squad); an old server names none,
+    /// and then it is the lowest player. That copy reports "spos" ten times a second.
     /// </remarks>
     static void Follow(long now)
     {
@@ -765,8 +1030,10 @@ internal static unsafe class SamuraiOrders
         if (orders.Count == 0) return;
         int me = MpClient.Pid, lowest = LowestPid();
         _authRows.Clear();
+        _authSampleMs = NowMs();
         _placedNow.Clear();
         _authActors.Clear();
+        _sqAuth.Clear(); _sqFollowed.Clear();
         var byId = new Dictionary<uint, IntPtr>();
         int known = 0, matched = 0;
         foreach (var (a, id, _) in EnemyHp.Known())
@@ -782,12 +1049,17 @@ internal static unsafe class SamuraiOrders
             Wake(sc);
 
             bool mine = o.Kind is 2 or 3 && o.Target == me;
-            Fol f;
+            SamuraiTrack? tr;
             bool hasFol;
-            lock (_gate) hasFol = _fol.TryGetValue(id, out f) && now - f.At < FOL_FRESH_MS;
-            // the authority: its target's copy while it is after someone, else the lowest player --
-            // unless the server is passing on another copy's rows for a samurai at its post (it decides)
-            bool auth = mine || (o.Kind is 0 or 1 && me == lowest && !hasFol);
+            lock (_gate) hasFol = _trk.TryGetValue(id, out tr) && now - tr.RecvAt < FOL_FRESH_MS && tr.S.Count > 0;
+            // ⚠ THE AUTHORITY IS THE SERVER'S CALL (orders v3): its target's copy while it is after
+            // someone, else the copy of the player nearest its squad. It was the lowest player always,
+            // and a copy whose player is far away does not move its samurai's drawn position at all
+            // (ZActor::UpdatePosition returns at once for one off its screen and far from its camera)
+            // -- it reported them frozen, then jumping: the teleporting the author saw (2026-12-08).
+            bool auth = o.Auth > 0 ? o.Auth == me : mine || (o.Kind is 0 or 1 && me == lowest && !hasFol);
+            var sqp = (IntPtr)U(sc + SC_SQUAD);
+            if (auth) _sqAuth.Add(sqp);
             if (auth)
             {
                 EnemySync.StopShow(a); NormalSpeed(a, _given.GetValueOrDefault(a));
@@ -823,15 +1095,21 @@ internal static unsafe class SamuraiOrders
             if (g.Released) { g.Released = false; g.Seq = -1; }
             Quiet(a, sc);
 
-            // ⚠ "POSITIONS EVERYWHERE": not ours to run -- shown exactly as its authority runs it
-            // ⚠ ONLY SAMURAI AFTER SOMEONE ARE PLACED: one at its post or on patrol follows the same
-            // server order on every copy by itself. Placing those too put far-off samurai in the air
-            // (the author 21:2x: "flying in the air in the background") -- the authority's game does not
-            // step a samurai far from its player properly, and its height there is wrong.
-            if (!auth && hasFol) { _placedNow.Add(a); _placed[a] = id; FollowAuthority(a, id, g, f, now); continue; }
+            // ⚠ "POSITIONS EVERYWHERE": not ours to run -- shown exactly as its authority runs it.
+            // (Far-off samurai "flying in the background" (21:2x) was the authority reporting ones it
+            // did not update; the authority is now the copy nearest them.)
+            if (!auth && hasFol)
+            {
+                _placedNow.Add(a); _placed[a] = id; _sqFollowed.Add(sqp);
+                FollowAuthority(a, id, g, tr!, now);
+                continue;
+            }
             EnemySync.StopShow(a); NormalSpeed(a, g);
-            // its squad's own behaviour (a patrol not decoded) walks it here: no stand / walk orders
-            if (_gameRun.Contains(id) && o.Kind is 0 or 1) continue;
+            // its squad's own behaviour (a patrol not decoded) walks it here: no stand orders.
+            // ⚠ BUT THE WALK BACK, YES: the server never patrols such a squad, so a walk order for it is
+            // the way back after a chase (to where the chase began). Skipped, nothing took it back:
+            // C08's patrol stayed "going back" -- deaf -- for good (the author 2026-12-09: "much more passive").
+            if (_gameRun.Contains(id) && o.Kind == 0) continue;
 
             switch (o.Kind)
             {
@@ -840,9 +1118,10 @@ internal static unsafe class SamuraiOrders
                 {
                     bool fresh = g.Seq != o.Seq;
                     bool again = false;
-                    if (!fresh && now - g.At > 3000 && Mem.Readable(a + ACTOR_POS, 12))
+                    var p = stackalloc float[3];
+                    // ⚠ WorldPos, not +0x458 (the last ground point, often 0,0,0: "again" every 3 s)
+                    if (!fresh && now - g.At > 3000 && WorldPos(a, p))
                     {
-                        var p = (float*)(a + ACTOR_POS);
                         float dx = o.X - p[0], dz = o.Z - p[2];
                         again = dx * dx + dz * dz > 150f * 150f;
                     }
@@ -869,19 +1148,101 @@ internal static unsafe class SamuraiOrders
                 }
             }
         }
-        if (_placed.Count > 0 && now - _shownLogAt > 5000 && _shownLogs++ < 30)
+        if ((_placed.Count > 0 || _frames > 0) && now - _shownLogAt > 5000 && _shownLogs++ < 200)
         {
             _shownLogAt = now;
-            Win32.Log($"samurai brain: {_placed.Count} placed (placings {_places}, skipped {_placeSkips}); {EnemySync.ShownStatus()}");
+            Win32.Log($"samurai placing: {_placed.Count} followed over {_frames} frame(s) -- engine placed them through the stub {_hookPlaces}x, "
+                      + $"from outside {_outsidePlaces}x, pathfinder pulled back {_resyncs}x (max drift {_maxDrift:0}), handed back {_releaseResyncs}x, eased over a new track / jump {_eases}x (too far, placed at once {_snaps}x); "
+                      + $"DRAWN: biggest step in one frame {_maxStep:0} (samurai {_maxStepId}), steps over 40 = {_bigSteps}, moved by something else {_displaced}x; "
+                      + $"skipped {_placeSkips}; rows heard {_folRows} ({_folTimed} packet(s) timed by the authority's clock); squads held here for another copy {_folHeld.Count}; "
+                      + $"FACING off by avg {(_faceN > 0 ? _faceSum / _faceN : 0):0.0} max {_faceMax:0} deg ({_faceOff20} of {_faceN} over 20); "
+                      + $"WALK speed set {_spdSets}x (its own overwrote it {_spdLost}x), speed ours avg {(_spdN > 0 ? _spdOurs / _spdN : 0):0} vs authority {(_spdN > 0 ? _spdTheirs / _spdN : 0):0}, walk cycle off by avg {(_phN > 0 ? _phSum / _phN : 0):0.00} before the nudge ({_phN} checks); "
+                      + $"SHOVES of a shown samurai refused {SamuraiPlace.PushRefused - _pushSeen}x{NearestShown()}; "
+                      + $"ONE-OFF CLIPS sent {_clipsSent - _clipsSeenAt}, the authority's played here {_clipsPlayed - _playedSeenAt} (not found {_clipsMissing - _missingSeenAt}), "
+                      + $"started by a shown samurai ITSELF {_ownStarts}{(_ownStarts > 0 ? $" (last {_ownLastKey:x8})" : "")}");
+            _pushSeen = SamuraiPlace.PushRefused;
+            _clipsSeenAt = _clipsSent; _playedSeenAt = _clipsPlayed; _missingSeenAt = _clipsMissing; _ownStarts = 0;
+            _frames = 0; _hookPlaces = _outsidePlaces = _resyncs = _bigSteps = _displaced = _releaseResyncs = _eases = _snaps = 0;
+            _faceN = _faceOff20 = _spdSets = _spdLost = _phN = _spdN = 0; _faceMax = _faceSum = _phSum = _spdOurs = _spdTheirs = 0; _maxStep = _maxDrift = 0; _maxStepId = 0;
         }
         ClipsTick(EnemyHp.LevelPublic, byId);
-        // no longer followed: not placed any more, and its own walk may be stopped again next time
+        // no longer followed: its pathfinder goes to where it was shown, then it is its own again
+        var stillKnown = new HashSet<IntPtr>(byId.Values);
         foreach (var a in _placed.Keys.ToList())
-            if (!_placedNow.Contains(a)) { _placed.Remove(a); _stopped.Remove(a); _off.Remove(a); }
+        {
+            if (_placedNow.Contains(a)) continue;
+            if (stillKnown.Contains(a)) Unfollow(a);
+            else { SamuraiPlace.Remove(a); _pst.Remove(a); }       // not known any more: not touched
+            _placed.Remove(a); _stopped.Remove(a);
+        }
+        HoldFollowedSquads();
         string m = $"{matched} of {known} known actor(s) have a server order ({orders.Count} orders)";
         if (m != _lastMatch && now - _matchLogAt > 3000 && _orderLogs++ < 40) { _lastMatch = m; _matchLogAt = now; Win32.Log("samurai brain: " + m); }
         // ten times a second (every step of this tick): the other copies show these from it
-        if (_authRows.Count > 0 && now >= _nextReport) { _nextReport = now + 90; MpClient.SendSamuraiPositions(EnemyHp.LevelPublic, _authRows); }
+        if (_authRows.Count > 0 && now >= _nextReport) { _nextReport = now + 90; MpClient.SendSamuraiPositions(EnemyHp.LevelPublic, _authRows, _authSampleMs); }
+    }
+
+    static double _authSampleMs;
+    static int _pushSeen;
+
+    /// <summary>
+    /// For the log: the shown samurai nearest our player, if one is close, and what the player's
+    /// collision test (ZFFPlayer::CheckPlayerActorCollision 0x5d7910) reads of it -- its state
+    /// (+0x566: 0, 2 sleeping, 3 unconscious = not solid), its node's flags (+0x3c: 0x400 off,
+    /// 0x1000 solid) and its collision size (+0x794).
+    /// </summary>
+    static string NearestShown()
+    {
+        if (_placed.Count == 0 || !GameApi.WorldPos(out float px, out float py, out float pz)) return "";
+        IntPtr best = IntPtr.Zero; uint bestId = 0; float bestD = 400f;
+        var p = stackalloc float[3];
+        foreach (var (a, id) in _placed)
+        {
+            if (!WorldPos(a, p)) continue;
+            float dx = p[0] - px, dz = p[2] - pz, d = MathF.Sqrt(dx * dx + dz * dz);
+            if (d < bestD) { bestD = d; best = a; bestId = id; }
+        }
+        if (best == IntPtr.Zero) return "";
+        try
+        {
+            var geom = (IntPtr)U(best + 4);
+            uint ctl = Plausible((uint)(nint)geom) && Mem.Readable(geom + 0x3c, 4) ? *(uint*)(geom + 0x3c) : 0;
+            int st = Mem.Readable(best + 0x566, 1) ? *(sbyte*)(best + 0x566) : -1;
+            var cs = Mem.Readable(best + 0x794, 12) ? (float*)(best + 0x794) : null;
+            return $"; nearest shown samurai {bestId} {bestD:0} away: state {st}, node flags 0x{ctl:x} ({((ctl & 0x1000) != 0 ? "solid" : "NOT solid")}{((ctl & 0x400) != 0 ? ", OFF" : "")}), "
+                 + $"size {(cs != null ? $"{cs[0]:0},{cs[1]:0},{cs[2]:0}" : "?")}";
+        }
+        catch { return ""; }
+    }
+    static readonly HashSet<IntPtr> _sqAuth = [], _sqFollowed = [];
+    static int _holdLogs;
+
+    /// <summary>
+    /// A squad the GAME runs (behaviour not decoded) whose samurai another copy runs: its behaviour is
+    /// put on hold here (ZSquad +0x44), or it walks them its own way under the placing. Let go again
+    /// once this copy runs one of them.
+    /// </summary>
+    static void HoldFollowedSquads()
+    {
+        foreach (var sq in _gameRunSquads)
+        {
+            if (!Mem.Readable(sq + SQ_DISABLED, 1)) continue;
+            if (_sqAuth.Contains(sq))
+            {
+                if (_folHeld.Remove(sq))
+                {
+                    *(byte*)(sq + SQ_DISABLED) = 0;
+                    if (_holdLogs++ < 20) Win32.Log($"samurai brain: squad 0x{(nint)sq:x} is ours to run again -- its own behaviour goes on");
+                }
+                continue;
+            }
+            if (_sqFollowed.Contains(sq) && !_folHeld.Contains(sq) && *(byte*)(sq + SQ_DISABLED) == 0)
+            {
+                *(byte*)(sq + SQ_DISABLED) = 1;
+                _folHeld.Add(sq);
+                if (_holdLogs++ < 20) Win32.Log($"samurai brain: squad 0x{(nint)sq:x} is run by another copy -- its own behaviour put on hold here");
+            }
+        }
     }
 
     /// <summary>One row of what this copy's samurai is doing: where, facing, move set, clip.</summary>
@@ -901,13 +1262,30 @@ internal static unsafe class SamuraiOrders
         // other copy placed its samurai 7271 at the origin from such a row and hit the engine's
         // position assert 0x5110bc (2026-11-24 20:01)
         if (EnemyHp.HiddenPublic(a) || NearOrigin(ap[0], ap[1], ap[2])) return;
-        float fx = 0, fz = 1;
-        var geom = (IntPtr)U(a + 4);
-        if (Plausible((uint)(nint)geom) && Mem.Readable(geom, 0x24)) { fx = ((float*)geom)[6]; fz = ((float*)geom)[8]; }
-        if (!float.IsFinite(fx) || !float.IsFinite(fz) || fx * fx + fz * fz < 1e-6f) { fx = 0; fz = 1; }
+        // ⚠ ITS FACING = row 0 of its ROOT turn (RootRot), not of the actor's own geom (a constant axis
+        // swap: every row said the same). (0, 0) = could not read it: the others keep the last one.
+        float fx = 0, fz = 0;
+        var rot = stackalloc float[9];
+        if (RootRot(a, rot) && rot[4] > 0.9f)
+        {
+            float l = MathF.Sqrt(rot[0] * rot[0] + rot[2] * rot[2]);
+            if (l > 1e-3f) { fx = rot[0] / l; fz = rot[2] / l; }
+        }
         int ms = Mem.Readable(a + ACTOR_MOVE_SET, 1) ? *(sbyte*)(a + ACTOR_MOVE_SET) : -1;
-        EnemySync.PlayedOf(a, out uint key, out float frame, out float rate);
-        _authRows.Add((id, ap[0], ap[1], ap[2], fx, fz, ms, key, frame, rate));
+        EnemySync.PlayedOf(a, out uint key, out _, out _);
+        // its walk: the speed its move set asks for, and where in the walk cycle it is (-1 = not walking)
+        float spd = -1, ph = -1;
+        if (Mem.Readable(a + MS_PREFERRED_SPEED, 8))
+        {
+            float v = ((float*)(a + MS_PREFERRED_SPEED))[0] * ((float*)(a + MS_PREFERRED_SPEED))[1];
+            if (float.IsFinite(v) && v >= 0 && v < 2000f) spd = v;
+        }
+        if (Mem.Readable(a + LC_STATE, LC_MOVE_PHASE + 4 - LC_STATE) && *(sbyte*)(a + LC_STATE) == 1)
+        {
+            float v = *(float*)(a + LC_MOVE_PHASE);
+            if (float.IsFinite(v) && v >= 0 && v <= 1) ph = v;
+        }
+        _authRows.Add((id, ap[0], ap[1], ap[2], fx, fz, ms, key, spd, ph));
     }
 
     static bool MoveTo(IntPtr a, float x, float y, float z, float dx, float dz)

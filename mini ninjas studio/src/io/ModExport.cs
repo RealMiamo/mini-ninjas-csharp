@@ -107,10 +107,12 @@ public static class ModExport
         // and prebaked as well when the studio's Bake built it from this very source
         var lvArr = new JsonArray();
         var bakedFiles = new List<(string Arc, string Path)>();
+        bool sourceOnly = false;   // a level the launcher must build itself: only 2.5 and later can
         foreach (var l in levels)
         {
             foreach (var (n, b) in l.Kit) files.Add(($"{LevelMod.SrcRoot}{l.Stem}/{n}", b));
             bool baked = l.BakedZip is { } bz && File.Exists(bz);
+            if (!baked) sourceOnly = true;
             if (baked) bakedFiles.Add(($"levels/{l.Code}/{l.Stem}.zip", l.BakedZip!));
             lvArr.Add(LevelMod.Record(l.Name, l.Code, l.Stem, l.Hash, baked, StudioVersion));
             what.Add($"level '{l.Name}' ({(baked ? "prebaked" : "built by the launcher when played")})");
@@ -126,7 +128,7 @@ public static class ModExport
             ["description"] = description.Length > 0 ? description : "Mod Studio export: " + string.Join("; ", what) + ".",
             ["author"] = author,
             ["studio_version"] = StudioVersion,
-            ["min_launcher"] = levels.Count > 0 ? "2.4" : "1.9",
+            ["min_launcher"] = sourceOnly ? "2.5" : levels.Count > 0 ? "2.4" : "1.9",
             ["format"] = "studio-declarative-1",
             ["level_template"] = levels.Count > 0 ? LevelTemplate.RecipeVersion : null,
             ["level_builder"] = levels.Count > 0 ? LevelMod.Builder : null,

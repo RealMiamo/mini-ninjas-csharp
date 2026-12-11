@@ -34,7 +34,36 @@ public static class LevelMod
     /// (<see cref="Outdated"/>), the studio's own bakes go stale (both are in <see cref="Hash"/>), and
     /// the launcher's cached builds are redone (<see cref="Stamp"/> is in its cache key).
     /// </summary>
-    public const int Builder = 1;
+    /// 2 (2026-12-07): tents -- splinter effect, loot popped above a solid destroyed canvas, never a
+    /// one-break tent on a barrel's group (Breakables.Apply).
+    /// 3 (2026-12-07): tents -- no PropEffect (the barrel one carried the barrel's SOUND), a second
+    /// group carries the destroyed stage when the tent's own has no third child, loot only there.
+    /// 4 (2026-12-07): no breakable limit -- past the template's 17 groups new ones are CREATED (GmsEdit).
+    /// 5 (2026-12-07): tents on the built ground; their collapsed/destroyed stages solid (no 0x8, a mesh stage's declaration).
+    /// 6 (2026-12-07): ⚠ the GMS +0x18 records written the engine's way (CListUser: {0, 1} at pool+4+4·used,
+    ///    runtime area shrunk to match) -- 5's crashed the load (int3 0x45c11b) as soon as a tent made one.
+    /// 7 (2026-12-08): tents throw the GAME's break effect -- C06's four emitters (wood splinters, shards,
+    ///    dust) made for each, switched on by both breaks; a tent's footprint turned the way the game turns it.
+    /// 8 (2026-12-08): NOTHING ADDED to a level's scene -- 7's appended emitters moved every geom's pool
+    ///    slot and the room trees' handles hit a camera (oki: int3 0x4c7056). The emitters and the extra
+    ///    breakables are made of C02's switched-off world instead (GmsEdit, Breakables.Spares).
+    /// 9 (2026-12-08): a tent's destroyed stage found among the level's OWN entities too (Breakables.Pairs) --
+    ///    a mod's level has no catalogue, so the launcher's bakes (EPIC2) gave every tent one break only.
+    /// 10 (2026-12-08): a placed breakable's hitbox is the one it ships with (PlaceAsset.AppendAsset) -- the
+    ///    tent's canvas and poles take the hits, its hidden hull only blocks the player. Arrows stick in the
+    ///    canvas (Fabric) and a hit no longer plays Default's (tree bark's) impact.
+    /// 11 (2026-12-08): a placed breakable's triangles exactly as shipped -- no reversed copies of one-sided
+    ///    sheets (the flag tent's copied flag fought its backing patch: "texture flickering").
+    /// 12 (2026-12-08): the destroyed tent's canvas collides from BOTH sides (a collision-only reversed twin,
+    ///    PlaceAsset.AppendAsset catchLoot) -- the coins dropped through it ("falling below the tent").
+    /// 13 (2026-12-08): ...which they still did ("still falls frouh"): dropped loot tests the STATIC world
+    ///    only (ZPopItem's line test never runs the dynamic pass) and a tent's stages ride a vase's dynamic
+    ///    group. The destroyed canvas now also has a collision-only FLOOR on a static entity of the
+    ///    terrain's group, its static-tree entry moved there, switched on with the stage (Breakables.Floor);
+    ///    12's twins on the drawn stage are gone. In a prop-heavy level (EPIC2) the hosts left are the
+    ///    switched-off sharers of prims props took over in place, found by those prims' bounds from
+    ///    before (LevelFile.HijackedBoxes).
+    public const int Builder = 13;
 
     /// <summary>Everything that changes a built level, as one number (the launcher's compile cache key).</summary>
     public static int Stamp => LevelTemplate.RecipeVersion * 10000 + Builder * 100 + Version;

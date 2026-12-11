@@ -15,6 +15,9 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="MpTests.cs" />
+    <Compile Include="SamuraiTrackTests.cs" />
+    <Compile Include="Stubs.cs" />
+    <Compile Include="../overlay/Mp/SamuraiTrack.cs" />
     <Compile Include="../overlay/Options.cs" />
     <Compile Include="../overlay/Mp/Json.cs" />
     <Compile Include="../overlay/Hooking/Ldasm.cs" />

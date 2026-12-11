@@ -18,6 +18,12 @@ namespace MiniNinjas.Studio.Ava;
 /// blanket taskkill): you are asked to close it. What was put into the game is recorded in
 /// staged_levels.json beside the studio and taken out again at the next build, so levels removed
 /// from the project do not linger, and each keeps its folder code between builds.
+/// <para>
+/// ⚠ AND THEY ARE IN THE GAME FOR THAT LAUNCH ONLY (the author 2026-12-08: "the mod studio build and play
+/// levels are only supposed too show in the game when u click on build and play for them"). The game
+/// folder gets its own record (PlayStage) that the launcher's Launch clears, and the menu's Custom
+/// levels page lists them only when Build &amp; Play wrote it (PlayMenu).
+/// </para>
 /// </remarks>
 public partial class StudioWindow
 {
@@ -45,6 +51,8 @@ public partial class StudioWindow
             var shipped = PlaceAsset.ShippedLevels(BuildGame, _api.GamePath(), playDir);
             var assetsDir = Path.Combine(Api.AppDir, "game assets");
             var names = new List<string>();
+            var built = new List<PlayStage.Level>();
+            string menu = "";
             await Task.Run(() =>
             {
                 var baseZip = LevelBase(playDir, log);
@@ -71,18 +79,56 @@ public partial class StudioWindow
                         log.Add($"■ {level}  →  load {stem}");
                         log.AddRange(steps.Select(x => "    " + x));
                         names.Add(stem);
+                        built.Add(new PlayStage.Level(code, stem));
                     }
                     catch (Exception e) { log.Add($"■ {level}: NOT built — {e.Message}"); }
                 }
                 SaveStaged(new Staged(files, dirs, codes));
+                // ⚠ in the game for THIS launch only: the launcher's next Launch takes them out (PlayStage)
+                try { PlayStage.Add(playDir, files, built); }
+                catch (Exception e) { log.Add($"⚠ the game folder's Build & Play record could not be written ({e.Message}) — the launcher will not know to take these levels out"); }
+                try { menu = PlayMenu(playDir, built); }
+                catch (Exception e) { log.Add($"⚠ the game menu was not changed ({e.Message}) — use the console's load"); App.Log("play menu", e); }
             });
             Status(viewer: "ready");
             if (names.Count == 0) { ShowPlayResult("Nothing was built", log, null); return; }
+            _playMenu = menu == "on";
             if (Program.Has("--no-start")) { ShowPlayResult("Built (not started: --no-start)", log, names); return; }
             LevelBuild.StartGame(playDir, tools);
             ShowPlayResult("The game is starting", log, names);
         }
         catch (Exception e) { Status(viewer: "ready"); ShowPlayResult("Build & Play failed", [e.Message], null); App.Log("BuildAndPlay", e); }
+    }
+
+    /// <summary>Whether the last Build &amp; Play put its levels on the game menu's Custom levels page.</summary>
+    bool _playMenu;
+
+    /// <summary>
+    /// The game menu's Custom levels page for this launch: the levels just built on a page of their
+    /// own, with the enabled mods' pages as the launcher makes them. "on" if the page has them, "" if
+    /// the menu was left alone.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ ONLY IN THE LAUNCHER'S GAME COPY (ModdedGame). The launcher rebuilds that menu at every Launch,
+    /// without these levels; the player's own installation is never patched from here.
+    /// The launcher's own switches decide the buttons, so a menu the author turned off stays off.
+    /// </remarks>
+    static string PlayMenu(string playDir, List<PlayStage.Level> built)
+    {
+        if (built.Count == 0 || ModExport.FindLauncherMods(Api.AppDir) is not { } mods) return "";
+        var home = Path.GetDirectoryName(mods)!;
+        if (!string.Equals(Path.GetFullPath(Path.Combine(home, "ModdedGame")).TrimEnd('\\'), Path.GetFullPath(playDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return "";
+        var cfgPath = Path.Combine(home, "config.json");
+        if (!File.Exists(cfgPath) || JsonNode.Parse(File.ReadAllText(cfgPath)) is not JsonObject cfg) return "";
+        var on = (cfg["enabled_mods"] as JsonArray ?? []).Select(m => Path.Combine(mods, m?.ToString() ?? "")).Where(File.Exists).ToList();
+        var sh = cfg["shader"] as JsonObject;
+        bool Switch(string k) => sh?[k] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;
+        if (!Switch("enable_custom_levels_menu")) return "";
+        var note = MiniNinjas.Launcher.CustomLevelsMenu.Apply(playDir, true, on, Switch("enable_servers_menu"),
+            [.. built.Select(l => new MiniNinjas.Launcher.CustomLevelsMenu.Level(l.Code, l.Name))]);
+        if (note.StartsWith("custom levels menu:", StringComparison.Ordinal) || note.StartsWith("the game menu", StringComparison.Ordinal))
+            throw new InvalidOperationException(note);
+        return "on";
     }
 
     /// <summary>What the level has that this builder does not put in yet -- said out loud, not skipped silently.</summary>
@@ -129,7 +175,9 @@ public partial class StudioWindow
         var body = new StackPanel { Spacing = 2 };
         if (names is { Count: > 0 })
         {
-            body.Children.Add(new TextBlock { Text = "When the game is up: press C to open the console, then type", FontSize = 12.5, TextWrapping = TextWrapping.Wrap });
+            if (_playMenu)
+                body.Children.Add(new TextBlock { Text = $"In the game's main menu: Custom levels → {MiniNinjas.Launcher.CustomLevelsMenu.StudioPage}. They are in the game for this launch only: the launcher's next Launch takes them out.", FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
+            body.Children.Add(new TextBlock { Text = (_playMenu ? "Or, once in the game: " : "When the game is up: ") + "press C to open the console, then type", FontSize = 12.5, TextWrapping = TextWrapping.Wrap });
             foreach (var n in names)
                 body.Children.Add(new TextBlock { Text = "load " + n, FontFamily = new FontFamily("Consolas, monospace"), FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#F3A488"), Margin = new Thickness(12, 4, 0, 4) });
             body.Children.Add(WithTop(Lab("Build log"), 10));

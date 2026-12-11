@@ -282,6 +282,7 @@ internal static class MpClient
                     SendRaw($"{{\"t\":\"join\",\"name\":{Json.Quote(_name)}" + (Options.Brain ? ",\"brain\":true" : "") + "}");
                     nextJoin = now + 1000;
                 }
+                TryGoToLevel(now);
 
                 // drain whatever has arrived; the timeout is the loop's own pacing
                 while (_run)
@@ -371,8 +372,33 @@ internal static class MpClient
         Win32.Log($"mp: the session moved to level {_level} (from {from})");
         if (Options.Brain) { BrainFollowLevel(); return; }
         if (_level.Length == 0) return;
+        _goPending = false; _wentToLevel = true;      // this load is the one `go` was waiting for
         DevConsole.Log($"the server moved the session to '{_level}' -- loading it");
         DevConsole.Queue("load " + _level, "server level change");
+    }
+
+    static volatile bool _goPending, _wentToLevel;
+
+    /// <summary>
+    /// Started with <c>go</c> (the launcher's LAN button): load the session's level once, as soon as
+    /// we are joined and the main menu is really up.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOT BEFORE THE MENU: a copy started joined is still in its intro movies when the server answers,
+    /// and a level load then is a load from nowhere. The menu announces itself (MenuHook.FrontendAt);
+    /// three seconds after that the page is parsed. A copy already in a level is left alone.
+    /// The load is the console's own `load`, queued like a server level change.
+    /// </remarks>
+    static void TryGoToLevel(long now)
+    {
+        if (!_goPending || _level.Length == 0) return;      // no level yet: the level message loads it (FollowLevel)
+        long fe = MenuHook.FrontendAt;
+        if (fe == 0 || now - fe < 3000) return;
+        _goPending = false;
+        if (GameApi.Player() != IntPtr.Zero) { Win32.Log("mp: started to join and go, but a level is already up -- staying"); return; }
+        _wentToLevel = true;
+        Win32.Log($"mp: started from the launcher's LAN button -- going to the session's level '{_level}'");
+        DevConsole.Queue("load " + _level, "joined from the launcher");
     }
 
     static void Handle(string msg)
@@ -392,6 +418,7 @@ internal static class MpClient
                                (_level.Length > 0 ? $" — the session is on '{_level}'" : ""));
                 ApplyRules(Json.Str(msg, "rules"));
                 BrainFollowLevel();
+                if (Options.GoToLevel && !_wentToLevel && !Options.Brain) _goPending = true;
                 break;
 
             case "rules":
@@ -462,7 +489,7 @@ internal static class MpClient
                 break;
 
             case "sfol":
-                SamuraiOrders.FromAuthority(Json.Int(msg, "lvl", int.MinValue), Json.Int(msg, "pid", -1), Json.Doubles(msg, "s"));
+                SamuraiOrders.FromAuthority(Json.Int(msg, "lvl", int.MinValue), Json.Int(msg, "pid", -1), Json.Doubles(msg, "s"), Json.Num(msg, "ms"));
                 break;
 
             case "eown":
@@ -545,10 +572,12 @@ internal static class MpClient
     }
 
     /// <summary>
-    /// The samurai this copy is the authority for: "spos" v2 {lvl, s:[id, x, y, z, fx, fz, moveSet,
-    /// clipKey, frame, rate, ...]}. The server passes the accepted rows on to the others ("sfol").
+    /// The samurai this copy is the authority for: "spos" v2 {lvl, ms, s:[id, x, y, z, fx, fz, moveSet,
+    /// clipKey, walkSpeed, walkPhase, ...]} (fx, fz = row 0 of its root turn; walkPhase -1 = not walking;
+    /// the last two were the clip's frame and rate before 2026-12-09, which nothing read). The server passes the accepted rows on to the others ("sfol"), with
+    /// ms -- this copy's clock when it sampled them, so the others pace them by it.
     /// </summary>
-    public static void SendSamuraiPositions(int lvl, List<(uint Id, float X, float Y, float Z, float Fx, float Fz, int Ms, uint Key, float Frame, float Rate)> rows)
+    public static void SendSamuraiPositions(int lvl, List<(uint Id, float X, float Y, float Z, float Fx, float Fz, int Ms, uint Key, float Spd, float Ph)> rows, double sampleMs)
     {
         if (!InSession) return;
         // ⚠ 10 ROWS A PACKET (~90 bytes each): 24 would pass the 1200-byte datagram limit
@@ -556,14 +585,16 @@ internal static class MpClient
         {
             var sb = new StringBuilder(80 + 90 * 10);
             sb.Append("{\"t\":\"spos\",\"v\":2,\"pid\":").Append(_pid).Append(",\"key\":").Append(Json.Quote(_key))
-              .Append(",\"lvl\":").Append(lvl).Append(",\"s\":[");
+              .Append(",\"lvl\":").Append(lvl)
+              .Append(",\"ms\":").Append(Math.Round(sampleMs, 1).ToString(System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"s\":[");
             for (int i = at; i < Math.Min(rows.Count, at + 10); i++)
             {
                 if (i > at) sb.Append(',');
                 var r = rows[i];
                 sb.Append(r.Id).Append(',').Append(Json.F(r.X)).Append(',').Append(Json.F(r.Y)).Append(',').Append(Json.F(r.Z))
                   .Append(',').Append(Json.F(r.Fx)).Append(',').Append(Json.F(r.Fz)).Append(',').Append(r.Ms)
-                  .Append(',').Append(r.Key).Append(',').Append(Json.F(r.Frame)).Append(',').Append(Json.F(r.Rate));
+                  .Append(',').Append(r.Key).Append(',').Append(Json.F(r.Spd)).Append(',').Append(Json.F(r.Ph));
             }
             sb.Append("]}");
             SendRaw(sb.ToString());
@@ -590,8 +621,8 @@ internal static class MpClient
         }
     }
 
-    /// <summary>One squad's stripped data for the server's samurai brain: "elvl".</summary>
-    public static void SendSamuraiSquad(int lvl, uint squadId, List<double> members, List<double> route, int endIdle, int moveSet)
+    /// <summary>One squad's stripped data for the server's samurai brain: "elvl" ("g": 1 = its behaviour is the GAME's here).</summary>
+    public static void SendSamuraiSquad(int lvl, uint squadId, List<double> members, List<double> route, int endIdle, int moveSet, bool gameRuns = false)
     {
         if (!InSession) return;
         var c = System.Globalization.CultureInfo.InvariantCulture;
@@ -605,7 +636,9 @@ internal static class MpClient
         }
         sb.Append("],\"r\":[");
         for (int i = 0; i < route.Count; i++) { if (i > 0) sb.Append(','); sb.Append(route[i].ToString("0.#", c)); }
-        sb.Append("],\"p\":[").Append(endIdle).Append(',').Append(moveSet).Append("]}");
+        sb.Append("],\"p\":[").Append(endIdle).Append(',').Append(moveSet).Append(']');
+        if (gameRuns) sb.Append(",\"g\":1");
+        sb.Append('}');
         SendRaw(sb.ToString());
     }
 
@@ -776,6 +809,9 @@ internal static class MpClient
     /// like it keeps dropping. A <c>pos</c> with no <c>p</c> keeps the slot and tells the others
     /// exactly the truth: this player is in the session but is not anywhere yet.
     /// </remarks>
+    static bool _wasHidden;
+    static int _hidLogs;
+
     static void SendPos()
     {
         var sb = new StringBuilder(160);
@@ -783,6 +819,16 @@ internal static class MpClient
           .Append(",\"key\":").Append(Json.Quote(_key));
         // the GAME's level index, so the server's samurai brain knows who stands on which level
         sb.Append(",\"gl\":").Append(EnemyHp.LevelPublic);
+        // ⚠ HIDDEN (grass / camouflage / balance rope): the server never makes us a NEW target then
+        // (the author 2026-12-09). Sent EVERY time, 0 or 1 -- the server keeps the last value of each field.
+        bool hid = GameApi.Hidden();
+        sb.Append(",\"hid\":").Append(hid ? 1 : 0);
+        if (hid != _wasHidden)
+        {
+            _wasHidden = hid;
+            if (_hidLogs++ < 60) Win32.Log(hid ? "mp: our ninja is HIDDEN -- samurai that have not seen us will not pick us"
+                                               : "mp: our ninja is out of hiding");
+        }
         if (GameApi.WorldPos(out var x, out var y, out var z))
             sb.Append(",\"p\":[").Append(Json.F(x)).Append(',').Append(Json.F(y)).Append(',').Append(Json.F(z))
               .Append("],\"h\":").Append(Json.F(HeadingFrom(x, z)))

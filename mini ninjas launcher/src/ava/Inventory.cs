@@ -1,0 +1,723 @@
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Threading;
+using MiniNinjas.Launcher.Skins;
+using MiniNinjas.Mods;
+
+namespace MiniNinjas.Ava;
+
+/// <summary>
+/// The Inventory: pick a ninja, pick the ninja or their weapon, pick a skin.
+/// </summary>
+/// <remarks>
+/// As the author asked for it (2026-12-10): filtered "by first ninja then ninja weapon", pictures with the name
+/// under, showing the skin that is selected; and the skins as H1Z1 has them, except that ONE click shows a
+/// skin and a DOUBLE click keeps it.
+/// <para>
+/// ⚠ NOTHING IS REBUILT BY A CLICK ON A SKIN: the second click of a double click has to land on the same
+/// tile as the first. Clicks recolour what is there.
+/// </para>
+/// </remarks>
+internal sealed class Inventory
+{
+    static string _ninja = "hiro", _part = "hiro.body";
+    const string Aim = "crosshair";       // the crosshair is picked like one of their things (CrosshairPage)
+    static bool _aiming;
+    static readonly Dictionary<string, Bitmap> _pics = [];       // by what is in the picture, so a return visit is instant
+    static bool _loading, _failed;
+    static string _why = "";
+
+    readonly MainWindow _w;
+    readonly SkinInventory _inv;
+    SkinRow _shown;                     // the skin in the big picture
+    Scene? _scene;
+    float _turn;
+    bool _drawing, _again, _dragging;
+    Point _from;
+
+    readonly StackPanel _ninjas = new() { Orientation = Orientation.Horizontal, Spacing = 6 };
+    readonly StackPanel _things = new() { Orientation = Orientation.Horizontal, Spacing = 6 };
+    readonly WrapPanel _tiles = new();
+    readonly TextBlock _tilesTitle = new(), _tilesCount = new();
+    readonly Image _big = new() { Stretch = Stretch.Uniform };
+    readonly Border _stage = new();
+    readonly CrosshairPage _aimPage;
+    Control? _skinsView;
+    readonly TextBlock _name = new(), _by = new(), _state = new();
+    sealed class TileBox { public required Border Box, Tick; public required SkinRow Skin; public required Image Pic; public required TextBlock Label; }
+    readonly List<TileBox> _tileList = [];
+    int _job;
+
+    // presets (their suits and more in any colour)
+    readonly Button _add = Green("Add preset");
+    readonly Border _editor = new() { BorderBrush = Brush.Parse("#12FFFFFF"), BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(16, 10, 16, 11), IsVisible = false };
+    readonly ColourPicker _picker = new() { Width = 220, Height = 116 };
+    readonly TextBox _called = Field(190, 24), _code = Field(96, 7);
+    readonly TextBlock _colourOf = new() { Foreground = Text, FontSize = 12.5, FontWeight = FontWeight.SemiBold };
+    readonly StackPanel _colours = new() { Orientation = Orientation.Horizontal, Spacing = 6 };     // which one is being changed, for what has several
+    readonly CheckBox _hides = new() { Foreground = Text, FontSize = 12, MinHeight = 0, Margin = new Thickness(8, 0, 0, 0) };
+    readonly Button _own = LinkButton("Game's own");
+    int _which;
+    readonly Button _delete = LinkButton("");
+    readonly Button _keepIt = Green("Save preset");
+    readonly DispatcherTimer _saveName = new() { Interval = TimeSpan.FromMilliseconds(500) }, _unsure = new() { Interval = TimeSpan.FromSeconds(3) };
+    bool _typed;                        // the name in the box is not saved yet
+    bool _making, _makeAgain;
+
+    const int PickW = 62, PickH = 70;       // (Hiro's five things and the six ninjas side by side)
+
+    static readonly IBrush Plain = Brush.Parse("#12FFFFFF"), Lit = Brush.Parse("#B3FFFFFF"), Worn = Brush.Parse("#62B83C"),
+        Back = Brush.Parse("#33000000"), BackLit = Brush.Parse("#24FFFFFF"), Dim = Brush.Parse("#73FFFFFF"), Text = Brush.Parse("#E0FFFFFF");
+
+    Inventory(MainWindow w)
+    {
+        _w = w; _inv = w.Api.Wardrobe; _shown = _inv.Worn(_part);
+        _aimPage = new CrosshairPage(w, _inv.Crosshairs, Filters);
+    }
+
+    public static Control Build(MainWindow w)
+    {
+        SkinInventory inv;
+        try { inv = w.Api.Wardrobe; }
+        catch (Exception e) { return Panels.Card("INVENTORY", Panels.Empty("The skins could not be opened: " + e.Message)); }
+
+        if (inv.Models is null)
+        {
+            if (w.GamePath.Length == 0 || !Directory.Exists(Path.Combine(w.GamePath, "Scenes")))
+                return Panels.Card("INVENTORY", Panels.Empty("Set your game folder first (Settings). The ninjas in here come out of your game."));
+            if (_failed) return Panels.Card("INVENTORY", Panels.Empty("The ninjas could not be read from your game: " + _why));
+            if (!_loading)
+            {
+                _loading = true;
+                var game = w.GamePath;
+                _ = Task.Run(() =>
+                {
+                    try { inv.LoadModels(game); }
+                    catch (Exception e) { _failed = true; _why = e.Message; }
+                    Dispatcher.UIThread.Post(() => { _loading = false; w.SyncEnabledMods(); w.RefreshIf("INVENTORY"); });
+                });
+            }
+            return Panels.Card("INVENTORY", Panels.Empty("Reading the ninjas from your game…\nThis takes a few seconds the first time."));
+        }
+
+        var me = new Inventory(w);
+        var card = Panels.Card("INVENTORY", me.Layout(), Panels.Link("Open mods/", () => w.Api.open_mods_folder()));
+        // the mods folder may have changed since: look, and draw again only if it did
+        var before = Sig(inv);
+        _ = Task.Run(() =>
+        {
+            try { inv.Scan(); } catch { return; }
+            if (Sig(inv) != before) Dispatcher.UIThread.Post(() => w.RefreshIf("INVENTORY"));
+        });
+        return card;
+    }
+
+    static string Sig(SkinInventory inv) => string.Join("\n", NinjaParts.Parts.SelectMany(p => inv.For(p.Key).Select(s => s.Id + s.Name + s.Print).Append(inv.Worn(p.Key).Id)));
+
+    // ── the page ────────────────────────────────────────────────────────────────────────────
+    Control Layout()
+    {
+        var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14 };
+        filters.Children.Add(_ninjas);
+        filters.Children.Add(new Border { Width = 1, Background = Plain, Margin = new Thickness(0, 6) });
+        filters.Children.Add(_things);
+        var strip = new Border
+        {
+            BorderBrush = Plain, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(12, 10),
+            Child = new ScrollViewer { Content = filters, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto },
+        };
+
+        _tilesTitle.Foreground = Text; _tilesTitle.FontSize = 14; _tilesTitle.FontWeight = FontWeight.SemiBold;
+        _tilesCount.Foreground = Dim; _tilesCount.FontSize = 11.5; _tilesCount.Margin = new Thickness(8, 2, 0, 0);
+        _add.Click += (_, _) => Add();
+        ToolTip.SetTip(_add, "Make a new one in your own color");
+        // (as tall with the button as without it)
+        var head = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), MinHeight = 28, Margin = new Thickness(16, 9, 16, 5), Children = { _tilesTitle, _tilesCount, _add } };
+        _tilesTitle.VerticalAlignment = VerticalAlignment.Center; _tilesCount.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(_tilesCount, 1); Grid.SetColumn(_add, 2);
+        _tiles.Margin = new Thickness(12, 0, 4, 12);
+        var left = new DockPanel();
+        DockPanel.SetDock(head, Dock.Top);
+        left.Children.Add(head);
+        _editor.Child = Editor();
+        DockPanel.SetDock(_editor, Dock.Bottom);
+        left.Children.Add(_editor);
+        left.Children.Add(Panels.Scroll(_tiles));
+
+        // the skin being looked at, big
+        _name.Foreground = Brushes.White; _name.FontSize = 16; _name.FontWeight = FontWeight.Bold; _name.TextTrimming = TextTrimming.CharacterEllipsis; _name.TextAlignment = TextAlignment.Center;
+        _by.Foreground = Dim; _by.FontSize = 11.5; _by.TextAlignment = TextAlignment.Center; _by.TextTrimming = TextTrimming.CharacterEllipsis;
+        _state.FontSize = 12; _state.TextAlignment = TextAlignment.Center; _state.Margin = new Thickness(0, 5, 0, 0); _state.TextWrapping = TextWrapping.Wrap;
+        var words = new StackPanel { Margin = new Thickness(12, 8, 12, 12), Children = { _name, _by, _state } };
+        _stage.Background = new RadialGradientBrush
+        {
+            Center = new RelativePoint(0.5, 0.45, RelativeUnit.Relative), GradientOrigin = new RelativePoint(0.5, 0.45, RelativeUnit.Relative),
+            RadiusX = new RelativeScalar(0.75, RelativeUnit.Relative), RadiusY = new RelativeScalar(0.62, RelativeUnit.Relative),
+            GradientStops = { new GradientStop(Color.Parse("#40FFFFFF"), 0), new GradientStop(Color.Parse("#12FFFFFF"), 0.55), new GradientStop(Color.Parse("#00FFFFFF"), 1) },
+        };
+        _stage.Child = _big;
+        _stage.ClipToBounds = true;
+        _stage.Cursor = new Cursor(StandardCursorType.SizeWestEast);
+        ToolTip.SetTip(_stage, "Drag to turn it around");
+        ToolTip.SetShowDelay(_stage, 900);
+        Turning();
+        var right = new DockPanel();
+        var sides = Sides();
+        DockPanel.SetDock(sides, Dock.Top);
+        right.Children.Add(sides);
+        DockPanel.SetDock(words, Dock.Bottom);
+        right.Children.Add(words);
+        right.Children.Add(_stage);
+
+        var main = new Grid { ColumnDefinitions = new ColumnDefinitions("*,290") };
+        main.Children.Add(left);
+        var rightBox = new Border { BorderBrush = Plain, BorderThickness = new Thickness(1, 0, 0, 0), Background = Brush.Parse("#1F000000"), Child = right };
+        Grid.SetColumn(rightBox, 1);
+        main.Children.Add(rightBox);
+
+        var body = new DockPanel();
+        DockPanel.SetDock(strip, Dock.Top);
+        body.Children.Add(strip);
+        _skinsView = main;
+        body.Children.Add(new Panel { Children = { main, _aimPage.View } });
+
+        Filters();
+        if (_aiming) _aimPage.Show(_ninja); else Tiles();
+        main.IsVisible = !_aiming; _aimPage.View.IsVisible = _aiming;
+        return body;
+    }
+
+    /// <summary>
+    /// Singleplayer | Multiplayer: two sets of skins to change between. The one that is on is the one shown here
+    /// and the one the game starts in.
+    /// </summary>
+    Control Sides()
+    {
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*") };
+        foreach (bool multi in new[] { false, true })
+        {
+            bool on = _inv.Multiplayer == multi;
+            var half = new Border
+            {
+                Background = on ? BackLit : Brushes.Transparent, BorderBrush = on ? Lit : Brushes.Transparent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(0, 6), Cursor = new Cursor(StandardCursorType.Hand),
+                Child = new TextBlock { Text = multi ? "Multiplayer" : "Singleplayer", Foreground = on ? Brushes.White : Dim, FontSize = 12, FontWeight = on ? FontWeight.Bold : FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center },
+            };
+            half.PointerEntered += (_, _) => { if (!on) half.Background = Plain; };
+            half.PointerExited += (_, _) => { if (!on) half.Background = Brushes.Transparent; };
+            half.PointerPressed += (_, e) => { if (!on && e.GetCurrentPoint(half).Properties.IsLeftButtonPressed) ChangeTo(multi); };
+            ToolTip.SetTip(half, $"The skins you wear in {(multi ? "multiplayer" : "singleplayer")}");
+            ToolTip.SetShowDelay(half, 900);
+            Grid.SetColumn(half, multi ? 1 : 0);
+            row.Children.Add(half);
+        }
+        return new Border { Background = Back, BorderBrush = Plain, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(2), Margin = new Thickness(12, 10, 12, 4), Child = row };
+    }
+
+    void ChangeTo(bool multiplayer)
+    {
+        try { _inv.Use(multiplayer); }
+        catch (Exception e) { _w.SetStatus("The skins could not be changed over: " + e.Message); return; }
+        _w.SyncEnabledMods();
+        _w.SetStatus(multiplayer ? "Your multiplayer skins are on. Launch starts the game in them." : "Your singleplayer skins are on. Launch starts the game in them.");
+        _w.RefreshIf("INVENTORY");
+    }
+
+    /// <summary>A picture with a name under it, to pick from.</summary>
+    static Border Pick(string name, Image pic, bool on, double w, double h, Action click)
+    {
+        pic.Width = w; pic.Height = h; pic.Stretch = Stretch.Uniform;
+        var b = new Border
+        {
+            Background = on ? BackLit : Back, BorderBrush = on ? Lit : Plain, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(4, 4, 4, 5), Cursor = new Cursor(StandardCursorType.Hand),
+            Child = new StackPanel { Children = { pic, new TextBlock { Text = name, Foreground = on ? Brushes.White : Text, FontSize = 11.5, FontWeight = on ? FontWeight.Bold : FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center } } },
+        };
+        b.PointerEntered += (_, _) => { if (!on) b.Background = Brush.Parse("#1AFFFFFF"); };
+        b.PointerExited += (_, _) => { if (!on) b.Background = Back; };
+        b.PointerPressed += (_, e) => { if (e.GetCurrentPoint(b).Properties.IsLeftButtonPressed) click(); };
+        return b;
+    }
+
+    /// <summary>The two filters: the ninjas, then what the picked one has. Every picture is in the skin that is selected.</summary>
+    void Filters()
+    {
+        _ninjas.Children.Clear(); _things.Children.Clear();
+        foreach (var n in NinjaParts.All)
+        {
+            var pic = new Image();
+            var body = n.Parts[0];
+            _ = Fill(pic, body.Key, _inv.Worn(body.Key), PickW, PickH);
+            // (from the crosshair, to the next one's crosshair)
+            _ninjas.Children.Add(Pick(n.Name, pic, n.Key == _ninja, PickW, PickH, () => Go(n.Key, _aiming ? Aim : n.Parts[0].Key)));
+        }
+        var mine = NinjaParts.Ninja(_ninja)!;
+        // the weapon first, then the outfit and whatever else they carry
+        foreach (var p in mine.Parts.OrderBy(p => p.Kind switch { "weapon" => 0, "ninja" => 1, _ => 2 }))
+        {
+            var pic = new Image();
+            _ = Fill(pic, p.Key, _inv.Worn(p.Key), PickW, PickH);
+            _things.Children.Add(Pick(p.Kind == "ninja" ? "Outfit" : p.Label, pic, p.Key == _part && !_aiming, PickW, PickH, () => Go(_ninja, p.Key)));
+        }
+        // and the crosshair they aim with
+        var aim = new Image();
+        _things.Children.Add(Pick("Crosshair", aim, _aiming, PickW, PickH, () => Go(_ninja, Aim)));
+        CrosshairPage.Picture(aim, _inv.Crosshairs.Used(_ninja), PickW);
+        ToolTip.SetTip(_things.Children[^1], _inv.Crosshairs.Own(_ninja) ? "Their own crosshair" : "The global crosshair");
+        ToolTip.SetShowDelay(_things.Children[^1], 900);
+    }
+
+    void Go(string ninja, string part)
+    {
+        bool aim = part == Aim;
+        if (aim ? _aiming && ninja == _ninja : !_aiming && part == _part) return;
+        SaveName();
+        _ninja = ninja; _turn = 0;
+        _aiming = aim;
+        if (!aim)
+        {
+            _part = part;
+            _shown = _inv.Worn(part);
+            _editor.IsVisible = false;          // (so that Show fills it in)
+        }
+        Filters();
+        if (aim) _aimPage.Show(ninja); else Tiles();
+        if (_skinsView is not null) _skinsView.IsVisible = !aim;
+        _aimPage.View.IsVisible = aim;
+    }
+
+    // ── the skins ───────────────────────────────────────────────────────────────────────────
+    void Tiles()
+    {
+        var part = NinjaParts.Part(_part)!;
+        var ninja = NinjaParts.NinjaOf(_part);
+        var skins = _inv.For(_part);
+        int job = ++_job;
+        _tilesTitle.Text = part.Kind == "ninja" ? ninja.Name : $"{ninja.Name}'s {part.Label.ToLowerInvariant()}";
+        _tilesCount.Text = part.Slots.Length == 0 ? "" : skins.Count == 1 ? "no skins yet" : $"{skins.Count - 1} skin{(skins.Count == 2 ? "" : "s")}";
+        _add.IsVisible = Presets.Can(_part);
+        _tiles.Children.Clear(); _tileList.Clear();
+
+        if (part.Slots.Length == 0)
+            _tiles.Children.Add(new TextBlock { Text = "Tora's claws are part of the outfit, so they change with it.", Foreground = Dim, FontSize = 12.5, Margin = new Thickness(6, 4), TextWrapping = TextWrapping.Wrap });
+        else
+        {
+            foreach (var s in skins) _tiles.Children.Add(Tile(s));
+            if (skins.Count == 1)
+                _tiles.Children.Add(new TextBlock { Text = $"Add a mod with a skin for {(part.Kind == "ninja" ? ninja.Name : "this")} and it shows up here.", Foreground = Dim, FontSize = 12, Margin = new Thickness(14, 60, 0, 0), MaxWidth = 220, TextWrapping = TextWrapping.Wrap });
+        }
+        Mark();
+        Show(_inv.Get(_shown.Id) ?? _inv.Worn(_part));
+
+        // one after another, so the first ones are there quickly
+        var todo = _tileList.ToList();
+        _ = Task.Run(async () =>
+        {
+            foreach (var t in todo)
+            {
+                if (job != _job) return;
+                await Dispatcher.UIThread.InvokeAsync(() => Fill(t.Pic, t.Skin.Part, t.Skin, 112, 104));
+            }
+        });
+    }
+
+    Border Tile(SkinRow s)
+    {
+        var pic = new Image { Width = 112, Height = 104, Stretch = Stretch.Uniform };
+        var tick = new Border
+        {
+            Background = Worn, CornerRadius = new CornerRadius(9), Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+            Child = new TextBlock { Text = "✓", Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+        };
+        var label = new TextBlock { Text = s.Name, Foreground = Text, FontSize = 12, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(2, 2, 2, 1) };
+        var box = new Border
+        {
+            Width = 124, Margin = new Thickness(0, 0, 8, 8), CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(2), Background = Back, BorderBrush = Plain,
+            Padding = new Thickness(4), Cursor = new Cursor(StandardCursorType.Hand),
+            Child = new StackPanel { Children =
+            {
+                new Panel { Children = { pic, tick } },
+                label,
+            } },
+        };
+        ToolTip.SetTip(box, s.How == "game" ? "The game's own look" : s.Custom ? $"Pick your own color for {Presets.Of(s.Part)?.What}" : s.Preset ? "Your preset. Right-click it to delete it." : s.Borrowed ? $"{s.Name}, from the game" : $"{s.Name}{(s.Author.Length > 0 ? " by " + s.Author : "")}\n{s.File}");
+        ToolTip.SetShowDelay(box, 900);
+        // ⚠ the tile says which skin: a preset's name and colour change while it is here
+        var tile = new TileBox { Box = box, Tick = tick, Skin = s, Pic = pic, Label = label };
+        if (s.Preset && !s.Custom)
+        {
+            var menu = new MenuFlyout { Placement = PlacementMode.Pointer };
+            menu.Items.Add(Panels.Item("Delete", () => Delete(tile.Skin)));
+            box.ContextFlyout = menu;
+        }
+        box.PointerPressed += (_, e) =>
+        {
+            if (!e.GetCurrentPoint(box).Properties.IsLeftButtonPressed) return;
+            // one click shows it, two keep it
+            if (e.ClickCount >= 2) Keep(tile.Skin); else Show(tile.Skin);
+        };
+        _tileList.Add(tile);
+        return box;
+    }
+
+    /// <summary>Colour the tiles: green with a tick is the one that is kept, white is the one being looked at.</summary>
+    void Mark()
+    {
+        var worn = _inv.Worn(_part).Id;
+        foreach (var t in _tileList)
+        {
+            t.Tick.IsVisible = t.Skin.Id == worn;
+            t.Box.BorderBrush = t.Skin.Id == _shown.Id && t.Skin.Id != worn ? Lit : t.Skin.Id == worn ? Worn : Plain;
+            t.Box.Background = t.Skin.Id == _shown.Id ? BackLit : Back;
+        }
+        bool on = _shown.Id == worn;
+        var part = NinjaParts.Part(_part)!;
+        _name.Text = part.Slots.Length == 0 ? part.Label : _shown.Name;
+        _by.Text = _shown.Author.Length > 0 ? "by " + _shown.Author : _shown.How == "game" ? "the game's own" : _shown.Custom ? "your own color" : _shown.Preset ? "your preset" : _shown.Borrowed ? "from the game" : "";
+        _state.Text = part.Slots.Length == 0 ? "" : on ? "✓ Selected" : "Double-click it to select it";
+        _state.Foreground = on ? Brush.Parse("#8BD968") : Brush.Parse("#A6FFFFFF");
+    }
+
+    void Show(SkinRow s)
+    {
+        SaveName();
+        bool same = _editor.IsVisible && _shown.Id == s.Id;
+        _shown = s;
+        Mark();
+        if (s.Preset && !same) Edit(s);
+        _editor.IsVisible = s.Preset;
+        Redraw();
+    }
+
+    /// <summary>Make the big picture of the skin that is shown, off the window's thread; if that changes meanwhile, again.</summary>
+    void Redraw()
+    {
+        if (_making) { _makeAgain = true; return; }
+        _making = true;
+        var (part, s) = (_part, _shown);
+        _ = Task.Run(() =>
+        {
+            Scene? scene = null;
+            try { scene = _inv.Show(part, s); } catch { }
+            Dispatcher.UIThread.Post(() =>
+            {
+                _making = false;
+                if (_shown.Id == s.Id && _part == part) { _scene = scene; Draw(); }
+                if (_makeAgain) { _makeAgain = false; Redraw(); }
+            });
+        });
+    }
+
+    void Keep(SkinRow s)
+    {
+        SaveName();
+        s = _inv.Get(s.Id) ?? s;
+        try { _inv.Wear(s.Id); }
+        catch (Exception e) { _w.SetStatus("That skin could not be selected: " + e.Message); return; }
+        _w.SyncEnabledMods();
+        _shown = s;
+        Mark();
+        Filters();               // the pictures up there wear it now
+        var part = NinjaParts.Part(_part)!;
+        var what = part.Kind == "ninja" ? NinjaParts.NinjaOf(_part).Name : $"{NinjaParts.NinjaOf(_part).Name}'s {part.Label.ToLowerInvariant()}";
+        _w.SetStatus(s.How == "game" ? $"{what}: back to the game's own look." : $"{what}: {s.Name}. Press Launch to see it in the game.");
+    }
+
+    // ── presets ─────────────────────────────────────────────────────────────────────────────
+
+    internal static TextBox Field(double width, int longest)
+    {
+        var t = new TextBox { Width = width, FontSize = 12.5, MaxLength = longest, Padding = new Thickness(8, 5), MinHeight = 0, CornerRadius = new CornerRadius(5), VerticalContentAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left, Background = Brush.Parse("#0FFFFFFF"), Foreground = Text, BorderBrush = Brush.Parse("#26FFFFFF"), BorderThickness = new Thickness(1) };
+        foreach (var k in new[] { "TextControlBackgroundFocused", "TextControlBackgroundPointerOver" }) t.Resources[k] = Brush.Parse("#1AFFFFFF");
+        foreach (var k in new[] { "TextControlForegroundFocused", "TextControlForegroundPointerOver" }) t.Resources[k] = Brushes.White;
+        t.Resources["TextControlBorderBrushFocused"] = Brush.Parse("#8BD968");
+        return t;
+    }
+
+    static Button LinkButton(string text) => new() { Content = text, FontSize = 12, Padding = new Thickness(0, 2), MinHeight = 0, Background = Brushes.Transparent, Foreground = Dim, BorderThickness = new Thickness(0), Cursor = new Cursor(StandardCursorType.Hand), VerticalAlignment = VerticalAlignment.Center };
+
+    internal static Button Green(string text)
+    {
+        var b = new Button { Content = text, FontSize = 12.5, FontWeight = FontWeight.SemiBold, Padding = new Thickness(12, 5), CornerRadius = new CornerRadius(5), MinHeight = 0, Background = Brush.Parse("#276B0D"), Foreground = Brushes.White, BorderThickness = new Thickness(0), Cursor = new Cursor(StandardCursorType.Hand) };
+        foreach (var k in new[] { "ButtonBackgroundPointerOver", "ButtonBackgroundPressed" }) b.Resources[k] = Brush.Parse("#338A12");
+        foreach (var k in new[] { "ButtonForegroundPointerOver", "ButtonForegroundPressed" }) b.Resources[k] = Brushes.White;
+        return b;
+    }
+
+    /// <summary>The preset that is shown: its colour and its name, to change.</summary>
+    Control Editor()
+    {
+        ToolTip.SetTip(_code, "The color's code, if you know it");
+        _picker.Picked += (c, done) => Try($"#{c.R:X2}{c.G:X2}{c.B:X2}", done);
+        // ⚠ a box says it changed a moment after it did, also when it was filled in from here
+        _code.TextChanged += (_, _) =>
+        {
+            var t = "#" + (_code.Text ?? "").Trim().TrimStart('#').ToUpperInvariant();
+            if (_shown.Preset && t != Seen(_which) && t.Length == 7 && t[1..].All(Uri.IsHexDigit)) Try(t, true);
+        };
+        _called.TextChanged += (_, _) =>
+        {
+            var t = (_called.Text ?? "").Trim();
+            if (!_shown.Preset || (t == _shown.Name && !_typed)) return;
+            _typed = true;
+            _saveName.Stop(); _saveName.Start();
+            if (t.Length > 0 && _tileList.FirstOrDefault(x => x.Skin.Id == _shown.Id) is { } tile) _name.Text = tile.Label.Text = t;
+        };
+        _saveName.Tick += (_, _) => SaveName();
+        // (a name that was emptied is the one it had)
+        void Done() { SaveName(); if (_shown.Preset) _called.Text = _shown.Name; }
+        _called.LostFocus += (_, _) => Done();
+        _called.KeyDown += (_, e) => { if (e.Key == Key.Enter) { Done(); e.Handled = true; } };
+        _editor.DetachedFromVisualTree += (_, _) => { SaveName(); _unsure.Stop(); };
+
+        foreach (var k in new[] { "ButtonBackgroundPointerOver", "ButtonBackgroundPressed" }) _delete.Resources[k] = Brushes.Transparent;
+        foreach (var k in new[] { "ButtonForegroundPointerOver", "ButtonForegroundPressed" }) _delete.Resources[k] = Brush.Parse("#FF8A80");
+        _delete.Click += (_, _) => { if (_unsure.IsEnabled) Delete(_shown); else { _unsure.Start(); _delete.Content = "Click again to delete it"; _delete.Foreground = Brush.Parse("#FF8A80"); } };
+        _unsure.Tick += (_, _) => Sure();
+        Sure();
+
+        foreach (var k in new[] { "ButtonBackgroundPointerOver", "ButtonBackgroundPressed" }) _own.Resources[k] = Brushes.Transparent;
+        foreach (var k in new[] { "ButtonForegroundPointerOver", "ButtonForegroundPressed" }) _own.Resources[k] = Brushes.White;
+        ToolTip.SetTip(_own, "The color it has in the game");
+        _own.Click += (_, _) => { Set(_which, "", true); Colour(); };
+        // ⚠ Click, not "it changed": that also comes when it is set from here
+        _hides.Click += (_, _) =>
+        {
+            int i = Array.FindIndex(Kind.Colours, c => c.Hides);
+            if (i < 0) return;
+            var bare = Presets.Bare(Presets.Read(Kind, _shown.Print)[i]);
+            Set(i, _hides.IsChecked == true ? bare : "-" + bare, true);
+            Colour();
+        };
+
+        _keepIt.Click += (_, _) => Add();
+
+        static TextBlock Word(string text) => new() { Text = text, Foreground = Text, FontSize = 12.5, FontWeight = FontWeight.SemiBold };
+        var side = new StackPanel { Margin = new Thickness(20, 0, 0, 0), Spacing = 5, Children = { Word("Name"), _called, new Panel { Children = { _colourOf, _colours } }, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { _code, _own, _keepIt, _delete } } } };
+        ((Control)side.Children[2]).Margin = new Thickness(0, 4, 0, 0);
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), Children = { _picker, side } };
+        _picker.VerticalAlignment = VerticalAlignment.Top;
+        Grid.SetColumn(side, 1);
+        return grid;
+    }
+
+    void Sure() { _unsure.Stop(); _delete.Content = "Delete preset"; _delete.Foreground = Dim; }
+
+    /// <summary>Put a preset in the panel.</summary>
+    void Edit(SkinRow s)
+    {
+        Sure();
+        _which = 0;
+        _called.Text = s.Name;
+        Colour();
+        // (the one to try colours on has no name; it can be saved, and it cannot be deleted)
+        var side = (StackPanel)_called.Parent!;
+        side.Children[0].IsVisible = _called.IsVisible = _delete.IsVisible = !s.Custom;
+        _keepIt.IsVisible = s.Custom;
+    }
+
+    /// <summary>What the preset that is shown is of.</summary>
+    PresetKind Kind => Presets.Of(_shown.Part)!;
+
+    /// <summary>The colour one of its things has now, whether somebody picked it or it is the game's own.</summary>
+    string Seen(int which) => Presets.Bare(Presets.Read(Kind, _shown.Print)[which]) is { Length: > 0 } c ? c : Kind.Colours[which].Own;
+
+    /// <summary>Put the colour that is being changed in the panel.</summary>
+    void Colour()
+    {
+        var c = Seen(_which);
+        _picker.Colour = Color.Parse(c);
+        _code.Text = c;
+        Swatches();
+    }
+
+    /// <summary>The colours there are to change: one is a word, several are to pick from.</summary>
+    void Swatches()
+    {
+        var all = Presets.Read(Kind, _shown.Print);
+        bool several = all.Length > 1;
+        _colourOf.Text = Kind.Colours[0].Name + " color";
+        _colourOf.IsVisible = !several; _colours.IsVisible = several;
+        _own.IsVisible = several && Presets.Bare(all[_which]).Length > 0;
+        _colours.Children.Clear();
+        if (!several) return;
+        for (int i = 0; i < all.Length; i++)
+        {
+            int at = i;
+            bool on = i == _which, hidden = Presets.Hidden(all[i]);
+            var box = new Border
+            {
+                Background = on ? BackLit : Back, BorderBrush = on ? Lit : Plain, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Padding = new Thickness(7, 4, 9, 4),
+                Cursor = new Cursor(StandardCursorType.Hand), Opacity = hidden ? 0.5 : 1,
+                Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children =
+                {
+                    new Border { Width = 12, Height = 12, CornerRadius = new CornerRadius(3), Background = Brush.Parse(Seen(i)), BorderBrush = Brush.Parse("#40FFFFFF"), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = Kind.Colours[i].Name, Foreground = on ? Brushes.White : Text, FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center },
+                } },
+            };
+            box.PointerPressed += (_, e) => { if (e.GetCurrentPoint(box).Properties.IsLeftButtonPressed) { _which = at; Colour(); } };
+            _colours.Children.Add(box);
+        }
+        if (Array.FindIndex(Kind.Colours, c => c.Hides) is var h && h < 0) return;
+        _hides.Content = "Show " + Kind.Colours[h].Name.ToLowerInvariant();
+        _hides.IsChecked = !Presets.Hidden(all[h]);
+        _colours.Children.Add(_hides);
+    }
+
+    /// <summary>Another preset (in the colour that was just tried, if one was), with its name ready to be typed over.</summary>
+    void Add()
+    {
+        SaveName();
+        try { _shown = _inv.AddPreset(_part, _shown.Custom ? _shown.Print : null); }
+        catch (Exception e) { _w.SetStatus("The preset could not be made: " + e.Message); return; }
+        _editor.IsVisible = false;          // (so that Show fills it in)
+        Tiles();
+        _w.SetStatus($"{_shown.Name} added. Pick its color, then double-click it to wear it.");
+        Dispatcher.UIThread.Post(() =>
+        {
+            _tileList.FirstOrDefault(t => t.Skin.Id == _shown.Id)?.Box.BringIntoView();
+            _called.Focus(); _called.SelectAll();
+        }, DispatcherPriority.Background);
+    }
+
+    void Delete(SkinRow gone)
+    {
+        if (gone.Id == _shown.Id) { _saveName.Stop(); _typed = false; } else SaveName();
+        Sure();
+        bool worn = _inv.Worn(_part).Id == gone.Id;
+        try { _inv.DeletePreset(gone.Id); }
+        catch (Exception e) { _w.SetStatus("The preset could not be deleted: " + e.Message); return; }
+        if (gone.Id == _shown.Id) _shown = _inv.Worn(_part);
+        Tiles();
+        if (worn) Filters();
+        _w.SetStatus($"{gone.Name} deleted.");
+    }
+
+    void SaveName()
+    {
+        _saveName.Stop();
+        if (!_typed) return;
+        _typed = false;
+        if ((_called.Text ?? "").Trim() is { Length: > 0 } name && name != _shown.Name) Change(name, null);
+        else Named();
+    }
+
+    /// <summary>Show it in another colour; once the mouse has let go, that is its colour.</summary>
+    void Try(string colour, bool done)
+    {
+        if (!_shown.Preset) return;
+        Set(_which, colour, done);
+        if (!string.Equals(_code.Text, colour, StringComparison.OrdinalIgnoreCase)) _code.Text = colour;
+        if (!string.Equals($"#{_picker.Colour.R:X2}{_picker.Colour.G:X2}{_picker.Colour.B:X2}", colour, StringComparison.OrdinalIgnoreCase)) _picker.Colour = Color.Parse(colour);
+        Swatches();
+    }
+
+    /// <summary>One of its colours is another now (see <see cref="Presets.Read"/>); for good, or only while the mouse is down.</summary>
+    void Set(int which, string colour, bool done)
+    {
+        var all = Presets.Read(Kind, _shown.Print);
+        all[which] = colour;
+        var to = Presets.Write(all);
+        bool other = to != _shown.Print;
+        _shown = _shown with { Print = to };
+        if (other) Redraw();
+        if (done) Change(null, to);
+    }
+
+    /// <summary>Keep a preset's new name or colour, and show it wherever it can be seen.</summary>
+    void Change(string? name, string? colour)
+    {
+        SkinRow? now;
+        try { now = _inv.ChangePreset(_shown.Id, name, colour); }
+        catch (Exception e) { _w.SetStatus("The preset could not be saved: " + e.Message); return; }
+        if (now is null) return;
+        // (its name may still be being typed, and its colour still being picked)
+        _shown = _shown with { Name = now.Name };
+        if (colour is not null) _shown = now;
+        Named();
+        if (_tileList.FirstOrDefault(t => t.Skin.Id == now.Id) is { } tile)
+        {
+            tile.Skin = now;
+            if (colour is not null) _ = Fill(tile.Pic, now.Part, now, 112, 104);
+        }
+        if (colour is null || _inv.Worn(now.Part).Id != now.Id) return;
+        Filters();               // it is on: the picture up there changes too
+        _w.SetStatus($"{now.Name} changed. Press Launch to see it in the game.");
+    }
+
+    void Named()
+    {
+        if (_tileList.FirstOrDefault(t => t.Skin.Id == _shown.Id) is { } tile) tile.Label.Text = _shown.Name;
+        Mark();
+    }
+
+    // ── the big picture ─────────────────────────────────────────────────────────────────────
+    void Turning()
+    {
+        _stage.PointerPressed += (_, e) => { _dragging = true; _from = e.GetPosition(_stage); e.Pointer.Capture(_stage); };
+        _stage.PointerMoved += (_, e) =>
+        {
+            if (!_dragging) return;
+            var now = e.GetPosition(_stage);
+            _turn += (float)(now.X - _from.X) * 0.013f;
+            _from = now;
+            Draw();
+        };
+        _stage.PointerReleased += (_, e) => { _dragging = false; e.Pointer.Capture(null); Draw(); };
+        _stage.PointerCaptureLost += (_, _) => _dragging = false;
+        _stage.SizeChanged += (_, _) => Draw();
+    }
+
+    /// <summary>Draw the big picture, off the window's thread; a turn that comes meanwhile is drawn right after.</summary>
+    void Draw()
+    {
+        if (_scene is not { } scene) { _big.Source = null; return; }
+        double scale = TopLevel.GetTopLevel(_stage)?.RenderScaling ?? 1;
+        int w = (int)(_stage.Bounds.Width * scale), h = (int)(_stage.Bounds.Height * scale);
+        if (w < 20 || h < 20) return;
+        if (_drawing) { _again = true; return; }
+        _drawing = true;
+        float turn = _turn; int ss = _dragging ? 1 : 2;
+        _ = Task.Run(() =>
+        {
+            Rgba? img = null;
+            try { img = scene.Draw(w, h, turn, ss); } catch { }
+            Dispatcher.UIThread.Post(() =>
+            {
+                _drawing = false;
+                if (img is not null && ReferenceEquals(scene, _scene)) _big.Source = ToBitmap(img);
+                if (_again || !ReferenceEquals(scene, _scene)) { _again = false; Draw(); }
+            });
+        });
+    }
+
+    /// <summary>Put a skin's picture in an image, drawn in the background the first time.</summary>
+    async Task Fill(Image into, string part, SkinRow skin, int w, int h)
+    {
+        double scale = Math.Max(1, _w.RenderScaling);
+        // a ninja's picture has everything else they wear in it too
+        var key = $"{skin.Id}:{skin.Added.Ticks}:{w}x{h}@{scale}" + (skin.Preset ? skin.Print : "");
+        if (NinjaParts.Part(part)!.Kind == "ninja" || NinjaParts.Part(part)!.Slots.Length == 0)
+            key += string.Join(",", NinjaParts.NinjaOf(part).Parts.Where(p => p.Key != part).Select(p => _inv.Worn(p.Key)).Select(w => w.Preset ? w.Id + w.Print : w.Id));
+        if (_pics.TryGetValue(key, out var had)) { into.Source = had; return; }
+        var img = await Task.Run(() => { try { return _inv.Show(part, skin)?.Draw((int)(w * scale), (int)(h * scale), 0, 3); } catch { return null; } });
+        if (img is null) return;
+        if (_pics.Count > 200) _pics.Clear();
+        into.Source = _pics[key] = ToBitmap(img);
+    }
+
+    static Bitmap ToBitmap(Rgba img)
+    {
+        var b = new WriteableBitmap(new PixelSize(img.Width, img.Height), new Vector(96, 96), PixelFormat.Rgba8888, AlphaFormat.Unpremul);
+        using var f = b.Lock();
+        for (int y = 0; y < img.Height; y++) Marshal.Copy(img.Pixels, y * img.Width * 4, f.Address + y * f.RowBytes, img.Width * 4);
+        return b;
+    }
+}

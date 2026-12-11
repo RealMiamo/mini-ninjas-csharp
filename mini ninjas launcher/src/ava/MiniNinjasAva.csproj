@@ -19,6 +19,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Mini Ninjas Magic Mod Launcher</AssemblyName>
     <RootNamespace>MiniNinjas.Ava</RootNamespace>
+    <Version>2.5.0</Version>
+    <Product>Mini Ninjas Magic Mod Launcher</Product>
+    <AssemblyTitle>Mini Ninjas Magic Mod Launcher</AssemblyTitle>
+    <Company>Mini Ninjas Magic Mod Launcher</Company>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- the logo ON THE EXE (Explorer, the taskbar, a desktop shortcut); the Edge build had it, this one did not -->
     <ApplicationIcon>../../logo/logo.ico</ApplicationIcon>

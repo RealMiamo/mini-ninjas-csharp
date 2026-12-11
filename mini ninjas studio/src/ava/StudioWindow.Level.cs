@@ -22,7 +22,7 @@ namespace MiniNinjas.Studio.Ava;
 /// <para>NOT YET (the Python studio has them, its backend is Python): terrain, water, grass,
 /// triggers, enemies and pickups, and EXPORTING the level as a mod the launcher installs.</para>
 /// Keys (the Python editor's): hold M2 to look, WASD fly, Q/E down/up, Shift faster, wheel to dolly,
-/// F frame the scene; left-click selects, drag moves; R / Shift+R turn 15°, Del deletes, Ctrl+D
+/// F frame the scene; left-click selects, drag moves; R the rotate tool, Shift+R turns 15°, Del or Backspace deletes, Ctrl+D
 /// duplicates, Ctrl+Z / Ctrl+Y undo / redo, Ctrl+S saves, Esc stops placing.
 /// </remarks>
 public partial class StudioWindow
@@ -131,7 +131,7 @@ public partial class StudioWindow
             {
                 FontSize = 11, Foreground = Brush.Parse("#9C8C74"), Margin = new Thickness(6, 2), LineHeight = 17,
                 Text = "M2 hold to look · WASD fly, Q/E down/up, Shift faster · wheel to dolly · Alt+drag orbit · F frame scene\n"
-                     + "click selects · hold left + drag a box for several (Shift adds) · ⛰🖌🛤💧🌿🚩 ground tools in the bar · drag an arrow to move · ⟳ ring turns · R / Shift+R · Del · Ctrl+D · Ctrl+Z/Y",
+                     + "click selects · hold left + drag a box for several (Shift adds) · ⛰🖌🛤💧🌿🚩 ground tools in the bar · drag an arrow to move · R rotate tool (drag a ring) · Shift+R turns 15° · Del or Backspace · Ctrl+D · Ctrl+Z/Y",
             },
         };
         help.Classes.Add("float");
@@ -548,9 +548,15 @@ public partial class StudioWindow
                 else { _multi.Clear(); _selWhole = null; Select(null); RefreshTree(); }
                 break;
             case Key.Delete when _tool is "path" or "water" or "zone": RemovePoint(); break;
-            case Key.Delete: DeleteSelection(); break;
             case Key.Back or Key.Enter when _tool is "path" or "water" or "zone": RemovePoint(); break;
-            case Key.R when !ctrl: Turn(shift ? -15 : 15); break;
+            // Backspace deletes the selection too (the author 2026-12-08), as on a laptop that has no Delete key
+            case Key.Delete or Key.Back: DeleteSelection(); break;
+            // R picks the rotate tool (again: back to move); Shift+R turns the selection 15° (the author 2026-12-08)
+            case Key.R when !ctrl && shift: Turn(15); break;
+            case Key.R when !ctrl:
+                if (_tool != "select") SetTool("select");
+                SetTurnTool(!_gizmoRing);
+                break;
             case Key.F when !ctrl: FrameScene(); break;
             case Key.D when ctrl: Duplicate(); break;
             case Key.Z when ctrl: Undo(); break;
@@ -582,13 +588,23 @@ public partial class StudioWindow
         var all = AllSelected().ToList();
         if (all.Count == 0) return;
         Remember();
-        foreach (var it in all)
-        {
-            if (it.P.Basis is { } b) it.P.Basis = b * Matrix4x4.CreateRotationY(deg * MathF.PI / 180f);
-            else it.P.RotY = (it.P.RotY + deg) % 360;
-        }
+        foreach (var it in all) TurnInPlace(it, deg);
         _levelDirty = true;
         Redraw(); ShowProps(); ShowLevelState();
+    }
+
+    /// <summary>
+    /// Turn one piece about the upright through its own centre. A pivot-mode piece just adds to its
+    /// yaw (its pivot is on that upright); an origin-mode one (imported, or tilted with the rotate
+    /// tool) turns its matrix AND swings its origin round the centre, so it does not wander off.
+    /// </summary>
+    void TurnInPlace(LevelItem it, float deg)
+    {
+        it.P.RotY = ((it.P.RotY + deg) % 360 + 360) % 360;
+        if (it.P.Basis is not { } b) return;
+        var r = Matrix4x4.CreateRotationY(deg * MathF.PI / 180f);
+        if (_lView.Info(it.P.Key) is { } m) { var (lo, hi) = it.P.WorldBox(m); var c = (lo + hi) / 2; it.P.Pos = Vector3.Transform(it.P.Pos - c, r) + c; }
+        it.P.Basis = b * r;
     }
 
     void DeleteSelected() => DeleteSelection();
@@ -609,7 +625,15 @@ public partial class StudioWindow
         if (_syncing || _sel is null) return;
         Remember();
         _sel.P.Pos = new Vector3((float)(_px.Value ?? 0), (float)(_py.Value ?? 0), (float)(_pz.Value ?? 0));
-        _sel.P.RotY = (float)(_prot.Value ?? 0);
+        float rot = (float)(_prot.Value ?? 0);
+        if (_sel.P.Basis is not null && rot != _sel.P.RotY)
+        {
+            TurnInPlace(_sel, rot - _sel.P.RotY);                      // a matrix piece turns by the change (its origin swings)
+            _syncing = true;
+            _px.Value = (decimal)Math.Round(_sel.P.Pos.X, 2); _py.Value = (decimal)Math.Round(_sel.P.Pos.Y, 2); _pz.Value = (decimal)Math.Round(_sel.P.Pos.Z, 2);
+            _syncing = false;
+        }
+        _sel.P.RotY = rot;
         _sel.P.Scale = Math.Clamp((float)(_pscale.Value ?? 1), 0.01f, 100f);
         _levelDirty = true;
         _lView.Refresh();
@@ -1237,6 +1261,94 @@ public partial class StudioWindow
             string picked = _sel == target ? "the middle barrel" : _sel is null ? "nothing" : "a different piece";
             DeleteSelection();
             App.Log("sim-delete", new Exception($"press picked {picked}; {_level.Count} piece(s) left, middle one gone: {!_level.Contains(target)}"));
+        }
+        // --sim-backspace: Backspace through the real key handler -- typed into a text box it deletes nothing,
+        // on the scene it deletes the selection (two pieces)
+        if (Program.Has("--sim-backspace") && _level.Count >= 3)
+        {
+            int n0 = _level.Count;
+            Select(_level[0]); ToggleMulti(_level[1]);
+            int sel = AllSelected().Count();
+            OnLevelKey(this, new KeyEventArgs { RoutedEvent = KeyDownEvent, Key = Key.Back, Source = new TextBox() });
+            int n1 = _level.Count;
+            OnLevelKey(this, new KeyEventArgs { RoutedEvent = KeyDownEvent, Key = Key.Back, Source = this });
+            App.Log("sim-backspace", new Exception($"pieces {n0}, selected {sel}; Backspace in a text box -> {n1} left; Backspace on the scene -> {_level.Count} left"));
+        }
+        // --sim-rotate: R through the key handler, then the rings dragged round through the mouse handlers --
+        // the green one forward then back past the start, the red one (a tilt), then Shift+R, then R again
+        if (Program.Has("--sim-rotate") && _level.Count >= 1)
+        {
+            var it = _level[0];
+            Select(it);
+            Redraw();
+            if (_lView.GizmoAt is { } fc) _lView.FrameBounds(fc - new Vector3(_lView.GizmoLen), fc + new Vector3(_lView.GizmoLen));   // close up, the whole gizmo in view
+            await Task.Delay(300);
+            var log = new List<string>();
+            KeyEventArgs K(KeyModifiers mods) => new() { RoutedEvent = KeyDownEvent, Key = Key.R, KeyModifiers = mods, Source = this };
+            OnLevelKey(this, K(KeyModifiers.None));
+            log.Add($"R -> rotate tool {_gizmoRing}, tilt rings {_lView.GizmoTilt}");
+            await Task.Delay(200);
+            var info = _lView.Info(it.P.Key)!;
+            Vector3 Centre() { var (lo, hi) = it.P.WorldBox(info); return (lo + hi) / 2; }
+            Matrix4x4 Lin() { var m = it.P.Model(info); m.M41 = m.M42 = m.M43 = 0; return m; }
+            var c0 = Centre(); float len0 = _lView.GizmoLen;
+            // drag one ring from angle a0 by `by` degrees in `steps` steps; what turned, and the ring's size on the way
+            string Drag(int ring, float a0, float by, int steps = 8)
+            {
+                var gc = _lView.GizmoAt!.Value;
+                var lin0 = Lin();
+                Point? At(float deg) => _lView.ToScreen(gc + _lView.RingOffset(ring, deg * MathF.PI / 180f));
+                if (At(a0) is not { } p0) return "ring point behind the eye";
+                int hit = _lView.GizmoAxisAt(p0);
+                OnScenePressed(p0, KeyModifiers.None);
+                var sizes = new List<float>();
+                for (int s = 1; s <= steps; s++)
+                {
+                    if (At(a0 + by * s / steps) is { } q) OnSceneDragged(q);
+                    sizes.Add(_lView.GizmoLen);
+                }
+                var end = At(a0 + by) ?? p0;
+                OnSceneReleased(end);
+                Matrix4x4.Invert(lin0, out var inv);
+                var rel = inv * Lin();                                          // the turn that was applied (rotation after)
+                double ang = Math.Acos(Math.Clamp((rel.M11 + rel.M22 + rel.M33 - 1) / 2, -1, 1)) * 180 / Math.PI;
+                var ax = new Vector3(rel.M23 - rel.M32, rel.M31 - rel.M13, rel.M12 - rel.M21);
+                ax = ax.LengthSquared() > 1e-10f ? Vector3.Normalize(ax) : Vector3.Zero;
+                return $"ring {ring} (hit {hit}, {(_ringFlat ? "edge-on/tangent" : "round")}) dragged {by:+0;-0}° -> turned {ang:0.0}° about ({ax.X:0.##},{ax.Y:0.##},{ax.Z:0.##}), RotY {it.P.RotY:0.#}, "
+                     + $"size during {sizes.Min():0.#}..{sizes.Max():0.#}, after {_lView.GizmoLen:0.#}, centre moved {(Centre() - c0).Length():0.##}";
+            }
+            log.Add($"start: RotY {it.P.RotY:0.#}, size {len0:0.#}");
+            {
+                // does the ray through a ring point's screen spot pass through that point?
+                var gc = _lView.GizmoAt!.Value; var rays = new List<string>();
+                foreach (int ring in _lView.Rings)
+                {
+                    double worstLine = 0, worstHit = 0; float dmin = 1;
+                    var ax = SceneView.RingAxis(ring);
+                    for (int k = 0; k < 12; k++)
+                    {
+                        var w = gc + _lView.RingOffset(ring, k * 30 * MathF.PI / 180);
+                        if (_lView.ToScreen(w) is not { } q) continue;
+                        var (o, d) = _lView.Ray(q);
+                        worstLine = Math.Max(worstLine, Vector3.Cross(w - o, d).Length());
+                        var hit = o + d * (Vector3.Dot(gc - o, ax) / Vector3.Dot(d, ax));
+                        worstHit = Math.Max(worstHit, (hit - w).Length());
+                        dmin = MathF.Min(dmin, MathF.Abs(Vector3.Dot(d, ax)));
+                    }
+                    rays.Add($"ring {ring}: ray misses point by ≤{worstLine:0.##}, plane hit off by ≤{worstHit:0.#}, |d·axis| ≥ {dmin:0.###}");
+                }
+                log.Add(string.Join("; ", rays));
+            }
+            log.Add(Drag(SceneView.RingY, 30, 60));
+            log.Add(Drag(SceneView.RingY, 30, -90));
+            if (_lView.GizmoTilt) { log.Add(Drag(SceneView.RingX, 60, 30)); log.Add(Drag(SceneView.RingZ, 30, -45)); }
+            var cBefore = Centre();
+            OnLevelKey(this, K(KeyModifiers.Shift));
+            log.Add($"Shift+R -> RotY {it.P.RotY:0.#}, still rotate tool {_gizmoRing}, centre moved {(Centre() - cBefore).Length():0.##}, size {_lView.GizmoLen:0.#}");
+            OnLevelKey(this, K(KeyModifiers.None));
+            log.Add($"R again -> rotate tool {_gizmoRing}");
+            log.Add($"undo steps {_undo.Count}");
+            App.Log("sim-rotate", new Exception(string.Join(" | ", log)));
         }
         if (Program.Has("--multi-test") && _level.Count >= 3) { Select(_level[0]); ToggleMulti(_level[1]); }
         FrameScene();

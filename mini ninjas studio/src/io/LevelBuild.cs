@@ -79,7 +79,8 @@ static class LevelBuild
         var mods = ModExport.FindLauncherMods(appDir);
         if (mods is null) return null;
         var t = Path.Combine(Path.GetDirectoryName(mods)!, "tools");
-        return File.Exists(Path.Combine(t, "mninject.exe")) && File.Exists(Path.Combine(t, "MiniNinjasOverlay.dll")) ? t : null;
+        return File.Exists(Path.Combine(t, "mninject.exe")) && File.Exists(Path.Combine(t, "MiniNinjasOverlay.dll"))
+            && File.Exists(Path.Combine(t, "mn_dinput8.dll")) ? t : null;
     }
 
     static readonly System.Text.RegularExpressions.Regex Shipped = new("^C\\d\\d$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -270,9 +271,14 @@ static class LevelBuild
             double[] m = [.. bw.Select(v => PyStudio.N(v))];
             double yaw = Math.Atan2(m[2], m[0]) * 180 / Math.PI;
             var loot = x["loot"] is JsonObject ? Breakables.LootOf(x["loot"]) : new Dictionary<string, int> { ["Coins"] = 3 };   // a shipped tent drops 3 coins
-            brk.Add(new Breakables.Wanted("pair:" + pair.WholeAsset, [PyStudio.N(bs[0]), PyStudio.N(bs[1]), PyStudio.N(bs[2])], yaw, loot, pair));
+            // ON THE BUILT GROUND, as the vases and barrels above: the editor stands it on its ground,
+            // drawn at the slab's TOP, the built one is at its base (the author 2026-12-07: "its floating a bit
+            // above the ground")
+            double ty = PyStudio.N(bs[1]);
+            if (builtHeights is not null && TerrainPass.HeightAt(builtHeights, builtCells, tw, td, tpos, PyStudio.N(bs[0]), PyStudio.N(bs[2])) is { } tgy && ty - tgy <= 220 + 40) ty = tgy;
+            brk.Add(new Breakables.Wanted("pair:" + pair.WholeAsset, [PyStudio.N(bs[0]), ty, PyStudio.N(bs[2])], yaw, loot, pair));
         }
-        steps.AddRange(Breakables.Apply(lv, brk, assetsDir, shipped));
+        steps.AddRange(Breakables.Apply(lv, brk, assetsDir, shipped, builtPrim));
 
         // the navmesh: the template's was compiled for its own ground, so a samurai on ours walked the
         // old village heights through the air (install_terrain_navmesh) -- built LAST of the ground
@@ -405,8 +411,8 @@ static class LevelBuild
     static extern bool CreateHardLink(string newFile, string existingFile, IntPtr security);
 
     /// <summary>
-    /// Start the game with the overlay (console, fast input) the way the C# launcher does: spawned
-    /// suspended by mninject so the overlay is in before Direct3D is created.
+    /// Start the game with the overlay (console, fast input) the way the C# launcher does: mninject
+    /// places the launcher's dinput8 proxy beside ninja.exe and starts it (no injection; Defender).
     /// </summary>
     public static void StartGame(string playDir, string tools)
     {

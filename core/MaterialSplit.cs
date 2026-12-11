@@ -144,13 +144,17 @@ public static class MaterialSplit
         if (inst == 0 || inst + 12 > mat.Length) return null;
         if (TagOf(U32(mat, inst)) != "INST") return null;
         int nameBind = (int)U32(mat, inst + 4);
-        if (inst - 12 < 0) return null;
-        uint bt = U32(mat, inst - 12), bv = U32(mat, inst - 8), bx = U32(mat, inst - 4);
-        if (TagOf(bt) != "BIND") return null;
+        // ⚠ INST points at a list (its name, then its BIND), and that list is where the game looks. The BIND that
+        // happens to lie in front of INST is the same one in the game's own files, and need not be in ours.
+        int bind = -1;
+        for (int k = 0, n = (int)(U32(mat, inst + 8) & 0xffff); k < n && nameBind + k * 12 + 12 <= mat.Length; k++)
+            if (TagOf(U32(mat, nameBind + k * 12)) == "BIND") { bind = nameBind + k * 12; break; }
+        if (bind < 0) return null;
+        uint bv = U32(mat, bind + 4), bx = U32(mat, bind + 8);
         string? name = null;
         if (nameBind + 8 <= mat.Length && TagOf(U32(mat, nameBind)) == "NAME")
             name = CStr(mat, (int)U32(mat, nameBind + 4));
-        return new MatInfo(off, inst, nameBind, inst - 12, (int)bv, (int)(bx & 0xffff), name);
+        return new MatInfo(off, inst, nameBind, bind, (int)bv, (int)(bx & 0xffff), name);
     }
 
     public static uint? MatDiffuseTxid(byte[] mat, int idx)

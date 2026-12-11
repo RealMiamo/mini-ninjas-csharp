@@ -198,14 +198,36 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     public float GizmoLen = 100f;
     public int GizmoHot = -1;
     public bool GizmoRing;
+    /// <summary>With the rings: the two TILT rings too (X red, Z blue), not only the turn ring (Y green).</summary>
+    public bool GizmoTilt;
 
     /// <summary>Show the gizmo at a point (null hides it).</summary>
-    public void SetGizmo(Vector3? at, float len, bool ring)
+    public void SetGizmo(Vector3? at, float len, bool ring, bool tilt = false)
     {
         if (at is not null) EnsureGizmoMeshes();
-        GizmoAt = at; GizmoLen = Math.Max(1f, len); GizmoRing = ring;
+        GizmoAt = at; GizmoLen = Math.Max(1f, len); GizmoRing = ring; GizmoTilt = tilt;
         RequestNextFrameRendering();
     }
+
+    // The rings answer 3 (about Y: the turn), 4 (about X) and 5 (about Z); the arrows 0..2.
+    public const int RingY = 3, RingX = 4, RingZ = 5;
+
+    /// <summary>The world axis a ring turns about.</summary>
+    public static Vector3 RingAxis(int ring) => ring switch { RingX => Vector3.UnitX, RingZ => Vector3.UnitZ, _ => Vector3.UnitY };
+
+    /// <summary>The unit ring (drawn about Y) laid into a ring's plane: about X it stands in YZ, about Z in XY.</summary>
+    static Matrix4x4 RingTurn(int ring) => ring switch
+    {
+        RingX => Matrix4x4.CreateRotationZ(MathF.PI / 2),
+        RingZ => Matrix4x4.CreateRotationX(MathF.PI / 2),
+        _ => Matrix4x4.Identity,
+    };
+
+    /// <summary>The rings on show: the turn ring always, the tilt rings when <see cref="GizmoTilt"/>.</summary>
+    public int[] Rings => GizmoTilt ? [RingY, RingX, RingZ] : [RingY];
+
+    /// <summary>A point of a ring (angle a in its own plane), from the gizmo's centre.</summary>
+    public Vector3 RingOffset(int ring, float a) => Vector3.Transform(new Vector3(MathF.Cos(a), 0, MathF.Sin(a)), RingTurn(ring)) * GizmoLen;
 
     const string ArrowKey = "__gizmo_arrow", RingKey = "__gizmo_ring";
 
@@ -253,19 +275,31 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     /// <summary>The end of an axis arrow in world space.</summary>
     public Vector3 GizmoEnd(int axis) => (GizmoAt ?? Vector3.Zero) + axis switch { 0 => Vector3.UnitX, 1 => Vector3.UnitY, _ => Vector3.UnitZ } * GizmoLen;
 
-    /// <summary>Which axis arrow is under this point (nearest screen segment within 10 px), else -1; the ring answers 3.</summary>
+    /// <summary>Which axis arrow is under this point (nearest screen segment within 10 px), else -1; a ring answers its <see cref="RingY"/>/<see cref="RingX"/>/<see cref="RingZ"/>.</summary>
     public int GizmoAxisAt(Point p)
     {
         if (GizmoAt is not { } c || ToScreen(c) is not { } o) return -1;
         if (GizmoRing)
         {
-            // anywhere near the ring's outline on screen turns it
-            for (int i = 0; i < 32; i++)
+            // the nearest ring OUTLINE on screen (its projected polygon), within 10 px -- where the rings
+            // cross, the closer one wins
+            int bestR = -1; double bestRD = 10;
+            foreach (var ring in Rings)
             {
-                float a = i * MathF.PI * 2 / 32;
-                if (ToScreen(c + new Vector3(MathF.Cos(a), 0, MathF.Sin(a)) * GizmoLen * 0.96f) is { } q && Math.Abs(q.X - p.X) + Math.Abs(q.Y - p.Y) < 14) return 3;
+                const int n = 72;
+                Point? prev = null;
+                for (int i = 0; i <= n; i++)
+                {
+                    var q = ToScreen(c + RingOffset(ring, i * MathF.PI * 2 / n));
+                    if (q is { } qq && prev is { } pp)
+                    {
+                        double d = SegDist(p, pp, qq);
+                        if (d < bestRD) { bestRD = d; bestR = ring; }
+                    }
+                    prev = q;
+                }
             }
-            return -1;
+            return bestR;
         }
         int best = -1; double bestD = 12;
         for (int ax = 0; ax < 3; ax++)
@@ -278,6 +312,13 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
             if (d < bestD) { bestD = d; best = ax; }
         }
         return best;
+    }
+
+    static double SegDist(Point p, Point a, Point b)
+    {
+        double vx = b.X - a.X, vy = b.Y - a.Y, l2 = vx * vx + vy * vy;
+        double t = l2 < 1e-9 ? 0 : Math.Clamp(((p.X - a.X) * vx + (p.Y - a.Y) * vy) / l2, 0, 1);
+        return Math.Sqrt(Math.Pow(p.X - (a.X + vx * t), 2) + Math.Pow(p.Y - (a.Y + vy * t), 2));
     }
 
     /// <summary>World units per screen pixel along an axis at the gizmo (to turn a drag into a move), and the axis' screen direction.</summary>
@@ -302,7 +343,11 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
             gl.Uniform1f(_uMode, mode);
             foreach (var g in _gpu[key]) { gl.BindVertexArray(g.Vao); gl.DrawElements(GL_TRIANGLES, g.Count, GL_UNSIGNED_INT, IntPtr.Zero); }
         }
-        if (GizmoRing) Draw(RingKey, Matrix4x4.CreateScale(GizmoLen) * Matrix4x4.CreateTranslation(c), GizmoHot == 3 ? 8f : 9f);
+        // the rings in the arrows' colours: X red, Y green, Z blue (lit when the cursor is on one)
+        if (GizmoRing)
+            foreach (var ring in Rings)
+                Draw(RingKey, Matrix4x4.CreateScale(GizmoLen) * RingTurn(ring) * Matrix4x4.CreateTranslation(c),
+                     GizmoHot == ring ? 8f : ring switch { RingX => 5f, RingZ => 7f, _ => 6f });
         else
             for (int ax = 0; ax < 3; ax++)
                 Draw(ArrowKey, Matrix4x4.CreateScale(GizmoLen) * AxisTurn[ax] * Matrix4x4.CreateTranslation(c), GizmoHot == ax ? 8f : 5f + ax);
@@ -497,12 +542,15 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         double sc = VisualRoot?.RenderScaling ?? 1;
         int w = Math.Max(1, (int)(Bounds.Width * sc)), h = Math.Max(1, (int)(Bounds.Height * sc));
         var (view, proj) = Camera(w, h);
-        Matrix4x4.Invert(view * proj, out var inv);
         float x = (float)(p.X / Math.Max(1, Bounds.Width) * 2 - 1), y = (float)(1 - p.Y / Math.Max(1, Bounds.Height) * 2);
-        var a = Vector4.Transform(new Vector4(x, y, 0, 1), inv);       // System.Numerics depth runs 0..1
-        var b = Vector4.Transform(new Vector4(x, y, 1, 1), inv);
-        var pa = new Vector3(a.X, a.Y, a.Z) / a.W; var pb = new Vector3(b.X, b.Y, b.Z) / b.W;
-        return (pa, Vector3.Normalize(pb - pa));
+        // ⚠ BUILT IN CAMERA SPACE and turned as a DIRECTION: inverting view×projection in floats
+        // (near 5, far 200 000), or subtracting two points ~100 000 out, left the ray a fraction of
+        // a degree off -- hundreds of units at a distance (the rotate rings turned 63° for a 60° drag)
+        var cam = new Vector3(x / proj.M11, y / proj.M22, -1f);         // the pixel's direction, 1 unit ahead of the eye
+        Matrix4x4.Invert(view, out var inv);                             // rigid (and the Z mirror): well conditioned
+        float near = proj.M43 / proj.M33;                                // the near plane's distance (n·f/(n-f) ÷ f/(n-f))
+        var dir = Vector3.Normalize(Vector3.TransformNormal(cam, inv));
+        return (Vector3.Transform(Vector3.Zero, inv) + Vector3.TransformNormal(cam * near, inv), dir);
     }
 
     /// <summary>Where the ray through this point meets the ground (y = 0), if it does.</summary>

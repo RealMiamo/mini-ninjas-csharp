@@ -250,7 +250,7 @@ internal static unsafe class D3D9Hook
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     static int PresentDetour(IntPtr dev, IntPtr src, IntPtr dst, IntPtr hwnd, IntPtr dirty)
     {
-        try { Mp.P2Body.Advance(); } catch { }
+        try { Mp.P2Body.OnPresent(); } catch { }   // steps the bodies only when the player's step is not hooked
         if (_origPresent == IntPtr.Zero) return 0;
         return ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, int>)_origPresent)
                (dev, src, dst, hwnd, dirty);
@@ -297,6 +297,7 @@ internal static unsafe class D3D9Hook
         // ⚠ ON ENDSCENE, NOT PRESENT. This engine presents through the swap chain, so the Present
         // detour is installed and never called -- a shutdown check there would never fire.
         try { NoteShutdownIfWindowGone(GameWindow); } catch { }
+        try { Tpf.CrosshairSwap.Tick(); } catch { }
         try { Renderer.Beat(); Renderer.Draw(device); } catch { }
         return ((delegate* unmanaged[Stdcall]<IntPtr, int>)_origEndScene)(device);
     }
@@ -392,12 +393,12 @@ internal static unsafe class D3D9Hook
             // the reader logs through an injected hook so it can also compile into the launcher
             Tpf.TpfFile.Log ??= Win32.Log;
             var list = Path.Combine(AppContext.BaseDirectory, "overlay_tpf.txt");
-            if (!File.Exists(list)) return;
-            var paths = File.ReadAllLines(list)
+            var paths = !File.Exists(list) ? [] : File.ReadAllLines(list)
                             .Select(l => l.Trim())
                             .Where(l => l.Length > 0 && File.Exists(l))
                             .ToList();
-            if (paths.Count == 0) return;
+            Tpf.CrosshairSwap.Start();
+            if (paths.Count == 0 && !Tpf.CrosshairSwap.On) return;
             Win32.Log($"tpf: {paths.Count} enabled .tpf mod(s)");
             Tpf.TextureSwap.Install(dev, paths);
         }

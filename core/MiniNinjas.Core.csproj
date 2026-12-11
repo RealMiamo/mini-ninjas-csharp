@@ -28,6 +28,9 @@
 
   <ItemGroup>
     <Compile Remove="bin/**;obj/**" />
+    <!-- what the weapons' models look like in the game, to find them in any level. ⚠ Inside the program: it was a file
+         beside it that no release zip ever held, so a weapon's new model did nothing on anyone else's computer. -->
+    <EmbeddedResource Include="level_chunk_refs.json" LogicalName="level_chunk_refs.json" />
   </ItemGroup>
 
 </Project>

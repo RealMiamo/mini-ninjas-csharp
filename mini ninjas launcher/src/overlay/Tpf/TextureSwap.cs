@@ -44,7 +44,7 @@ internal static unsafe class TextureSwap
 
     sealed class Info
     {
-        public int W, H, Fmt;
+        public int W, H, Fmt, Pool;
         public IntPtr Bits;
         public int Pitch, Level = -1;
         public bool Hashed;
@@ -74,7 +74,7 @@ internal static unsafe class TextureSwap
                     foreach (var kv in TpfFile.Read(p))
                         _targets[kv.Key] = kv.Value;
             }
-            if (Targets == 0) { Win32.Log("tpf: no replacements to apply"); return; }
+            if (Targets == 0 && !CrosshairSwap.On) { Win32.Log("tpf: no replacements to apply"); return; }
             if (Installed || device == IntPtr.Zero) return;
 
             var vt = *(IntPtr**)device;
@@ -101,7 +101,7 @@ internal static unsafe class TextureSwap
                 lock (_gate)
                 {
                     // a genuinely new object, even at a reused address - so the mark goes too
-                    _tex[t] = new Info { W = (int)w, H = (int)h, Fmt = (int)fmt };
+                    _tex[t] = new Info { W = (int)w, H = (int)h, Fmt = (int)fmt, Pool = (int)pool };
                 }
                 HookTextureVTable(t);
             }
@@ -176,6 +176,10 @@ internal static unsafe class TextureSwap
             i.Hashed = true;
         }
 
+        // the crosshair (CrosshairSwap): with no texture packs on, the only picture worth looking through
+        bool cross = CrosshairSwap.Could(i.W, i.H, i.Fmt);
+        if (!cross && Targets == 0) return;
+
         bool dxt = i.Fmt is Encode.DXT1 or Encode.DXT3 or Encode.DXT5;
         // ⚠ A COMPRESSED "ROW" IS FOUR PIXEL ROWS OF BLOCKS, so the byte count is the pitch times
         // the number of BLOCK rows - using the pixel height would hash four times too much and
@@ -190,8 +194,14 @@ internal static unsafe class TextureSwap
         Hashed++;
 
         TpfFile.Entry? want;
-        lock (_gate) { if (!_targets.TryGetValue(hash, out want)) return; }
+        lock (_gate) _targets.TryGetValue(hash, out want);
+        if (want is not null) Replace(i, want, hash, dxt, nbytes);
+        // (after a texture pack's: the pack's is what it goes back to)
+        if (cross && CrosshairSwap.Is(hash)) CrosshairSwap.Found(self, i.Pool, i.Bits, i.Pitch);
+    }
 
+    static void Replace(Info i, TpfFile.Entry want, uint hash, bool dxt, int nbytes)
+    {
         // ⚠ CACHE BY HASH AND SIZE TOGETHER. The same texture content can legitimately appear at
         // different dimensions on different levels, and a replacement encoded for one size must not
         // be reused for the other.

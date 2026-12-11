@@ -1,4 +1,5 @@
 using System.Net;
+using MiniNinjas.Launcher;
 using MiniNinjas.Overlay.Mp;
 
 namespace MiniNinjas.Overlay.Console;
@@ -31,6 +32,49 @@ internal sealed class ServerEntry
 internal static class Servers
 {
     static List<ServerEntry> _list = [];
+
+    /// <summary>What the last LAN scan found: sessions on the OTHER computers of the home network.</summary>
+    static List<ServerEntry> _lan = [];
+
+    /// <summary>
+    /// Ask the home network who is hosting -- every computer on it, this one included.
+    /// </summary>
+    /// <remarks>
+    /// One broadcast and a short wait (<see cref="LanFinder"/>): every MiniNinjasServer answers
+    /// <c>MNMP?</c> on port 27960 with its info, and the address to join is where the answer came from.
+    /// <para>
+    /// ⚠ THIS COMPUTER'S OWN SERVERS ARE LISTED TOO, with the home-network address the other computer
+    /// joins them on. Leaving them out (the first version) made the LAN page look broken from the
+    /// host's own chair -- The author: "how do i make the server show under lan?" -- and showing it is the
+    /// one-computer check that the server can be found at all. The same session is on both pages
+    /// then; their rows never read alike (a LAN row ends with the address) and MenuText matches
+    /// whole strings only, so the two keepers never write over each other.
+    /// </para>
+    /// </remarks>
+    public static List<ServerEntry> ScanLan()
+    {
+        var found = new List<ServerEntry>();
+        try
+        {
+            foreach (var s in LanFinder.Find(700, null, out var why))
+            {
+                if (s.Port <= 0) continue;
+                found.Add(new ServerEntry
+                {
+                    Id = s.Id.Length > 0 ? s.Id : s.Address, Name = s.Name, Host = s.Host, Level = s.Level,
+                    Mod = s.Mod, Port = s.Port, Players = s.Players, Max = s.Max, Answered = true,
+                });
+            }
+        }
+        catch (Exception ex) { Win32.Log("lan: " + ex.Message); }
+        _lan = found;
+        return found;
+    }
+
+    /// <summary>A session either page has listed, by id.</summary>
+    static ServerEntry? Known(string id) =>
+        _list.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase))
+        ?? _lan.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
 
     public static string Dir
     {
@@ -94,6 +138,14 @@ internal static class Servers
     public static void List()
     {
         var found = Scan();
+        var lan = ScanLan();
+        if (lan.Count > 0)
+        {
+            DevConsole.Log($"{lan.Count} session(s) on other computers:");
+            foreach (var e in lan)
+                DevConsole.Log($"  {e.Name}  {e.Host}:{e.Port}  {e.Players}/{e.Max}" +
+                               (e.Level.Length > 0 ? $"  level {e.Level}" : "") + $"   -- `join {e.Host}:{e.Port}`");
+        }
         if (found.Count == 0)
         {
             DevConsole.Log("no sessions found. Start one in the Mini Ninjas server window, or");
@@ -144,15 +196,17 @@ internal static class Servers
     public static ServerEntry? ById(string id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
-        var e = _list.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+        var e = Known(id);
         if (e is not null) return e;
-        return Scan().FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+        e = Scan().FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (e is not null) return e;
+        // a LAN row pressed before the keeper's first network scan: ask the network once
+        return ScanLan().FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
     }
 
     public static void JoinOnly(string id)
     {
-        var found = _list.Count > 0 ? _list : Scan();
-        var e = found.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+        var e = Known(id) ?? ById(id);
         if (e is null)
         {
             DevConsole.Log("that session is not there any more — press Refresh on the Servers page");

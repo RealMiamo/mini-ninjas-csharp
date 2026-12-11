@@ -390,6 +390,8 @@ unsafe class Program
         Console.WriteLine("== what the launcher tells a copy to be ==");
         MpTests.StartupOptions();
         _fail += MpTests.Fail;
+        SamuraiTrackTests.All();
+        _fail += SamuraiTrackTests.Fail;
 
         Console.WriteLine();
         Console.WriteLine(_fail == 0 ? "ALL PASS" : $"{_fail} FAILURE(S)");

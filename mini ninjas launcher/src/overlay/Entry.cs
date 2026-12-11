@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace MiniNinjas.Overlay;
 
 /// <summary>
-/// What the injector calls once the dll is inside ninja.exe.
+/// What the dinput8 proxy (src/proxy) calls once it has loaded this dll into ninja.exe.
 /// </summary>
 public static unsafe class Entry
 {
@@ -40,14 +40,13 @@ public static unsafe class Entry
             if (Options.Sound is not null) Sound.Configure(Options.Sound);
 
             // ⚠ THE NAMED-OBJECT RENAME HAS TO BE IN BEFORE THE GAME TAKES ITS LOCK, which it
-            // does within the first instructions of its own startup. We are called from the
-            // injector while the process is still suspended, so this is the one piece that must
-            // NOT be moved onto the hook thread below.
+            // does within the first instructions of its own startup. We are called by the dinput8
+            // proxy on the game's main thread before any of the game's code has run, so this is
+            // the one piece that must NOT be moved onto the hook thread below.
             if (Options.SecondInstance) SecondInstance.Install();
 
-            // ⚠ THE HOOK GOES IN ON ITS OWN THREAD. The injector calls this from a remote thread
-            // created inside the loader lock; making D3D calls there can deadlock the game. A
-            // fresh thread is outside that lock and can take as long as it needs.
+            // ⚠ THE HOOKS GO IN ON THEIR OWN THREAD (as when this was injected from a remote thread
+            // inside the loader lock). The proxy then waits for them in OverlayWaitReady.
             new Thread(() =>
             {
                 try
@@ -65,6 +64,8 @@ public static unsafe class Entry
                     Console.CaptainFix.Install();
                     // the same shape of bug a few bytes away: a captain in a level with no squad
                     Console.SquadBackPointer.Install();
+                    // the ~2 s stutter, when the launcher's Fixes tab has it on
+                    Console.HidFix.Install();
                     // the game menu's Servers button talks to us through a scene name, and the
                     // page's rows are kept up to date in place while the menu is up
                     // every slow-down and time stop in the game goes through one setter
@@ -98,15 +99,42 @@ public static unsafe class Entry
                     if (Options.Session.Length > 0)
                         Mp.MpClient.Start(Options.Session, Options.PlayerName, Win32.Log);
                     Console.Commands.Announce();
-                    if (!D3D9Hook.Install()) { Win32.Log("overlay: hook failed, nothing will draw"); return; }
+                    bool hooked = D3D9Hook.Install();
+                    _ready.Set();   // the game may go on now: its Direct3DCreate9 import is ours
+                    if (!hooked) { Win32.Log("overlay: hook failed, nothing will draw"); return; }
                     if (popups) AchievementWatch.Run();
                 }
                 catch (Exception e) { Win32.Log("overlay thread died: " + e); }
+                finally { _ready.Set(); }
             })
             { IsBackground = true, Name = "mn-overlay" }.Start();
             return 0;
         }
-        catch (Exception e) { Win32.Log("OverlayStart failed: " + e); return -1; }
+        catch (Exception e) { Win32.Log("OverlayStart failed: " + e); _ready.Set(); return -1; }
+    }
+
+    static readonly ManualResetEventSlim _ready = new(false);
+
+    /// <summary>
+    /// Block until the early hooks are in (the D3D9 import above all), or <paramref name="ms"/>.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ CALLED BY THE dinput8 PROXY ON THE GAME'S MAIN THREAD, before the game's own code runs
+    /// (src/proxy/dinput8_proxy.c). That is what replaced starting the game suspended and resuming
+    /// it 2.5 s later: the game now waits exactly as long as the hooks take, no more. Returns 1 when
+    /// ready, 0 on a timeout -- the game goes on either way.
+    /// </remarks>
+    [UnmanagedCallersOnly(EntryPoint = "OverlayWaitReady",
+                          CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    public static int OverlayWaitReady(uint ms)
+    {
+        try
+        {
+            bool ok = _ready.Wait((int)Math.Min(ms, int.MaxValue));
+            Win32.Log(ok ? "ready: the game goes on" : $"ready: NOT after {ms} ms -- the game goes on anyway");
+            return ok ? 1 : 0;
+        }
+        catch { return 0; }
     }
 
     /// <summary>Show a popup now, so the injection can be proven without earning anything.</summary>

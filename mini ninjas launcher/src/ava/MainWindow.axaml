@@ -2,7 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="MiniNinjas.Ava.MainWindow"
         Title="Mini Ninjas Magic Mod Launcher"
-        Width="916" Height="580"
+        Width="980" Height="680"
         MinWidth="760" MinHeight="470"
         Background="#000000"
         FontFamily="Segoe UI"
@@ -30,7 +30,7 @@
       <Setter Property="Foreground" Value="#66FFFFFF"/>
       <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="Bold"/>
-      <Setter Property="Padding" Value="18,6"/>
+      <Setter Property="Padding" Value="14,6"/>
       <Setter Property="Margin" Value="0,0,4,0"/>
     </Style>
     <Style Selector="Button.tab /template/ ContentPresenter">
@@ -176,15 +176,18 @@
       <!-- ── top bar ── -->
       <Border DockPanel.Dock="Top" Background="#47000000" BorderBrush="#12FFFFFF"
               BorderThickness="0,0,0,1" Padding="18,10">
-        <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
           <Image x:Name="Logo" Grid.Column="0" Height="54" HorizontalAlignment="Left"/>
           <TextBlock Grid.Column="2" x:Name="WhoAmI" Text="" Foreground="#6BFFFFFF" FontSize="12"
                      VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
-          <Button Grid.Column="3" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="14,0,0,0"/>
+          <Button Grid.Column="3" x:Name="Account" Classes="gear" Content="Log in" Margin="14,0,0,0"/>
+          <Button Grid.Column="4" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="8,0,0,0"/>
         </Grid>
       </Border>
 
       <!-- ── the bottom row: status on the left, Launch on the right ── -->
+      <!-- ⚠ NO LAN BUTTON HERE: LAN play is the game menu's own LAN page (the author: "i dont mean a button
+           in mod launcher i mean in game like the server button") -->
       <Grid DockPanel.Dock="Bottom" Margin="18,0,18,14" ColumnDefinitions="*,Auto">
         <TextBlock Grid.Column="0" x:Name="StatusLine" Text="" Foreground="#8CFFFFFF" FontSize="12"
                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>

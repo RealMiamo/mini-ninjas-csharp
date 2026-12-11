@@ -57,6 +57,18 @@ internal static class Options
     /// <summary>What to call this player in a session.</summary>
     public static string PlayerName { get; private set; } = "";
 
+    /// <summary>
+    /// <c>go</c>: once joined (<c>mp=</c>) and the main menu is up, load the session's level. The
+    /// launcher's LAN button starts the game this way, so the player lands in the session's level.
+    /// </summary>
+    public static bool GoToLevel { get; private set; }
+
+    /// <summary>
+    /// Ninjas who are dressed as another character on this screen (<c>as=futo:tengu</c>, the launcher's Inventory): the
+    /// others are to see them so too (<see cref="Mp.Costume"/>).
+    /// </summary>
+    public static Dictionary<string, string> Looks { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The string as it arrived, for the log.</summary>
     public static string Raw { get; private set; } = "";
 
@@ -70,10 +82,11 @@ internal static class Options
     {
         Sound = null;
         Popups = true;
-        SecondInstance = ForceWindowed = BackgroundPlay = Brain = false;
+        SecondInstance = ForceWindowed = BackgroundPlay = Brain = GoToLevel = false;
         TileSlot = 0;
         TileCount = 1;
         Session = PlayerName = "";
+        Looks.Clear();
         Raw = s ?? "";
         if (string.IsNullOrEmpty(s)) return;
 
@@ -105,6 +118,11 @@ internal static class Options
                 case "mp" or "session": Session = val; break;
                 case "name": PlayerName = val; break;
                 case "brain": Brain = on; break;
+                case "go" or "gotolevel": GoToLevel = on; break;
+                case "as":
+                    foreach (var look in val.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                        if (look.Split(':') is [var who, var what]) Looks[who.Trim()] = what.Trim().ToLowerInvariant();
+                    break;
                 default: Win32.Log($"options: ignoring unknown '{key}'"); break;
             }
         }
@@ -115,5 +133,5 @@ internal static class Options
         $"popups={(Popups ? "on" : "off")} second={SecondInstance} windowed={ForceWindowed} " +
         $"tile={TileSlot + 1}/{TileCount} " +
         $"bgplay={BackgroundPlay} session={(Session.Length > 0 ? Session : "-")} " +
-        $"name={(PlayerName.Length > 0 ? PlayerName : "-")}" + (Brain ? " BRAIN (the server's samurai copy)" : "");
+        $"name={(PlayerName.Length > 0 ? PlayerName : "-")}" + (GoToLevel ? " go" : "") + (Looks.Count > 0 ? " as " + string.Join(",", Looks.Select(l => l.Key + ":" + l.Value)) : "") + (Brain ? " BRAIN (the server's samurai copy)" : "");
 }

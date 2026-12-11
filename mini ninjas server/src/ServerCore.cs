@@ -359,6 +359,22 @@ public sealed class Session
         return l;
     }
 
+    /// <summary>
+    /// The players on this level whose copy says their ninja is hidden ("hid": 1 in "pos": in tall grass,
+    /// camouflaged, or on a balance rope) -- never a new target for the samurai.
+    /// </summary>
+    public HashSet<int> HiddenOn(int lvl)
+    {
+        var h = new HashSet<int>();
+        foreach (var (pid, pl) in Players)
+        {
+            if (pl.Brain) continue;
+            if (!pl.State.TryGetValue("gl", out var g) || g is null || (int)g.GetValue<double>() != lvl) continue;
+            if (pl.State.TryGetValue("hid", out var hv) && hv is JsonValue v && v.TryGetValue<double>(out var d) && d != 0) h.Add(pid);
+        }
+        return h;
+    }
+
     public List<(long Id, int Pid)> OwnersOf(int lvl) =>
         _owners.TryGetValue(lvl, out var own) ? own.Select(kv => (kv.Key, kv.Value)).ToList() : new();
 
@@ -773,11 +789,11 @@ public sealed class SessionServer : IDisposable
                             // the players standing on this world's level, and the dead from the shared health
                             foreach (var (id, _, hp) in Session.EnemiesOf(w.Level).Rows) if (hp <= 0) w.MarkDead(id);
                             var on = Session.PlayersOn(w.Level);
-                            w.Step(Session.Now, on);
+                            w.Step(Session.Now, on, Session.HiddenOn(w.Level));
                             if (describe)
                             {
                                 var where = string.Join("; ", Session.Players.Select(kv =>
-                                    $"p{kv.Key} gl={(kv.Value.State.TryGetValue("gl", out var g) ? g?.ToJsonString() : "none")} p={(kv.Value.State.TryGetValue("p", out var pp) ? pp?.ToJsonString() : "none")}"));
+                                    $"p{kv.Key} gl={(kv.Value.State.TryGetValue("gl", out var g) ? g?.ToJsonString() : "none")} p={(kv.Value.State.TryGetValue("p", out var pp) ? pp?.ToJsonString() : "none")}{(kv.Value.State.TryGetValue("hid", out var hh) && hh?.ToJsonString() == "1" ? " HIDDEN" : "")}"));
                                 FileLog($"samurai {w.Describe()}; on this level [{string.Join(", ", on.Select(p => p.Pid))}]; all players: {where}");
                             }
                             if (!w.Changed && !all) continue;
@@ -1012,6 +1028,9 @@ public sealed class SessionServer : IDisposable
                         var s = new JsonArray();
                         foreach (var v in ok.Skip(at).Take(10 * 10)) s.Add((JsonNode)Math.Round(v, 2));
                         var fol = new JsonObject { ["t"] = "sfol", ["lvl"] = lvl, ["pid"] = from, ["s"] = s };
+                        // the authority's own clock when it sampled them: the others pace the rows by it,
+                        // not by when the datagrams happen to arrive
+                        if (msg["ms"] is JsonNode ms) fol["ms"] = ms.GetValue<double>();
                         foreach (var (pid, pl) in Session.Players)
                             if (pid != from && !pl.Brain) Send(fol, pl.Addr);
                     }

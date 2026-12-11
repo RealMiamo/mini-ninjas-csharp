@@ -372,7 +372,7 @@ public partial class StudioWindow
             {
                 Tool("", "↶", "Undo (Ctrl+Z)", Undo), Tool("", "↷", "Redo (Ctrl+Y)", Redo), Sep(),
                 (_tSelect = Tool("select", "✥", "Select and move — click picks, drag a box for several, drag an arrow to move (Esc)", () => { SetTool("select"); SetTurnTool(false); })),
-                (_tTurn = Tool("", "⟳", "Turn — drag the ring sideways (R / Shift+R turn 15°)", () => { SetTool("select"); SetTurnTool(!_gizmoRing); })),
+                (_tTurn = Tool("", "⟳", "Rotate (R) — drag a ring round, either way: green turns, red / blue tilt props · Shift+R turns 15°", () => { SetTool("select"); SetTurnTool(!_gizmoRing); })),
                 Tool("sculpt", "⛰", "Shape the ground — drag raises, Shift lowers, Alt smooths, Ctrl levels", () => SetTool("sculpt")),
                 Tool("paint", "🖌", "Paint a second ground texture — drag paints, Shift erases", () => SetTool("paint")),
                 Tool("path", "🛤", "Draw a path — click to lay points, drag a point to move it; the texture follows the line", () => SetTool("path")),

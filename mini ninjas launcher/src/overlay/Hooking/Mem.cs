@@ -192,6 +192,9 @@ internal static unsafe class Mem
         return m == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(m, name);
     }
 
+    /// <summary>An export of a module already in hand.</summary>
+    public static IntPtr ProcAddress(IntPtr module, string name) => GetProcAddress(module, name);
+
     [StructLayout(LayoutKind.Sequential)]
     struct MEMORY_BASIC_INFORMATION
     {

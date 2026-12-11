@@ -28,7 +28,7 @@ public partial class MainWindow : Window
 {
     /// <summary>The tab row, in the page's order.</summary>
     internal static readonly string[] TabNames =
-        ["MODS", "BROWSE", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS"];
+        ["MODS", "BROWSE", "INVENTORY", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS"];
 
     internal readonly Api Api = new();
     internal JsonObject Config = new();
@@ -49,6 +49,9 @@ public partial class MainWindow : Window
         if (this.FindControl<Button>("LaunchButton") is { } go) go.Click += async (_, _) => await Launch();
         if (this.FindControl<Button>("Gear") is { } gear)
             gear.Click += async (_, _) => await new SettingsDialog(this).ShowDialog(this);
+        if (this.FindControl<Button>("Account") is { } account)
+            account.Click += async (_, _) => { if (LoggedIn is null) await new LoginDialog(this).ShowDialog(this); };
+        ShowAccount();
 
         // ⚠ "drag a .zip here" is what the empty list says, so it has to be true of the window
         DragDrop.SetAllowDrop(this, true);
@@ -68,6 +71,21 @@ public partial class MainWindow : Window
         Closed += (_, _) => Api.StopAchievementWatch();
         Api.StartAchievementWatch();
         StartWatching();
+
+        // the launch before this one was stopped half way (Defender can close the launcher itself)
+        Opened += async (_, _) =>
+        {
+            var text = await Task.Run(Api.unfinished_launch);
+            if (text is not null) ShowProblem("Windows stopped the last launch", text);
+        };
+    }
+
+    /// <summary>A box over the window: what went wrong, with a Copy button.</summary>
+    internal void ShowProblem(string title, string text)
+    {
+        SetStatus(title);
+        try { if (IsVisible) _ = new ProblemDialog(title, text).ShowDialog(this); }
+        catch (Exception e) { SetStatus(title + " (" + e.Message + ")"); }
     }
 
     void InitializeComponent() => AvaloniaXamlLoader.Load(this);
@@ -131,6 +149,35 @@ public partial class MainWindow : Window
     /// <summary>Rebuild the panel that is showing, after something changed underneath it.</summary>
     internal void RefreshTab() => ShowTab(_active);
 
+    /// <summary>Rebuild the panel only if it is this one that is showing.</summary>
+    internal void RefreshIf(string tab) { if (TabNames[_active] == tab) RefreshTab(); }
+
+    // ── the account ─────────────────────────────────────────────────────────────────────────
+    MiniNinjas.Launcher.AccountRow? LoggedIn
+    {
+        get { try { return Api.Accounts.Me; } catch { return null; } }
+    }
+
+    /// <summary>The button at the top: "Log in", or who is logged in (with a menu to log out).</summary>
+    internal void ShowAccount()
+    {
+        if (this.FindControl<Button>("Account") is not { } b) return;
+        var me = LoggedIn;
+        b.Content = me is null ? "Log in" : me.Name + "  ▾";
+        if (me is null) { b.Flyout = null; return; }
+        var menu = new MenuFlyout();
+        menu.Items.Add(new MenuItem { Header = "Logged in as " + me.Name, IsEnabled = false });
+        var leave = new MenuItem { Header = "Log out" };
+        leave.Click += (_, _) =>
+        {
+            Api.Accounts.Logout();
+            ShowAccount();
+            SetStatus("Logged out.");
+        };
+        menu.Items.Add(leave);
+        b.Flyout = menu;
+    }
+
     // ── state ───────────────────────────────────────────────────────────────────────────────
     internal void LoadState()
     {
@@ -180,6 +227,8 @@ public partial class MainWindow : Window
 
     // ── the wallpaper, as the page draws it ────────────────────────────────────────────────
     readonly List<Bitmap> _wallpapers = [];
+    /// <summary>A picture of the game to show things over (the first wallpaper, so it stays the same).</summary>
+    internal Bitmap? Scenery => _wallpapers.Count > 0 ? _wallpapers[0] : null;
     int _wallIndex;
     DispatcherTimer? _slideshow;
 
@@ -257,6 +306,14 @@ public partial class MainWindow : Window
         return set;
     }
 
+    /// <summary>The backend changed which mods are on (a skin was picked): the window's copy of the settings follows.</summary>
+    internal void SyncEnabledMods()
+    {
+        var arr = new JsonArray();
+        foreach (var fn in MiniNinjas.Launcher.Api.EnabledModNames()) arr.Add(fn);
+        Config["enabled_mods"] = arr;
+    }
+
     internal void SetEnabled(string filename, bool on)
     {
         var set = EnabledMods();
@@ -305,6 +362,8 @@ public partial class MainWindow : Window
         }
         Config["enabled_mods"] = order;
         SaveConfig();
+        var movedFile = moved?["filename"]?.ToString() ?? "";
+        if (on.Contains(movedFile)) _ = Task.Run(() => { try { Api.Wardrobe.Moved(movedFile); } catch { } });
         RefreshTab();
     }
 
@@ -355,7 +414,7 @@ public partial class MainWindow : Window
     }
 
     // ── launching ───────────────────────────────────────────────────────────────────────────
-    async Task Launch()
+    internal async Task Launch()
     {
         if (this.FindControl<Button>("LaunchButton") is not { } go) return;
         var game = GamePath;
@@ -379,9 +438,9 @@ public partial class MainWindow : Window
             var result = await Api.launch(game, [.. paths], Config["install_hash"]?.ToString(), Config["shader"]);
             var node = JsonSerializer.SerializeToNode(result)?.AsObject();
             bool ok = node?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
-            if (!ok) SetStatus(node?["error"]?.ToString() ?? "The launch did not start.");
+            if (!ok) ShowProblem("The game did not start", node?["error"]?.ToString() ?? "The launch did not start.");
         }
-        catch (Exception e) { SetStatus("The launch failed: " + e.Message); }
+        catch (Exception e) { ShowProblem("The game did not start", e.Message); }
         finally { EnableLaunch(); }
     }
 

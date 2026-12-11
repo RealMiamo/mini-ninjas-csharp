@@ -41,6 +41,11 @@
     <Compile Include="../app/Api.cs" Link="backend/Api.cs" />
     <Compile Include="../domain/**/*.cs" />
     <Compile Include="../io/**/*.cs" />
+    <!-- the game menu's Custom levels page, as the launcher writes it: Build & Play puts its levels
+         on it for its own launch only (StudioWindow.Play.cs PlayMenu) -->
+    <Compile Include="../../../mini ninjas launcher/src/shared/CustomLevelsMenu.cs" Link="launcher/CustomLevelsMenu.cs" />
+    <Compile Include="../../../mini ninjas launcher/src/shared/ServersPage.cs" Link="launcher/ServersPage.cs" />
+    <Compile Include="../../../mini ninjas launcher/src/shared/ZipWrite.cs" Link="launcher/ZipWrite.cs" />
   </ItemGroup>
 
   <ItemGroup>

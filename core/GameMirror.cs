@@ -19,10 +19,14 @@ public static class GameMirror
     /// covers the copy being changed by anything else too, not only by us.
     /// </para>
     /// </remarks>
-    public static (int copied, int invalidated) Sync(string src, string dst, DeliveryState state)
+    /// <param name="progress">Bytes copied and bytes to copy, as it goes. The first launch on a PC
+    /// copies the WHOLE game (7.6 GB, minutes on a laptop); without this it just looked hung.</param>
+    public static (int copied, int invalidated) Sync(string src, string dst, DeliveryState state,
+        Action<long, long>? progress = null)
     {
         Directory.CreateDirectory(dst);
         int copied = 0, invalidated = 0;
+        var todo = new List<(FileInfo From, FileInfo To, string Key, string Stamp, bool Delivered)>();
         foreach (var s in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
         {
             var rel = Path.GetRelativePath(src, s);
@@ -43,11 +47,7 @@ public static class GameMirror
             {
                 if (state.SourceStamps.TryGetValue(key, out var had) && had == stamp) continue;
                 // the source moved under us: take the new one and re-patch
-                File.Copy(s, d, true);
-                copied++;
-                state.ArchiveFingerprints.Remove(key);
-                state.SourceStamps[key] = stamp;
-                invalidated++;
+                todo.Add((fi, di, key, stamp, true));
                 continue;
             }
 
@@ -55,12 +55,36 @@ public static class GameMirror
             // exactly, and a strict compare would re-copy the whole game every single time
             if (di.Exists && di.Length == fi.Length &&
                 Math.Abs((di.LastWriteTimeUtc - fi.LastWriteTimeUtc).TotalSeconds) < 2) continue;
-            Directory.CreateDirectory(Path.GetDirectoryName(d)!);
-            File.Copy(s, d, true);
-            copied++;
-            state.SourceStamps[key] = stamp;
-            if (state.ArchiveFingerprints.Remove(key)) invalidated++;
+            todo.Add((fi, di, key, stamp, false));
         }
+
+        long total = todo.Sum(t => t.From.Length), done = 0;
+        NeedSpace(dst, todo.Sum(t => t.From.Length - (t.To.Exists ? t.To.Length : 0)));
+        foreach (var (from, to, key, stamp, delivered) in todo)
+        {
+            progress?.Invoke(done, total);
+            Directory.CreateDirectory(to.DirectoryName!);
+            File.Copy(from.FullName, to.FullName, true);
+            copied++;
+            done += from.Length;
+            state.SourceStamps[key] = stamp;
+            if (state.ArchiveFingerprints.Remove(key) || delivered) invalidated++;
+        }
+        if (total > 0) progress?.Invoke(total, total);
         return (copied, invalidated);
+    }
+
+    /// <summary>Stop before starting, with a sentence, rather than half way with the disk full.</summary>
+    static void NeedSpace(string dst, long need)
+    {
+        if (need <= 0) return;
+        long free;
+        try { free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dst))!).AvailableFreeSpace; }
+        catch { return; }                          // a drive that will not say: let the copy find out
+        const long slack = 200L << 20;
+        if (free >= need + slack) return;
+        throw new IOException($"The launcher makes its own copy of the game, and drive {Path.GetPathRoot(Path.GetFullPath(dst))} " +
+            $"is too full for it: {need / 1073741824.0:0.0} GB needed, {free / 1073741824.0:0.0} GB free. " +
+            "Free some space, or move the launcher's folder to another drive.");
     }
 }

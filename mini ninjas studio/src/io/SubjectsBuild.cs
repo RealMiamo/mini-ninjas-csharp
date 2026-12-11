@@ -205,8 +205,16 @@ public static class SubjectsBuild
                     if (pr["bones"] is JsonNode bones) { part["bones"] = bones.DeepClone(); part["wts"] = Wts(); }
                     else if (pr["bonemap"] is JsonObject bm)
                     {
-                        part["bones"] = new JsonArray(BN.Select(b => (JsonNode)new JsonArray(
-                            bm[b[0].ToString()]?.DeepClone() ?? JsonValue.Create(b[0]), 0, 0, 0)).ToArray());
+                        // ⚠ EVERY BONE, NOT JUST THE FIRST. Python kept the first and wrote 0 -- the hips -- for the
+                        // rest, so half the skin round Hiro's eyes followed his hips when he stood, and his eyeballs
+                        // came out through his cheeks. One the recipe does not know rides the first one.
+                        int Slot(int raw, int or) => bm[raw.ToString()] is JsonNode n ? n.GetValue<int>() : or;
+                        part["bones"] = new JsonArray(BN.Select((b, v) =>
+                        {
+                            int first = Slot(b[0], b[0]);
+                            int More(int j) => stride == 52 && WT[v][j] > 0 ? Slot(b[j], first) : 0;
+                            return (JsonNode)new JsonArray(first, More(1), More(2), 0);
+                        }).ToArray());
                         part["wts"] = Wts();
                     }
                 }

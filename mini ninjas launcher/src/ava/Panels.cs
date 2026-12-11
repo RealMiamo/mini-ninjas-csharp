@@ -23,21 +23,21 @@ namespace MiniNinjas.Ava;
 /// </remarks>
 internal static class Panels
 {
-    public static Control Build(MainWindow w, int which) => which switch
+    public static Control Build(MainWindow w, int which) => MainWindow.TabNames[which] switch
     {
-        0 => Mods(w),
-        1 => Browse(w),
-        2 => Features(w),
-        3 => Shaders(w),
-        4 => Fixes(w),
-        5 => Achievements(w),
-        6 => Updates(w),
-        7 => Socials(w),
+        "BROWSE" => Browse(w),
+        "INVENTORY" => Inventory.Build(w),
+        "FEATURES" => Features(w),
+        "SHADERS" => Shaders(w),
+        "FIXES" => Fixes(w),
+        "ACHIEVEMENTS" => Achievements(w),
+        "UPDATES" => Updates(w),
+        "SOCIALS" => Socials(w),
         _ => Mods(w),
     };
 
     // ── the shared shape: a card with an uppercase strip at the top ─────────────────────────
-    static Border Card(string title, Control body, params Control[] headerRight)
+    internal static Border Card(string title, Control body, params Control[] headerRight)
     {
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
         var text = new TextBlock { Text = title };
@@ -67,7 +67,7 @@ internal static class Panels
         return card;
     }
 
-    static Button Link(string text, Action onClick)
+    internal static Button Link(string text, Action onClick)
     {
         var b = new Button { Content = text };
         b.Classes.Add("link");
@@ -87,11 +87,11 @@ internal static class Panels
     static TextBlock Dim(string text, double size = 11) =>
         new() { Text = text, Foreground = Brush.Parse("#59FFFFFF"), FontSize = size, VerticalAlignment = VerticalAlignment.Center };
 
-    static ScrollViewer Scroll(Control content) =>
+    internal static ScrollViewer Scroll(Control content) =>
         new() { Content = content, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
 
     /// <summary>The line the page shows when a list has nothing in it, in its words.</summary>
-    static Control Empty(string text) => new TextBlock
+    internal static Control Empty(string text) => new TextBlock
     {
         // #nomods: rgba(255,255,255,.25), 13px, centred, 24px of padding
         Text = text,
@@ -616,7 +616,7 @@ internal static class Panels
         return menu;
     }
 
-    static MenuItem Item(string header, Action onClick)
+    internal static MenuItem Item(string header, Action onClick)
     {
         var item = new MenuItem { Header = header };
         item.Click += (_, _) => onClick();
@@ -1519,7 +1519,8 @@ internal static class Panels
     // `NotYet(...)` in this backend — only the byte patches exist (Fixes.Defs), so only those are
     // offered. The others come back when they are implemented, not before.
     /// <summary>
-    /// The five fixes the page lists, in its order, with its wording.
+    /// The fixes the page lists, in its order, with its wording. ("Allow removing enemies from
+    /// custom levels" is gone: the in-game add-on always does it, so there is nothing to switch.)
     /// </summary>
     /// <remarks>
     /// ⚠ THREE OF THESE ARE NOT IMPLEMENTED IN THIS BACKEND. `openal`, `ssao` and `dxvk` are
@@ -1536,12 +1537,9 @@ internal static class Panels
          + "one, otherwise fetches OpenAL Soft."),
         ("hidfix", "Input polling stutter fix", FixKind.Toggle,
          "The small freeze every ~2 seconds. The game stalls its own update loop re-polling input "
-         + "devices — about 110 ms with the GPU idle, which is why DXVK does not help. One byte in "
-         + "ninja.exe skips that call, and turning it off restores the original exactly."),
-        ("nullfix", "Allow removing enemies from custom levels", FixKind.Toggle,
-         "Only needed if you build levels. Switching an enemy off crashes the load, because the "
-         + "game writes a back-pointer through a null pointer. Sixteen bytes are rewritten with a "
-         + "null test, so shipped levels behave exactly as before."),
+         + "devices — about 110 ms with the GPU idle, which is why DXVK does not help. The in-game "
+         + "console skips that call while you play; ninja.exe itself is never changed. Takes effect "
+         + "at the next Launch."),
         ("ssao", "Ambient Occlusion (NVIDIA)", FixKind.Tool,
          "Adds soft contact shading where surfaces meet, so the low-poly characters look rounded "
          + "instead of faceted — no texture or model changes. Your driver already has this; it "

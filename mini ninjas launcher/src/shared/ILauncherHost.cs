@@ -25,6 +25,9 @@ public interface ILauncherHost
     /// <summary>One line of progress for the person watching.</summary>
     void Status(string msg);
 
+    /// <summary>Something went wrong and the person has to see it: a box, where there is one.</summary>
+    void Problem(string title, string text) => Status(title + ": " + text.ReplaceLineEndings(" "));
+
     /// <summary>Run script in the HTML interface. A native window interprets what it can.</summary>
     void CallJs(string js);
 

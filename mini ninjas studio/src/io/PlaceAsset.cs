@@ -490,6 +490,9 @@ static class PlaceAsset
         return new PrmPart { Verts = verts, Idx = idx, VCount = 8, Stride = stride, Words = words, Sidecar = [8, 0, 8, 0], Material = d.Material, Txid = 0, Name = Prm.CollisionMaterial, Collision = true };
     }
 
+    /// <summary>Mesh description word 7 of a pass that collides but is never drawn (every `_Glacier/Collision` hull).</summary>
+    const uint CollisionOnly = 0x00800000;
+
     static void SetDescFlags(byte[] prm, int desc, uint bits)
     {
         var (toc, _) = Prm.Toc(prm);
@@ -698,6 +701,7 @@ static class PlaceAsset
             var (ntoc, _) = Prm.Toc(newPrm);
             if (Prm.Chunk(newPrm, ntoc, hj, 64) is { } po)
             {
+                if (!lv.HijackedBoxes.ContainsKey(hj)) lv.HijackedBoxes[hj] = [.. Enumerable.Range(0, 6).Select(a => (double)LE32.F(newPrm, po + 32 + a * 4))];
                 LE32.PutU(newPrm, po + 20, (uint)app.Descs.Count);
                 LE32.PutU(newPrm, po + 24, (uint)app.List);
                 for (int a = 0; a < 6; a++) LE32.PutF(newPrm, po + 32 + a * 4, (float)app.BBox[a]);
@@ -825,7 +829,16 @@ static class PlaceAsset
     /// or imported, as a prop placement does). Nothing is repointed: the caller decides what draws it.
     /// Returns its new prim, its collision desc ids (a box hull when it ships none) and its local box.
     /// </summary>
-    public static (int Prim, List<int> CollDescs, double[] BBox) AppendAsset(LevelFile lv, string assetsDir, string assetId, Dictionary<string, Source> levels)
+    /// <param name="lift">
+    /// Every vertex moved DOWN by this much (collision included), so the object drawing it can stand
+    /// that much higher and look the same: a breakable's loot pops from its object's position, and a
+    /// destroyed tent's has to pop above the canvas, not under it (Breakables.Apply).
+    /// </param>
+    /// <param name="catchLoot">
+    /// The stage the loot pops onto: a second prim is appended, its FLOOR (see below), for a static
+    /// host to carry (<see cref="Breakables"/>).
+    /// </param>
+    public static (int Prim, List<int> CollDescs, double[] BBox, int FloorPrim, List<int> FloorDescs) AppendAsset(LevelFile lv, string assetsDir, string assetId, Dictionary<string, Source> levels, double lift = 0, bool catchLoot = false)
     {
         var aj = Path.Combine(assetsDir, "entities", assetId, "asset.json");
         var rec = JsonNode.Parse(PyStudio.JsonText(aj)) as JsonObject ?? throw new InvalidOperationException("no asset.json");
@@ -840,18 +853,81 @@ static class PlaceAsset
             if (vis.Count > 0 && PartsId(vis) == assetId) { src = cand; parts = allp; srcPrim = prim; break; }
         }
         if (src is null) throw new InvalidOperationException($"could not read {name} from any level it was found in");
-        if (!parts.Any(p => p.Collision) && BoxHull(parts) is { } hull) parts = [.. parts, hull];
+        // THE HITBOX AS IT SHIPS: every pass the source's own collision record tests, each with its own
+        // collision bits (desc word 5). ⚠ The game's tent splits the work (C04/C06/C08, all 3 stages):
+        // its "_Glacier/Collision" hull is 0x70 -- characters only -- while the canvas, flags and poles
+        // are 0x102 and in the record too, so an ARROW or a sword lands on the canvas: Fabric, whose
+        // arrows stick (ZProjectileArrow::CanArrowStickInMaterial), with Fabric's hit effect. This used
+        // to put only the hull in the record and OR 0x102 into it, so every hit landed on the hidden
+        // hull -- material "Default": arrows bounced off and the hit effect was Default's (the author
+        // 2026-12-08: "the material doesent hold arrows" / "tree cut effect"). Only an asset whose source
+        // has no record still gets the old hull (its own collision pass, or a box) made hittable.
+        var hitDescs = Coll.RecordDescs(src.Prm, src.Oct, srcPrim);
+        bool asShipped = hitDescs.Count > 0 && parts.Any(p => p.Desc != 0 && hitDescs.Contains(p.Desc));
+        if (!asShipped && !parts.Any(p => p.Collision) && BoxHull(parts) is { } hull) parts = [.. parts, hull];
+        if (lift != 0)
+            foreach (var p in parts)
+            {
+                p.Verts = (byte[])p.Verts.Clone();   // the source level's bytes stay as they are
+                for (int i = 0; i < p.VCount; i++) LE32.PutF(p.Verts, i * p.Stride + 4, (float)(LE32.F(p.Verts, i * p.Stride + 4) - lift));
+            }
         var (stoc, _) = Prm.Toc(src.Prm);
         var words = LE32.Words(src.Prm, Prm.Chunk(src.Prm, stoc, srcPrim, 64)!.Value, 16);
         var prm = lv.Get(".prm"); var mat = lv.Get(".mat"); var tex = lv.Get(".tex");
         var chosen = ResolveMaterials(prm, ref mat, ref tex, parts, src.Mat, src.Tex, name.Length > 20 ? name[..20] : name);
-        var app = Prm.AppendPropChunks(prm, parts, q => chosen[q], words);
-        var coll = parts.Select((q, k) => (q, k)).Where(t => t.q.Collision).Select(t => app.Descs[t.k]).ToList();
-        foreach (var d in coll) SetDescFlags(app.Prm, d, 0x102);
+        var app = Prm.AppendPropChunks(prm, parts, q => chosen[q], words, doubleSheets: false);
+        List<int> coll;
+        if (asShipped)
+            coll = [.. parts.Select((q, k) => (q, k)).Where(t => t.q.Desc != 0 && hitDescs.Contains(t.q.Desc)).Select(t => app.Descs[t.k])];
+        else
+        {
+            coll = [.. parts.Select((q, k) => (q, k)).Where(t => t.q.Collision).Select(t => app.Descs[t.k])];
+            foreach (var d in coll) SetDescFlags(app.Prm, d, 0x102);
+        }
+        // ⚠ THE LOOT ONLY LANDS ON THE STATIC WORLD. A dropped coin's line test (ZPopItem::FrameUpdate →
+        // ZTreeGroup::ChkLineColi, mask 2) passes 0 for the flag that makes ZCollisionBase::CalcLineColi_
+        // run its DYNAMIC pass (vt+0x58), so it is tested against the static bound trees (.oct) alone.
+        // The game's tent groups are BOUNDING_Static -- C06's Tent_Destroyed has its own entry there,
+        // switched off at load like ours -- but a tent here rides a vase's group, which is
+        // BOUNDING_DynamicAutoAssign: the player and arrows stand on and stick in its stages, the coins
+        // fall straight through the canvas (the author 2026-12-08: "the tent with flag sometimes has the coins
+        // randomly falling below the tent and under the terrain" / "still falls frouh" -- Builder 12's
+        // reversed twins on the drawn stage were dynamic too, so they caught nothing). So this stage
+        // also gets a FLOOR: its coin-solid surfaces (bit 0x2: the canvas, flag and poles, both
+        // windings) in a prim of their own whose every pass only collides (desc word 7 = 0x00800000, as
+        // the game's own collision-only passes are flagged), for a static host to carry where the stage
+        // is drawn (Breakables.Floor). Same materials, so a coin hitting it sounds like the canvas.
+        int floorPrim = 0; List<int> floorDescs = [];
+        if (catchLoot)
+        {
+            var floor = new List<PrmPart>();
+            foreach (var p in parts)
+            {
+                bool coin = asShipped
+                    ? !p.Collision && p.Desc != 0 && hitDescs.Contains(p.Desc) && p.Words.Length > 7 && (p.Words[5] & 0x2) != 0
+                    : p.Collision && p.Words.Length > 7;
+                if (!coin) continue;
+                foreach (var idx in Prm.ReversedIdx(p.Idx) is { } rev ? [p.Idx, rev] : new[] { p.Idx })
+                {
+                    var w = (uint[])p.Words.Clone(); w[7] = CollisionOnly;
+                    if (!asShipped) w[5] |= 0x102;
+                    var f = new PrmPart { Desc = p.Desc, Verts = p.Verts, Idx = idx, VCount = p.VCount, Stride = p.Stride, Material = p.Material, Flags = p.Flags,
+                                          Words = w, Sidecar = p.Sidecar, Name = p.Name, Txid = p.Txid, Helper = p.Helper, MatTwoSided = true };
+                    chosen[f] = chosen[p];
+                    floor.Add(f);
+                }
+            }
+            if (floor.Count > 0)
+            {
+                var fapp = Prm.AppendPropChunks(app.Prm, floor, q => chosen[q], words, doubleSheets: false);
+                app = (fapp.Prm, app.Prim, app.Descs, app.List, app.BBox);
+                floorPrim = fapp.Prim; floorDescs = fapp.Descs;
+            }
+        }
         lv.Set(".prm", app.Prm); lv.Set(".mat", mat); lv.Set(".tex", tex);
         var visPts = parts.Where(p => !p.Collision).SelectMany(p => p.Positions()).ToList();
         double[] bb = visPts.Count > 0 ? [visPts.Min(q => q.X), visPts.Min(q => q.Y), visPts.Min(q => q.Z), visPts.Max(q => q.X), visPts.Max(q => q.Y), visPts.Max(q => q.Z)] : app.BBox;
-        return (app.Prim, coll, bb);
+        return (app.Prim, coll, bb, floorPrim, floorDescs);
     }
 
     /// <summary>asset_library.parts_id: one sha1 over the visible passes, in order.</summary>

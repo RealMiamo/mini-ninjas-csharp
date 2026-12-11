@@ -23,7 +23,7 @@ public sealed class Api
 {
     // Continues the Python launcher's series (it shipped 2.1), rather than restarting at 3.0:
     // the updater compares versions numerically, and users see one continuous history.
-    public const string CurrentVersion = "2.4";
+    public const string CurrentVersion = "2.5";
 
     /// <summary>
     /// The window this backend is behind — the Edge interface or the native one.
@@ -109,6 +109,31 @@ public sealed class Api
         version = CurrentVersion,
     };
 
+    // ── the skins and the account ───────────────────────────────────────────────────────────
+    Skins.SkinInventory? _skins;
+    Accounts? _accounts;
+
+    /// <summary>The Inventory: the skins there are and which are worn (skins.db).</summary>
+    public Skins.SkinInventory Wardrobe => _skins ??= new Skins.SkinInventory(AppDir, ModsDir, EnabledModNames,
+        on =>
+        {
+            var cfg = LoadConfig();
+            cfg["enabled_mods"] = new JsonArray([.. on.Select(x => (JsonNode)x)]);
+            SaveConfig(cfg);
+        },
+        fn =>
+        {
+            if (_gbLinks.Count == 0) _gbLinks = LoadGbLinks();
+            return _gbLinks.GetValueOrDefault(fn) is { } l ? (l.name, l.author) : null;
+        });
+
+    /// <summary>Logging in (a name and a password, kept on this PC).</summary>
+    public Accounts Accounts => _accounts ??= new Accounts();
+
+    /// <summary>The mods that are switched on, in order.</summary>
+    public static List<string> EnabledModNames() =>
+        [.. (LoadConfig()["enabled_mods"] as JsonArray ?? []).Select(x => x?.ToString() ?? "").Where(x => x.Length > 0)];
+
     static readonly string[] ImgExt = [".jpg", ".jpeg", ".png", ".bmp", ".webp"];
 
     /// <summary>
@@ -185,7 +210,15 @@ public sealed class Api
 
     public object save_cfg(JsonNode? cfg)
     {
-        if (cfg is JsonObject o) SaveConfig(o);
+        // the interface sends back the config as it read it: what the backend keeps in there stays
+        if (cfg is JsonObject o)
+        {
+            if (LoadConfig()["fixes"] is { } mine) o["fixes"] = mine.DeepClone();
+            SaveConfig(o);
+            // a mod ticked or unticked dresses or undresses the ninjas (only once the Inventory is in use:
+            // until then there is no hurry, it looks when it is opened and when the game is launched)
+            if (_skins is { } skins) _ = Task.Run(() => { try { skins.Notice(); } catch { } });
+        }
         // the achievement toggle takes effect immediately rather than at the next launch
         try { if (_achvWatch is null) StartAchievementWatch(); else StartOrStopAchievementWatch(); } catch { }
         return new { ok = true };
@@ -720,6 +753,7 @@ public sealed class Api
         try
         {
             if (!IsGame(gamePath)) return Fail("that folder has no ninja.exe in it");
+            BeginLaunchLog(gamePath!, modPaths);
 
             // ⚠ A RUNNING GAME HOLDS THE LEVEL ARCHIVES OPEN. Rewriting them then fails with
             // "Access to the path is denied", once per archive, which says nothing about the real
@@ -730,15 +764,23 @@ public sealed class Api
                 return Fail($"Mini Ninjas is already running ({running.Count} window(s)) and is holding " +
                             "the level files open. Close the game, then press Launch again.");
 
-            Host?.Status("Reading the game's levels…");
+            Say("Reading the game's levels…");
             var inv = ArchiveInventory.Scan(gamePath!);
             var cache = new CompileCache(CacheDir, new ModCompiler());
             // levels shipped as Mod Studio source are built here, from this game (LevelBaker.cs)
             ModCompiler.LevelBaker ??= new StudioLevelBaker(Path.Combine(AppDir, "cache", "level template"));
+            // and a ninja who is dressed as somebody else in the game (Inventory)
+            ModCompiler.CharacterSkins ??= (who, look, game) => Skins.CharacterSkins.Get(AppDir, game, who, look);
+            ModCompiler.WeaponSkins ??= (weapon, look, game) => Skins.WeaponSkins.Get(AppDir, game, weapon, look);
 
             var compiled = new List<ModOverrides>();
+            var used = new List<string>();
             int liveTextureMods = 0;
-            foreach (var mp in modPaths ?? [])
+            // each mod cut down to the skins of it that are worn (the Inventory)
+            List<string> toBuild = [.. modPaths ?? []];
+            try { Wardrobe.Game = gamePath!; toBuild = await Task.Run(() => Wardrobe.ForLaunch(toBuild)); }
+            catch (Exception e) { Say("note: the skins could not be looked up (" + e.Message + "); using the mods whole."); }
+            foreach (var mp in toBuild)
             {
                 if (!File.Exists(mp)) continue;
 
@@ -752,28 +794,54 @@ public sealed class Api
                 if (IsTpf(mp)) { liveTextureMods++; continue; }
 
                 using var pkg = ModPackage.Open(mp);
-                Host?.Status($"Preparing {pkg.Id}…");
-                compiled.Add(await Task.Run(() => cache.Get(pkg, inv, s => Host?.Status(s.Trim()))));
+                Say($"Preparing {pkg.Id}…");
+                compiled.Add(await Task.Run(() => cache.Get(pkg, inv, s => Say(s.Trim()))));
+                used.Add(cache.KeyOf(pkg, inv));
             }
+            try
+            {
+                // what is kept to make the next launch quick, less what no launch will ever want again
+                var (n, bytes) = await Task.Run(() => cache.Tidy(used, [.. Wardrobe.Tidy(), .. ModFiles().Select(Path.GetFileNameWithoutExtension).OfType<string>()], inv));
+                if (n > 0) Say($"Cleared out {n} old file(s) the launcher had no more use for ({bytes / 1048576.0:n0} MB).");
+            }
+            catch (Exception e) { LaunchLog("the old files could not be cleared out: " + e.Message); }
             if (liveTextureMods > 0)
-                Host?.Status($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
+                Say($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
 
-            Host?.Status("Working out what changed…");
+            Say("Working out what changed…");
             var composed = Composer.Compose(compiled);
             foreach (var c in composed.Conflicts)
-                Host?.Status($"note: {c.WinnerMod} overrides {c.LosesMod} on {c.Key}");
+                Say($"note: {c.WinnerMod} overrides {c.LosesMod} on {c.Key}");
 
             // ⚠ the game copy is mirrored from the install, as before, so the player's own
             // installation is never modded in place
-            Host?.Status("Updating the game files…");
+            Say(File.Exists(Path.Combine(ModdedGame, "ninja.exe")) ? "Updating the game files…"
+                : "Copying the game — only the first time, it can take a few minutes…");
             var state = DeliveryState.Load(StatePath);
-            var (copied, invalidated) = await Task.Run(() => GameMirror.Sync(gamePath!, ModdedGame, state));
+
+            // ⚠ MOD STUDIO'S BUILD & PLAY LEVELS ARE IN THE GAME ONLY FOR THE LAUNCH BUILD & PLAY
+            // MAKES (the author 2026-12-08: "they arent supposed too just be in the game"). The studio records
+            // what it put in (MiniNinjas.Studio.IO.PlayStage); a plain Launch takes it all out first.
+            // Anything this launcher delivered itself stays, whatever the record says.
+            int studioGone = await Task.Run(() => MiniNinjas.Studio.IO.PlayStage.Clear(
+                ModdedGame, rel => state.ArchiveFingerprints.ContainsKey(rel)));
+            if (studioGone > 0)
+                Say($"Took out {studioGone} Mod Studio Build & Play level(s): they are only in the game when Build & Play starts it.");
+
+            var (copied, invalidated) = await Task.Run(() => GameMirror.Sync(gamePath!, ModdedGame, state, CopyProgress()));
             if (invalidated > 0)
-                Host?.Status($"{invalidated} file(s) were refreshed from the game and will be re-patched.");
+                Say($"{invalidated} file(s) were refreshed from the game and will be re-patched.");
             var deliverer = new FileDeliverer(gamePath!, ModdedGame);
-            var plan = await Task.Run(() => deliverer.Apply(composed, state, s => Host?.Status(s)));
+            var plan = await Task.Run(() => deliverer.Apply(composed, state, s => Say(s)));
             state.Save(StatePath);
-            Host?.Status(plan.Touches == 0 ? "Already up to date." : $"Updated {plan.Touches} file(s).");
+            Say(plan.Touches == 0 ? "Already up to date." : $"Updated {plan.Touches} file(s).");
+
+            // ⚠ ninja.exe GOES IN AS IT SHIPPED: a byte an older launcher changed breaks its signature,
+            // and Smart App Control then refuses to start it (see Fixes). Only OUR copy is put back.
+            KeepFixChoices();
+            var exeState = await Task.Run(() => Fixes.Restore(Path.Combine(ModdedGame, "ninja.exe")));
+            LaunchLog("ninja.exe: " + exeState);
+            WriteFixList();
 
             // ⚠ THE MENU IS REBUILT EVERY LAUNCH, INCLUDING WHEN NOTHING IS ENABLED. The levels
             // are delivered as files, but reaching them needs a button in the game's own menu - and
@@ -790,15 +858,22 @@ public sealed class Api
                 Switch("enable_custom_levels_menu"),
                 (modPaths ?? []).Where(File.Exists),
                 Switch("enable_servers_menu"));
-            if (menuNote.Length > 0) Host?.Status(menuNote);
+            if (menuNote.Length > 0) Say(menuNote);
 
-            Host?.Status("Starting the game…");
-            StartGame();
+            Say("Starting the game…");
+            // (off the UI thread: the event-log read below can take a moment)
+            var problem = await Task.Run(StartGame);
+            if (problem is not null) return Fail(problem);
             Host?.CallJs("window.__launchEnable && window.__launchEnable()");
             return new { ok = true };
         }
-        catch (NotPortedException e) { return Fail(e.Message); }
-        catch (Exception e) { return Fail(Explain(e)); }
+        catch (NotPortedException e) { EndLaunch(); return Fail(e.Message); }
+        catch (Exception e)
+        {
+            var why = Explain(e) + BlockedText(_launchUtc);   // "the file contains a virus" and the like
+            EndLaunch();
+            return Fail(why);
+        }
     }
 
     /// <summary>
@@ -870,6 +945,13 @@ public sealed class Api
     /// every switch on the Features tab wrote itself into config.json and was then thrown away.
     /// The mapping is the one the Python launcher uses, kept in step with it.
     /// </remarks>
+    /// <summary>Tell the in-game console which crosshair each ninja aims with (<see cref="Skins.Crosshairs.Write"/>). Also while the game runs.</summary>
+    public void WriteCrosshairs()
+    {
+        try { Wardrobe.Crosshairs.Write(ModdedGame); }
+        catch (Exception e) { LaunchLog("the crosshairs could not be written: " + e.Message); }
+    }
+
     /// <summary>
     /// Tell the overlay which .tpf texture mods are switched on.
     /// </summary>
@@ -1063,88 +1145,259 @@ public sealed class Api
         };
     }
 
+    // ── starting the game ───────────────────────────────────────────────────────────────────
+    //
+    // ⚠ THE LAUNCHER STARTS ninja.exe ITSELF (2026-12-09). It used to hand that to a hidden
+    // tools\mninject.exe and never look back: when Windows Defender stopped either of them, the
+    // button just went back to "Launch" and a player could only report "it stops working" (the author's
+    // laptop). Now there is no hidden helper in between, the game is watched while it starts, and
+    // anything that goes wrong is said in a box with the reason (and in "launch log.txt").
+    // mninject.exe still ships: the session server and Mod Studio's Build & Play start copies with it.
+
+    static string LaunchLogPath => Path.Combine(AppDir, "launch log.txt");
+    /// <summary>There while a launch is on its way; still there at the next start = it never finished.</summary>
+    static string LaunchMarker => Path.Combine(AppDir, "cache", "launching.txt");
+    static readonly Lock _logLock = new();
+    DateTime _launchUtc = DateTime.UtcNow;
+    Task? _watching;
+
+    /// <summary>For tests (--dump): launch, and stay until the launch has been watched to its end.</summary>
+    public async Task<object> launch_and_watch(string? gamePath)
+    {
+        var r = await launch(gamePath, null, null, null);
+        if (_watching is { } w) await w;
+        return new { launch = r, log = File.Exists(LaunchLogPath) ? File.ReadAllLines(LaunchLogPath) : [] };
+    }
+
+    void LaunchLog(string msg)
+    {
+        try { lock (_logLock) File.AppendAllText(LaunchLogPath, $"{DateTime.Now:HH:mm:ss}  {msg}{Environment.NewLine}"); }
+        catch { }
+    }
+
+    void Say(string msg) { LaunchLog(msg); Host?.Status(msg); }
+
+    void BeginLaunchLog(string gamePath, string[]? modPaths)
+    {
+        _launchUtc = DateTime.UtcNow;
+        try
+        {
+            File.WriteAllText(LaunchLogPath, $"Mini Ninjas Magic Mod Launcher {CurrentVersion}   {DateTime.Now:yyyy-MM-dd HH:mm:ss}   {Environment.OSVersion}{Environment.NewLine}");
+            Directory.CreateDirectory(Path.GetDirectoryName(LaunchMarker)!);
+            File.WriteAllText(LaunchMarker, _launchUtc.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch { }
+        LaunchLog("launcher in " + AppDir);
+        LaunchLog("game in " + gamePath);
+        LaunchLog($"{modPaths?.Length ?? 0} mod(s) on");
+    }
+
+    static void EndLaunch() { try { File.Delete(LaunchMarker); } catch { } }
+
+    /// <summary>"Copying the game: 2.1 of 7.6 GB" -- only for a copy big enough to be waited for.</summary>
+    Action<long, long> CopyProgress()
+    {
+        long last = -1;
+        return (done, total) =>
+        {
+            if (total < 300L << 20) return;
+            if (last >= 0 && done < total && Environment.TickCount64 - last < 250) return;
+            last = Environment.TickCount64;
+            Host?.Status($"Copying the game: {done / 1073741824.0:0.0} of {total / 1073741824.0:0.0} GB. " +
+                         "This happens the first time, or when the game changed.");
+        };
+    }
+
+    /// <summary>What Windows blocked of ours since then, as text to show; "" when nothing.</summary>
+    string BlockedText(DateTime sinceUtc)
+    {
+        var blocks = WindowsBlocks.Since(sinceUtc, AppDir);
+        if (blocks.Count == 0) return "";
+        var text = "\n\nWindows blocked this:\n" + string.Join("\n", blocks);
+        LaunchLog(text.Trim());
+        return text;
+    }
+
+    /// <summary>For checking what would be shown: everything blocked in the last N minutes.</summary>
+    public object windows_blocks(int minutes) =>
+        WindowsBlocks.Since(DateTime.UtcNow.AddMinutes(-Math.Max(1, minutes)), AppDir).Select(b => b.ToString()).ToArray();
+
     /// <summary>
-    /// Start the game with the in-game overlay hooked in.
+    /// The last launch never finished AND Windows blocked something of ours during it: what to show
+    /// now. Null otherwise. (Defender can end the launcher itself, so it cannot always say so then.)
     /// </summary>
-    /// <remarks>
-    /// ⚠ THE GAME MUST BE SPAWNED SUSPENDED. The overlay patches ninja.exe's Direct3DCreate9
-    /// IMPORT, which only works if it is in place before the game calls it — injecting into an
-    /// already-running game is too late, the device exists and its creation can never be caught.
-    /// mninject is a separate 32-bit exe because a 64-bit process cannot inject this way: its
-    /// kernel32 is the 64-bit one, at a different base than the WOW64 kernel32 the game uses.
-    /// </remarks>
-    bool StartWithOverlay(string exe)
+    public string? unfinished_launch()
     {
         try
         {
-            var inject = Path.Combine(AppDir, "tools", "mninject.exe");
-            var dll = Path.Combine(AppDir, "tools", "MiniNinjasOverlay.dll");
-            if (!File.Exists(inject) || !File.Exists(dll)) return false;
-            // ⚠ THE ACHIEVEMENT SETTING MUST NOT DECIDE WHETHER THE OVERLAY GOES IN. It used to
-            // `return false` here when popups were off, which silently took the in-game console AND
-            // the fast-input fix with it — and in a release, where there is no Python worker to fall
-            // back to, that means a plain start and a window that takes ~40 seconds to appear. One
-            // unticked checkbox, three unrelated things broken. Popups off now only means no sound
-            // and no watcher; everything else the overlay does still happens.
-            // "-nopopup" is the overlay's sentinel for "popups off"; see Entry.OverlayStart.
-            var snd = AchvPopupOn() ? AchvSoundFile() ?? "-" : "-nopopup";
-            var psi = new ProcessStartInfo(inject)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = ModdedGame,
-            };
-            foreach (var a in new[] { "--spawn", dll, snd, exe, "--resume-delay", "2500" })
-                psi.ArgumentList.Add(a);
-
-            // ⚠ ORDINARY PLAY IS FULLSCREEN AT THE GAME'S OWN RESOLUTION. The session server
-            // writes `Window` + `Resolution 1280 720` into main.ini so two copies can share the
-            // screen with their movies laid out correctly; a copy of that left behind would make
-            // this launch render 720p on a 1080p screen, which looks zoomed in. Stripping both
-            // lines here means a normal launch can never inherit it.
-            StripWindowMode(Path.Combine(ModdedGame, "main.ini"));
-            // ⚠ AND THE GAME'S OWN COPY, which is the one that actually decides. The game writes
-            // its display settings beside its saves, and a `Window` line there outlives the game
-            // folder entirely — one windowed session and every later launch is windowed, with
-            // nothing in the game folder to explain why.
-            foreach (var p2 in UserInis()) StripWindowMode(p2);
-
-            WriteTpfList();
-
-            // ⚠ NO PYTHON WORKER ANY MORE, AND THAT IS A REMOVAL, NOT AN OVERSIGHT. It used to be
-            // started here (attach-only) for two things, and the overlay now does both:
-            //   * the input fix — InputBlock.InstallFastInput does the HID name-lookup stub, so
-            //     the window comes up in ~3.6s instead of ~41s with nothing else running;
-            //   * the in-game Servers page — which this build deliberately does NOT have:
-            //     CustomLevelsMenu strips that button, so the worker's own menu writer was adding
-            //     a page back that the launcher then removed, and whichever ran last won.
-            // Sessions are reached from the console instead (`servers`, then `join 1`).
-            Process.Start(psi);
-            return true;
+            if (!File.Exists(LaunchMarker)) return null;
+            bool known = long.TryParse(File.ReadAllText(LaunchMarker), out var ticks);
+            EndLaunch();
+            if (!known) return null;
+            var text = BlockedText(new DateTime(ticks, DateTimeKind.Utc));
+            return text.Length == 0 ? null : "The last launch did not finish." + text + WhatToDo;
         }
-        catch { return false; }
+        catch { return null; }
+    }
+
+    /// <summary>What the in-game console is told at the start (its Options.cs).</summary>
+    string OverlayArgs()
+    {
+        bool popups = AchvPopupOn();
+        var sound = popups ? AchvSoundFile() : null;
+        string looks = "";
+        // a ninja dressed as another character: the other players are to see them so too
+        try { looks = string.Join(",", Skins.CharacterSkins.All.Where(l => Wardrobe.Worn(l.Part).Id == l.Id).Select(l => l.Who + ":" + l.Key)); }
+        catch { }
+        if (looks.Length == 0) return popups ? sound ?? "-" : "-nopopup";
+        return (!popups ? "nopopup" : sound is null ? "popups" : "snd=" + sound) + ";as=" + looks;
+    }
+
+    const string WhatToDo = "\n\nPress Copy and send this text as a report, so it can be fixed in the launcher.";
+
+    /// <summary>Start the game. Null when it is on its way, else what to tell the player.</summary>
+    /// <remarks>
+    /// ⚠ THE ACHIEVEMENT SETTING MUST NOT DECIDE WHETHER THE OVERLAY GOES IN: popups off only means
+    /// no sound and no watcher ("-nopopup", see Entry.OverlayStart). The overlay is also the console
+    /// and the fast-input fix, without which the window takes ~40 seconds to appear.
+    /// </remarks>
+    string? StartGame()
+    {
+        var exe = Path.Combine(ModdedGame, "ninja.exe");
+        if (!File.Exists(exe))
+        {
+            var t = "The launcher's copy of the game has no ninja.exe in it." + BlockedText(_launchUtc) + WhatToDo;
+            EndLaunch();
+            return t;
+        }
+
+        // ⚠ ORDINARY PLAY IS FULLSCREEN AT THE GAME'S OWN RESOLUTION. The session server writes
+        // `Window` + `Resolution 1280 720` into main.ini so two copies can share the screen; a copy of
+        // that left behind would make this launch render 720p on a 1080p screen. AND the game keeps a
+        // main.ini beside its saves, which is the one that actually decides.
+        StripWindowMode(Path.Combine(ModdedGame, "main.ini"));
+        foreach (var p2 in UserInis()) StripWindowMode(p2);
+        WriteTpfList();
+        WriteCrosshairs();
+
+        // the add-on: our dinput8.dll beside the game, which the game loads itself (src/proxy)
+        var dll = Path.Combine(AppDir, "tools", "MiniNinjasOverlay.dll");
+        var proxy = Path.Combine(AppDir, "tools", "mn_dinput8.dll");
+        string? without = !File.Exists(dll) ? "tools\\MiniNinjasOverlay.dll is missing"
+                        : !File.Exists(proxy) ? "tools\\mn_dinput8.dll is missing"
+                        : GameStart.PlaceProxy(proxy, ModdedGame, LaunchLog);
+        if (without is not null) LaunchLog("starting without the in-game console: " + without);
+
+        System.Diagnostics.Process? game;
+        try
+        {
+            game = GameStart.Start(exe, without is null ? dll : null,
+                OverlayArgs());
+        }
+        catch (Exception e)
+        {
+            int code = e is System.ComponentModel.Win32Exception w ? w.NativeErrorCode : 0;
+            Thread.Sleep(3000);                    // Windows writes down what it blocked a moment later
+            var t = code switch
+                    {
+                        4551 => "Windows Smart App Control would not let the game start (error 4551).",
+                        225 or 226 => $"Your antivirus would not let the game start (error {code}).",
+                        _ => $"Windows would not start the game: {e.Message}" + (code != 0 ? $" (error {code})" : ""),
+                    }
+                    + BlockedText(_launchUtc) + WhatToDo;
+            EndLaunch();
+            return t;
+        }
+        if (game is null) { EndLaunch(); return "Windows did not start the game." + WhatToDo; }
+        LaunchLog($"game started, process {game.Id}, {(without is null ? "with" : "WITHOUT")} the in-game console");
+        if (without is not null)
+            Host?.Problem("The game started without the console",
+                $"The in-game console, menus and multiplayer are not in this time, and the window may take ~40 seconds to appear.\n\nWhy: {without}."
+                + BlockedText(_launchUtc) + WhatToDo);
+        bool overlay = without is null;
+        var since = _launchUtc;
+        _watching = Task.Run(() => WatchStart(game, since, overlay));
+        return null;
     }
 
     /// <summary>
-    /// Start the game.
+    /// The first two minutes of a launch: did the game stay up, did the add-on come in, did Windows
+    /// block anything. Says so when not. (On 2026-12-03 Defender acted 20 to 50 s after the start.)
     /// </summary>
-    /// <remarks>
-    /// ⚠ THERE IS NO PYTHON FALLBACK ANY MORE. This used to hand the whole launch to the Python
-    /// Frida worker when the overlay could not be injected, which meant the launcher silently
-    /// depended on a second app being present in a dev tree — exactly the kind of hidden
-    /// dependency nothing we ship may have. If the overlay is missing, the game still starts and
-    /// the person is told what they are missing and that it is worth reporting.
-    /// </remarks>
-    void StartGame()
+    void WatchStart(System.Diagnostics.Process game, DateTime since, bool overlay)
     {
-        var exe = Path.Combine(ModdedGame, "ninja.exe");
-        if (StartWithOverlay(exe)) return;
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool ended = false, asked = false;
+            while (sw.Elapsed < TimeSpan.FromSeconds(120) && !(ended = game.WaitForExit(1000)))
+            {
+                if (!overlay || asked || sw.Elapsed < TimeSpan.FromSeconds(20)) continue;
+                asked = true;
+                var log = Path.Combine(ModdedGame, "overlay.log");
+                bool came = File.Exists(log) && File.GetLastWriteTimeUtc(log) >= since;
+                LaunchLog(came ? "the in-game console is in" : "the game is running but the in-game console did NOT load");
+                if (!came) Host?.Status("The game is running, but the in-game console did not load into it.");
+            }
+            uint code = 0;
+            int ran = (int)sw.Elapsed.TotalSeconds;
+            if (ended)
+            {
+                try { code = unchecked((uint)game.ExitCode); } catch { }
+                LaunchLog($"the game closed after {ran} s (code 0x{code:X8})");
+                Thread.Sleep(4000);                // Windows writes down what it blocked a moment later
+            }
+            else LaunchLog("still running after 2 minutes: all good");
 
-        Host?.Status("The in-game overlay could not be started, so there is no console and no " +
-                     "input fix — the window may take ~40 seconds to appear. tools\\mninject.exe " +
-                     "and tools\\MiniNinjasOverlay.dll are what is missing; please report this.");
-        Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = ModdedGame });
+            var blocked = BlockedText(since);
+            EndLaunch();
+
+            // ⚠ WINDOWS REFUSED OUR dinput8.dll. The game imports it, so a refused dll is a game that
+            // never starts (0xC0E90002 from Smart App Control, 0xC0000428 unsigned). Better the plain
+            // game than nothing: take ours away and start it without the console.
+            if (ended && overlay && ran < 30 &&
+                (code is 0xC0E90002 or 0xC0000428 || blocked.Contains("dinput8.dll", StringComparison.OrdinalIgnoreCase)))
+            {
+                LaunchLog("Windows refused the in-game console; starting the plain game");
+                bool plain = false;
+                try
+                {
+                    GameStart.RemoveProxy(ModdedGame);
+                    using var g2 = GameStart.Start(Path.Combine(ModdedGame, "ninja.exe"), null, "-");
+                    plain = g2 is not null && !g2.WaitForExit(5000);
+                }
+                catch (Exception e) { LaunchLog("the plain game did not start either: " + e.Message); }
+                LaunchLog(plain ? "the plain game is running" : "the plain game did not stay up either");
+                Host?.Problem(plain ? "The game started without the console" : "Windows stopped the game",
+                    (plain ? "Windows would not load the launcher's in-game console, so the game was started without it: no console, no LAN or multiplayer, and the window may take ~40 seconds to appear."
+                           : "Windows would not load the launcher's in-game console, and the game did not start without it either.")
+                    + (WindowsBlocks.SmartAppControlOn()
+                        ? "\n\nThis PC has Windows Smart App Control on. It only lets in files that are signed or that Microsoft already knows, and the launcher's are not signed."
+                        : "") + blocked + WhatToDo);
+                return;
+            }
+            if (blocked.Length > 0)
+                Host?.Problem(ended ? "Windows stopped the game" : "Windows blocked something", (ended
+                    ? $"The game was closed {ran} seconds after it started."
+                    : "The game is running, but Windows blocked part of it.") + blocked + WhatToDo);
+            else if (ended && (ran < 8 || code >= 0x80000000))
+                Host?.Problem("The game closed by itself", ExitReason(code, ran) + WhatToDo);
+        }
+        catch (Exception e) { LaunchLog("watching the game failed: " + e.Message); EndLaunch(); }
+        finally { game.Dispose(); }
     }
+
+    static string ExitReason(uint code, int ran) => code switch
+    {
+        0xC0000135 => "Windows says a file the game needs is not on this PC, usually part of DirectX. " +
+                      "Start Mini Ninjas once from Steam (Steam installs what is missing), then press Launch here again.",
+        0xC0000142 => "One of the files the game needs could not start (0xC0000142). Start Mini Ninjas once from Steam, " +
+                      "then press Launch here again.",
+        0xC0E90002 => "Windows Smart App Control refused one of the game's files (0xC0E90002).",
+        0xC0000428 => "Windows refused one of the game's files because it is not signed (0xC0000428).",
+        0xC0000005 => $"The game crashed {ran} seconds after it started (0xC0000005).",
+        _ => $"The game closed {ran} seconds after it started (code 0x{code:X8}). If another copy of Mini Ninjas is open, close it first.",
+    };
 
     // ── shell helpers ───────────────────────────────────────────────────────────────────────
     public static void OpenExternal(string url)
@@ -1450,33 +1703,66 @@ public sealed class Api
         if (id is null || !Fixes.Defs.TryGetValue(id, out var fx))
             return new { ok = true, kind = "dll", total = 0, on = 0, off = 0,
                          installed = false, enabled = false, partial = false };
-        var dirs = Fixes.TargetDirs(LoadConfig()["game_path"]?.ToString(), ModdedGame);
-        var states = dirs.Select(d => Fixes.State(Path.Combine(d, fx.File), fx.Patches)).ToList();
-        int on = states.Count(x => x == "on");
-        int known = states.Count(x => x is not null);
+        bool on = FixOn(fx.Id);
         return new
         {
-            ok = true, kind = "patch", total = dirs.Count, on, off = known - on,
-            installed = known > 0,                       // patchable at all == "present"
-            enabled = on > 0 && on == dirs.Count,
-            partial = on > 0 && on != dirs.Count,
+            ok = true, kind = "memory", total = 1, on = on ? 1 : 0, off = on ? 0 : 1,
+            installed = true, enabled = on, partial = false,
         };
+    }
+
+    /// <summary>
+    /// Is this fix switched on? Kept in config.json ("fixes"); the in-game add-on does the work.
+    /// </summary>
+    /// <remarks>
+    /// Older launchers wrote the fix into ninja.exe and read it back from there, so until the person
+    /// has chosen here, finding it in either exe means they had it on.
+    /// </remarks>
+    static bool FixOn(string id)
+    {
+        if (id == "nullfix") return true;              // always on in the add-on (SquadBackPointer)
+        var cfg = LoadConfig();
+        if ((cfg["fixes"] as JsonObject)?[id] is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+        return Fixes.Defs.TryGetValue(id, out var fx) &&
+               Fixes.TargetDirs(cfg["game_path"]?.ToString(), ModdedGame)
+                    .Any(d => Fixes.State(Path.Combine(d, fx.File), fx.Patches) == "on");
+    }
+
+    static void SetFix(string id, bool on)
+    {
+        var cfg = LoadConfig();
+        if (cfg["fixes"] is not JsonObject f) { f = []; cfg["fixes"] = f; }
+        f[id] = on;
+        SaveConfig(cfg);
+    }
+
+    /// <summary>Write down what was on before the exe it was read from is put back as it shipped.</summary>
+    void KeepFixChoices()
+    {
+        try
+        {
+            if ((LoadConfig()["fixes"] as JsonObject)?["hidfix"] is null && FixOn("hidfix")) SetFix("hidfix", true);
+        }
+        catch { }
+    }
+
+    /// <summary>Tell the in-game add-on which fixes to make in memory (Console/HidFix.cs).</summary>
+    static void WriteFixList()
+    {
+        try
+        {
+            if (Directory.Exists(ModdedGame))
+                File.WriteAllLines(Path.Combine(ModdedGame, "overlay_fixes.txt"), FixOn("hidfix") ? ["hidfix"] : []);
+        }
+        catch { }
     }
 
     public object set_fix_enabled(string? id, bool on)
     {
         if (id is null || !Fixes.Defs.TryGetValue(id, out var fx)) return NotYet("that fix");
-        var dirs = Fixes.TargetDirs(LoadConfig()["game_path"]?.ToString(), ModdedGame);
-        if (dirs.Count == 0) return new { ok = false, error = "no ninja.exe found — set the game folder first" };
-        int changed = 0;
-        foreach (var d in dirs)
-        {
-            try { if (Fixes.Apply(Path.Combine(d, fx.File), fx.Patches, on)) changed++; }
-            catch (UnauthorizedAccessException) { return new { ok = false, error = "close the game first — ninja.exe is in use." }; }
-            catch (IOException) { return new { ok = false, error = "close the game first — ninja.exe is in use." }; }
-            catch (Exception e) { return new { ok = false, error = e.Message }; }
-        }
-        return new { ok = true, changed };
+        try { SetFix(fx.Id, on); WriteFixList(); }
+        catch (Exception e) { return new { ok = false, error = "could not save that: " + e.Message }; }
+        return new { ok = true, changed = 1 };
     }
 
     // a byte patch has nothing to download or delete; the UI only shows install/uninstall for DLLs

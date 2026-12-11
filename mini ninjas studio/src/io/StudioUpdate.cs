@@ -34,7 +34,7 @@ public static class StudioUpdate
     /// the Python studio's update button installs it. Shown in the title, compared by the update check, and written into every
     /// mod it exports ("studio_version", each level's "made_with").
     /// </summary>
-    public const string Version = "1.5";
+    public const string Version = "1.6";
 
     public const string App = "studio";
     public const string Manifest = "studio_files.json";

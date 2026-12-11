@@ -1,11 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
-    ⚠ THIS MUST BE 32-BIT, like the game. A 64-bit process cannot inject by the usual route: its
-    own kernel32 is the 64-bit one, at a different base from the WOW64 kernel32 the game uses, so
-    the LoadLibraryW address it would pass to CreateRemoteThread points at nothing in the target.
-    Being x86 ourselves means our kernel32 IS the target's, and the address is simply correct.
-    The alternative — parsing the target's export table out of its own memory — is far more code
-    for the same answer.
+    mninject no longer injects anything (2026-12-07, Defender quarantined ninja.exe over the old
+    CreateRemoteThread route): it places tools/mn_dinput8.dll beside the game and starts it. See
+    Program.cs. Still x86 because nothing gains from changing it.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -16,6 +13,15 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>mninject</AssemblyName>
+    <!-- who this program is, for anyone (and any antivirus) looking at the file -->
+    <Version>2.5.0</Version>
+    <Product>Mini Ninjas Magic Mod Launcher</Product>
+    <AssemblyTitle>Mini Ninjas Magic Mod Launcher - game starter</AssemblyTitle>
+    <Company>Mini Ninjas Magic Mod Launcher</Company>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- placing the proxy and starting the game: the launcher's own code -->
+    <Compile Include="../shared/GameStart.cs" />
+  </ItemGroup>
 </Project>

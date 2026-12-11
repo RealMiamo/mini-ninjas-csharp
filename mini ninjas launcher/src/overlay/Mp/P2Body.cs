@@ -444,6 +444,7 @@ internal static unsafe class P2Body
         public int Step;            // how far through the build sequence it is
         public IntPtr HeldClip;     // the clip we last activated on it
         public bool Said, SaidAttach, PlacedOnce;
+        public bool BuildQueued;    // its build is waiting for / running on the game thread
         public int Warm;
 
         /// <summary>Where the body is being eased to, and when it was last eased.</summary>
@@ -513,6 +514,7 @@ internal static unsafe class P2Body
         public long CmpAt;
         public HashSet<int>? CmpDiff;
         public long ItemsAt;
+        public int ItemsGen;        // P2Items.FoundGen at its last give: a newer one means items turned up
         public float X, Y, Z, Heading;
     }
 
@@ -957,6 +959,7 @@ internal static unsafe class P2Body
             var upd = (IntPtr)(*(uint*)(Mem.Va(VT_ZLNKOBJ) + SLOT_UPD_ANIM * 4));
             bool c = Plausible(upd)
                      && CtxHook.Attach(upd, (IntPtr)(delegate* unmanaged[Cdecl]<Regs*, void>)&OnPlayerStep);
+            _stepHooked = c;
             if (c) Win32.Log($"p2: following the engine's own animation step (slot {SLOT_UPD_ANIM} at 0x{(nint)upd:x})");
             else Win32.Log("p2: could not watch the engine's animation step — the bodies will be "
                            + "advanced on a clock, which looks slow");
@@ -983,6 +986,8 @@ internal static unsafe class P2Body
             EnemyHp.Install();
             Breakables.Install();
             SamuraiAnimProbe.Install();
+            SamuraiPlace.Install();          // followed samurai placed inside their own update (slot 317)
+            CrashGuard.Install();            // the C07 build-frame crashes (0x42e770 / 0x476ced): survived + named
             Doors.Install();
             SlidingDoors.Install();
             _on = a && b;
@@ -1018,6 +1023,10 @@ internal static unsafe class P2Body
 
     static int _stepBusy;
     static bool _shutdown;
+
+    /// <summary>The player's own step (slot 160) is hooked: the tick runs THERE, on the game thread.</summary>
+    static bool _stepHooked;
+    static long _playerStepAt;
 
     /// <summary>
     /// Is this body still ours to call virtuals on?
@@ -1058,7 +1067,7 @@ internal static unsafe class P2Body
     {
         if (_shutdown) return;
         _shutdown = true;
-        lock (_gate) _clones.Clear();
+        lock (_gate) { _clones.Clear(); _building.Clear(); }
         Win32.Log("p2: the game is shutting down — the bodies are released and nothing more is called");
     }
 
@@ -1098,6 +1107,10 @@ internal static unsafe class P2Body
             _stepBusy = 1;
             try
             {
+                _playerStepAt = Environment.TickCount64;
+                // ⚠ THE BODIES' TICK RUNS HERE, ON THE GAME THREAD (2026-12-09) -- see TickCore. Inside the
+                // busy flag, so a body step it causes is not taken for the engine's own.
+                TickCore();
                 // ⚠ THE BODY'S WALK MUST NOT REACH THE PLAYER (shipped levels only). The author, C02: "moving
                 // towards the other player makes the other one run away, moving away makes them go
                 // towards each other" -- each copy's OWN ninja got the other's movement. The body
@@ -1432,6 +1445,36 @@ internal static unsafe class P2Body
             return Plausible(pb) ? pb : IntPtr.Zero;
         }
         catch { return IntPtr.Zero; }
+    }
+
+    /// <summary>
+    /// Which of OUR engine objects <paramref name="g"/> is (a body, its group, an item copy), or "" --
+    /// for CrashGuard's reports. Never blocks: called from inside an exception on the game thread.
+    /// </summary>
+    public static string WhoseGeom(IntPtr g)
+    {
+        if (!Plausible(g)) return "";
+        if (Monitor.TryEnter(_gate, 20))
+        {
+            try
+            {
+                foreach (var kv in _clones)
+                {
+                    if (g == kv.Value.Geom) return $"OUR body geom (player {kv.Key})";
+                    if (g == GeomOf(kv.Value.Group)) return $"OUR body's group geom (player {kv.Key})";
+                }
+                foreach (var c in _parked)
+                {
+                    if (g == c.Geom) return "a PARKED body's geom";
+                    if (g == GeomOf(c.Group)) return "a PARKED body's group geom";
+                }
+            }
+            catch { }
+            finally { Monitor.Exit(_gate); }
+        }
+        string s = P2Items.WhoseGeom(g);
+        if (s.Length == 0 && g == GeomOf(PlayerBody())) s = "the PLAYER's own geom";
+        return s;
     }
 
     static IntPtr GeomOf(IntPtr obj)
@@ -3498,6 +3541,20 @@ internal static unsafe class P2Body
         Step();
     }
 
+    /// <summary>
+    /// The presented frame (render thread). Steps the bodies only when the player's step is NOT hooked.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NOT FROM THE RENDER THREAD (2026-12-09): Step calls slot 160 on our bodies and rewrites their
+    /// parent -- engine state the game thread is updating at the same moment. With the player's step
+    /// hooked, OnPlayerStep already calls Advance once per game frame, on the right thread.
+    /// </remarks>
+    public static void OnPresent()
+    {
+        if (_stepHooked) return;
+        Advance();
+    }
+
     static void Step()
     {
         try
@@ -3624,14 +3681,135 @@ internal static unsafe class P2Body
 
     static long _nextTick, _toldNoAssigner;
 
+    /// <summary>Bodies being built on the game thread, by player: not in _clones until whole.</summary>
+    static readonly Dictionary<int, Clone> _building = [];
+
     /// <summary>
-    /// One body per remote player: built if it has none, then placed and animated.
+    /// Build <paramref name="c"/> for <paramref name="peer"/> on the GAME thread (the player's step), in one
+    /// pass: build, bind, dynparent, live, draw + attach, the hidden first placement, and their items.
     /// </summary>
     /// <remarks>
-    /// ⚠ FROM THE FRAME TICK. The build has to complete inside one tick, and every call here is an
-    /// engine call on the render thread's own object graph.
+    /// ⚠ NEVER ON THE RENDER THREAD (2026-12-09, C07): Tick runs inside EndScene, while the game thread
+    /// runs its own frame -- object updates, room filing, the camera's collectors, the draw-entry builder
+    /// -- at the same time. Built from there, our body sat half wired for a moment (ctl 0x40000000 with
+    /// its temporary room record 239 in +0x5a, before LinkRoomsThroughGroup points it at its group), and
+    /// the game thread's 0x431920 took pool geom #239 for its room owner: int3 0x42e779, then int3
+    /// 0x45deec when the record changed under it (CrashGuard named our body in both). The same race is the
+    /// 0x42e770 ECX=0 / 0x476ced crashes of the same day and the 2026-11-24 C07 join crash. C07 is where it
+    /// shows: our group hangs under the player's own (moving) group there, which the game thread walks
+    /// every frame; on C08 it hangs off the static main room. The engine builds its own objects on the
+    /// game thread, and RunPendingRefits already does room and group calls from this same hook.
+    /// </remarks>
+    static void QueueBuild(Clone c, Peer peer)
+    {
+        c.BuildQueued = true;
+        OnGameThread(() =>
+        {
+            bool built = false;
+            try
+            {
+                lock (_gate)
+                    if (!_building.TryGetValue(peer.Pid, out var p) || p != c) return;   // dropped meanwhile (left, teardown)
+                if (_shutdown || _torn || !LevelReady()) { c.BuildQueued = false; return; }
+                built = BuildNow(c, peer);
+            }
+            catch (Exception e) { Win32.Log("p2 build (game thread): " + e.Message); }
+            bool orphan = false;
+            lock (_gate)
+            {
+                bool still = _building.TryGetValue(peer.Pid, out var p) && p == c;
+                if (built && still) { _building.Remove(peer.Pid); _clones[peer.Pid] = c; }
+                else if (built) orphan = true;                // its player went while it was being built
+                else c.BuildQueued = false;                   // the next frame tries again
+            }
+            if (orphan) Retire(c);
+        });
+    }
+
+    /// <summary>The build pass itself (game thread). True once there is a body object, as before.</summary>
+    static bool BuildNow(Clone c, Peer peer)
+    {
+        long now = Environment.TickCount64;
+        if (!Build(c, peer.Prim, out var bwhy))
+        {
+            if (!c.Said) { c.Said = true; Win32.Log("p2: cannot build a body — " + bwhy); }
+            return c.Obj != IntPtr.Zero;
+        }
+        c.Said = false;
+        c.WornPrim = peer.Prim != 0 ? peer.Prim : U32(c.Geom + G_PRIM);
+        c.WornVariant = U32(c.Obj + O_VARIANT);
+        c.WornVarFlags = U32(c.Obj + O_ANIM_VAR_FLAGS);
+        c.Warm = PLACE_WARM;        // see PLACE_WARM: the first frames are not theirs
+        c.PlacedOnce = false;
+        Bind(c);
+        if (!DynParent(c)) Win32.Log("p2: no room-list index to borrow");
+        if (!Live(c)) Win32.Log("p2: found no drawn geom to copy a control word from");
+        if (!DrawAndAttach(c, out var dwhy))
+            Win32.Log("p2: the body has no draw entry — " + dwhy);
+        else
+        {
+            Win32.Log($"p2: player {peer.Pid} ({peer.Name}) has a body: 0x{(nint)c.Obj:x}, "
+                      + $"draw={(Mem.Readable(c.Geom + G_DRAW, 2) ? *(ushort*)(c.Geom + G_DRAW) : 0)} (built on the game thread)");
+            // ⚠ THE JS's ORDER: build, bind, dynparent, live, draw, attach, follow,
+            // giveown -- ONE pass. Its log has giveown in the same millisecond as
+            // "build: COMPLETE", and that is the run where the cloth and head tie show.
+            // "follow" here is the hidden placement the JS gives an unplaced body.
+            Place(c, 0f, PARK_Y, 0f, peer.Heading);
+            c.GotItems = true;
+            c.ItemsAt = now;
+            c.ItemsGen = P2Items.FoundGen;
+            SetItemSpawn(peer);
+            int gn = P2Items.Give(c.Obj, c.WornPrim, peer.SwordBone);
+            P2Items.SpawnSet = false;
+            Win32.Log($"p2: player {peer.Pid} given {gn} item(s) of their own, in the build's pass");
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The frame tick from the renderer (EndScene, RENDER thread): does nothing once the player's step is
+    /// hooked -- the tick then runs from <see cref="OnPlayerStep"/>, on the game thread.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ NO RENDER-THREAD FALLBACK while the hook is in. A copy whose player is not being stepped (a
+    /// cutscene) leaves the bodies where they are for that time, which is harmless; ticking them from
+    /// here is the crash below. Logged once a level, so a body that "stops" can be told apart.
     /// </remarks>
     public static void Tick()
+    {
+        if (_stepHooked)
+        {
+            long now0 = Environment.TickCount64;
+            if (_on && !_shutdown && MpClient.Running && _playerStepAt != 0 && now0 - _playerStepAt > 3000
+                && now0 - _toldNoStep > 60000)
+            {
+                _toldNoStep = now0;
+                Win32.Log("p2: the player has not been stepped for 3 s -- the bodies wait for it (they are "
+                          + "only ever updated on the game thread)");
+            }
+            return;
+        }
+        TickCore();
+    }
+
+    static long _toldNoStep;
+
+    /// <summary>
+    /// One body per remote player: built if it has none, then animated and placed.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ ON THE GAME THREAD ONLY (2026-12-09, C07 "one game crashed after playing a while"): this ran from
+    /// EndScene, on the render thread, while the game thread ran its own frame. Every Place is a SetMatPos,
+    /// and a move files the geom in the engine's moved-objects list (0x45a8d0: set ctl 0x23000000, append,
+    /// count++) -- which the game thread empties every frame (0x45a930: clear 0x20000000 on each, refile,
+    /// count = 0). Two threads on one plain counter: our append landed on a count the game thread was
+    /// zeroing, the list kept entries it had already processed (bit cleared), and the next frame's pass
+    /// hit int3 0x45a963 on our body (it had just been taken back from parked and moved). The same goes
+    /// for every read-modify-write of the body's ctl, the clip activations (slot 101) on a body the engine
+    /// is stepping, the draw-entry grants and the item attaches. The player's step is where the build
+    /// already runs (QueueBuild), so the whole tick goes there.
+    /// </remarks>
+    static void TickCore()
     {
         if (!_on || _shutdown || !MpClient.Running) return;
         var now = Environment.TickCount64;
@@ -3661,6 +3839,9 @@ internal static unsafe class P2Body
             lock (_gate)
                 foreach (var pid in _clones.Keys.ToList())
                     if (!peers.Any(p => p.Pid == pid)) { Retire(_clones[pid]); _clones.Remove(pid); }
+            lock (_gate)
+                foreach (var pid in _building.Keys.ToList())
+                    if (!peers.Any(p => p.Pid == pid)) _building.Remove(pid);   // the job sees it gone and builds nothing
 
             // ⚠ OUR OWN NINJA CHANGED (C01 22:50:41): every body here was built from, and still
             // borrows, the old ninja (game entity, light list, animation collection). The other
@@ -3712,19 +3893,23 @@ internal static unsafe class P2Body
                 if (peer.X == 0 && peer.Y == 0 && peer.Z == 0) continue;
                 if (!float.IsFinite(peer.X) || !float.IsFinite(peer.Y) || !float.IsFinite(peer.Z)) continue;
 
-                Clone? c;
-                lock (_gate) _clones.TryGetValue(peer.Pid, out c);
-                if (c is null)
+                Clone? c, pend = null;
+                lock (_gate)
                 {
-                    c = TakeParked(peer.Prim) ?? new Clone();
-                    lock (_gate) _clones[peer.Pid] = c;
+                    _clones.TryGetValue(peer.Pid, out c);
+                    if (c is null) _building.TryGetValue(peer.Pid, out pend);
+                }
+                if (c is null && pend is null)
+                {
+                    c = TakeParked(peer.Prim);
                     // ⚠ A BODY MADE BECAUSE THEY SWITCHED counts segments from where the OLD body was,
                     // so their switch-in (sent right after the switch) plays and nothing older replays
                     bool fromSwitch;
                     uint segWas;
                     lock (_gate) fromSwitch = _segAtSwitch.Remove(peer.Pid, out segWas);
-                    if (c.Obj != IntPtr.Zero)
+                    if (c is not null)
                     {
+                        lock (_gate) _clones[peer.Pid] = c;
                         // ⚠ THEIR LAST ONE-SHOT IS NOT NEWS (2026-11-23): with the counter reset, a body
                         // taken back replayed whatever segment that player last did -- "the animation
                         // they play when they switch is the last one they did with that ninja".
@@ -3732,12 +3917,19 @@ internal static unsafe class P2Body
                         Win32.Log($"p2: player {peer.Pid} is model {peer.Prim} again -- took back its parked "
                                   + $"body 0x{(nint)c.Obj:x} (no build, no warm-up)");
                     }
-                    else if (fromSwitch) c.SegSeqSeen = segWas;
+                    else
+                    {
+                        pend = new Clone();
+                        if (fromSwitch) pend.SegSeqSeen = segWas;
+                        lock (_gate) _building[peer.Pid] = pend;
+                    }
                 }
 
-                // ⚠ ONE STEP PER FRAME AFTER THE BUILD, in the order that works.
-                if (c.Obj == IntPtr.Zero)
+                // ⚠ A NEW BODY IS BUILT ON THE GAME THREAD (see QueueBuild) and is not touched here
+                // until it is whole -- it joins _clones only then.
+                if (pend is not null)
                 {
+                    if (pend.BuildQueued) continue;
                     if (_renderer == IntPtr.Zero)
                     {
                         if (now - _toldNoAssigner > 10000)
@@ -3748,41 +3940,10 @@ internal static unsafe class P2Body
                         }
                         continue;
                     }
-                    if (!Build(c, peer.Prim, out var bwhy))
-                    {
-                        if (!c.Said) { c.Said = true; Win32.Log("p2: cannot build a body — " + bwhy); }
-                        continue;
-                    }
-                    c.Said = false;
-                    c.WornPrim = peer.Prim != 0 ? peer.Prim : U32(c.Geom + G_PRIM);
-                    c.WornVariant = U32(c.Obj + O_VARIANT);
-                    c.WornVarFlags = U32(c.Obj + O_ANIM_VAR_FLAGS);
-                    c.Warm = PLACE_WARM;        // see PLACE_WARM: the first frames are not theirs
-                    c.PlacedOnce = false;
-                    Bind(c);
-                    if (!DynParent(c)) Win32.Log("p2: no room-list index to borrow");
-                    if (!Live(c)) Win32.Log("p2: found no drawn geom to copy a control word from");
-                    if (!DrawAndAttach(c, out var dwhy))
-                        Win32.Log("p2: the body has no draw entry — " + dwhy);
-                    else
-                    {
-                        Win32.Log($"p2: player {peer.Pid} ({peer.Name}) has a body: 0x{(nint)c.Obj:x}, "
-                                  + $"draw={(Mem.Readable(c.Geom + G_DRAW, 2) ? *(ushort*)(c.Geom + G_DRAW) : 0)}");
-                        // ⚠ THE JS's ORDER: build, bind, dynparent, live, draw, attach, follow,
-                        // giveown -- ONE pass. Its log has giveown in the same millisecond as
-                        // "build: COMPLETE", and that is the run where the cloth and head tie show.
-                        // "follow" here is the hidden placement the JS gives an unplaced body.
-                        Place(c, 0f, PARK_Y, 0f, peer.Heading);
-                        c.GotItems = true;
-                        c.ItemsAt = now;
-                        SetItemSpawn(peer);
-                        int gn = P2Items.Give(c.Obj, c.WornPrim, peer.SwordBone);
-                        P2Items.SpawnSet = false;
-                        Win32.Log($"p2: player {peer.Pid} given {gn} item(s) of their own, in the build's tick");
-                    }
+                    QueueBuild(pend, peer);
+                    continue;
                 }
-
-                if (c.Obj == IntPtr.Zero) continue;
+                if (c is null || c.Obj == IntPtr.Zero) continue;
 
                 // ⚠ AND IT MUST STILL BE THERE. A body freed under us (a level teardown, quitting)
                 // is dropped rather than called into.
@@ -4071,10 +4232,22 @@ internal static unsafe class P2Body
                 {
                     c.GotItems = true;      // one pass per body, pass or fail
                     c.ItemsAt = now;
+                    c.ItemsGen = P2Items.FoundGen;
                     SetItemSpawn(peer);
                     int n = P2Items.Give(c.Obj, c.WornPrim, peer.SwordBone);
                     P2Items.SpawnSet = false;
                     Win32.Log($"p2: player {peer.Pid} given {n} item(s) of their own");
+                }
+                // ⚠ ITEMS FOUND LATER (2026-12-09): the memory search for an item this copy never captured
+                // runs in the background now (it froze the game ~3 s per ninja switch on the game thread), so
+                // a body can be given its items in a second pass. Give only adds what the body lacks.
+                else if (c.Warm == 0 && c.GotItems && c.ItemsGen != P2Items.FoundGen)
+                {
+                    c.ItemsGen = P2Items.FoundGen;
+                    SetItemSpawn(peer);
+                    int n = P2Items.Give(c.Obj, c.WornPrim, peer.SwordBone);
+                    P2Items.SpawnSet = false;
+                    if (n > 0) Win32.Log($"p2: player {peer.Pid} given {n} more item(s) -- found by the background search");
                 }
 
                 // ⚠ AFTER A SETTLE. The JS gives the body "some life before touching it", then
@@ -4506,8 +4679,15 @@ internal static unsafe class P2Body
     {
         try
         {
+            // the samurai about to be freed: no actor pointer of theirs may outlive the scene
+            SamuraiOrders.OnSceneTeardown();
             List<Clone> all;
             lock (_gate) { all = [.. _clones.Values, .. _parked]; }
+            // FIRST, while every room is whole: none of our moving objects may be left in a room's filed-geom set
+            var ours = new List<IntPtr>();
+            foreach (var c in all) { ours.Add(c.Geom); ours.Add(GeomOf(c.Group)); }
+            ours.AddRange(P2Items.AllGeoms());
+            UnfileFromRoomSets(ours);
             P2Items.ForgetClothData();       // the cloth data blocks we allocated must not be freed by the game
             int items = P2Items.DetachAll(VT_ZLNKOBJ);
             int bodies = 0;
@@ -4540,10 +4720,65 @@ internal static unsafe class P2Body
         catch { }
     }
 
+    const uint ROOM_TABLE_COUNT = 0x993430, ROOM_TABLE = 0x993434;   // every ZROOM registers here (ctor 0x50bfa0), at most 0x80
+    const int SLOT_ROOM_UNFILE = 131;                                  // ZROOM vt+0x20c = 0x50bb00: take a geom out of [room+0x10c]
+    const uint FN_ROOM_UNFILE = 0x50bb00;
+
+    /// <summary>
+    /// Take each of OUR moving objects (ctl 0x40000000) out of every room's filed-geom set [room+0x10c],
+    /// the engine's own way: ZROOM slot 131 (0x50bb00), a plain "remove if there". At the scene teardown's
+    /// entry, while every room is whole.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE C12 LEVEL-CHANGE CRASH (2026-12-08 23:06 and an earlier 23:20, both copies, int3 at 0x43042d).
+    /// A room's teardown (0x50c160 -> 0x50bb50) unfiles every geom in its [+0x10c] set through 0x430420,
+    /// which int3s on a moving object -- a proxy's +0x5a is its dynamic parent, not a room record, so the
+    /// engine never files one there. OUR body is: OwnRoomRecord files it into its build room with
+    /// 0x40000000 cleared across 0x430340 (that is what puts it in the set), and LinkRoomsThroughGroup then
+    /// makes its +0x5a the GROUP's pool index -- so nothing ever takes it out again. The build room is
+    /// deleted at the level change: on C12 Snow Canyon that is the room with the body in it (C07 happened
+    /// not to be). Removing it from the set is all the room's own walk would have done before the int3.
+    /// </remarks>
+    static int UnfileFromRoomSets(List<IntPtr> geoms)
+    {
+        int n = 0;
+        try
+        {
+            var proxies = geoms.Where(g => Plausible(g) && Mem.Readable(g + G_CTRL, 4) && (U32(g + G_CTRL) & 0x40000000) != 0)
+                               .Distinct().ToList();
+            var cntAt = Mem.Va(ROOM_TABLE_COUNT);
+            int count = proxies.Count > 0 && Mem.Readable(cntAt, 4) ? *(int*)cntAt : 0;
+            if (count <= 0 || count > 0x80) return 0;
+            var unfile = Mem.Va(FN_ROOM_UNFILE);
+            for (int i = 0; i < count; i++)
+            {
+                try
+                {
+                    var room = (IntPtr)U32(Mem.Va(ROOM_TABLE) + i * 4);
+                    if (Slot(room, SLOT_ROOM_UNFILE) != unfile || !Mem.Readable(room + 0x10c, 4)) continue;   // a ZROOM (or kin)
+                    var set = (IntPtr)U32(room + 0x10c);
+                    if (!Plausible(set) || !Mem.Readable(set, 4)) continue;
+                    var has = (IntPtr)U32((IntPtr)U32(set) + 0x2c);                                          // the set's "contains"
+                    if (!Plausible(has)) continue;
+                    foreach (var g in proxies)
+                    {
+                        if (((delegate* unmanaged[Thiscall]<IntPtr, IntPtr, byte>)has)(set, g) == 0) continue;
+                        ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr, void>)unfile)(room, g);
+                        n++;
+                        Win32.Log($"p2: teardown -- our moving geom 0x{(nint)g:x} was filed in room 0x{(nint)room:x}'s geom set (its delete would int3 at 0x43042d) -- taken out");
+                    }
+                }
+                catch { }
+            }
+        }
+        catch (Exception e) { Win32.Log("p2: teardown room sweep: " + e.Message); }
+        return n;
+    }
+
     /// <summary>A new level: every pointer we held belonged to the old one.</summary>
     public static void LevelChanged()
     {
-        lock (_gate) { _clones.Clear(); _keyOf.Clear(); _byLen.Clear(); }
+        lock (_gate) { _clones.Clear(); _building.Clear(); _keyOf.Clear(); _byLen.Clear(); }
         _playerClip = IntPtr.Zero;
         _blendAt = 0; _startedClip = IntPtr.Zero;      // the started-clip fallback re-decides per level
         _anchorKey = 0; _anchorAddr = IntPtr.Zero; _anchorOff = uint.MaxValue;

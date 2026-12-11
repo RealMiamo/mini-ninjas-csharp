@@ -6,7 +6,15 @@ public readonly record struct BytePatch(int Offset, byte Orig, byte Fixed);
 public sealed record FixDef(string Id, string Kind, string Label, string File, BytePatch[] Patches);
 
 /// <summary>
-/// The Fixes tab's byte patches.
+/// The byte patches older launchers wrote INTO ninja.exe, and taking them back out.
+/// <para>
+/// ⚠ ninja.exe IS NEVER PATCHED ON DISK ANY MORE (2026-12-10). It is signed by Eidos, and one
+/// changed byte breaks that signature: Windows' Smart App Control then refuses to start the game at
+/// all (the author's laptop: CodeIntegrity 3077, "ninja.exe", with hidfix on). Both fixes live in the
+/// in-game add-on now, in memory: hidfix = Console/HidFix.cs (told by overlay_fixes.txt), nullfix =
+/// Console/SquadBackPointer.cs + CaptainFix.cs, which are always on. What is left here is for
+/// finding what an older launcher wrote and putting the launcher's own copy back as it shipped.
+/// </para>
 /// <para>
 /// ⚠ NEVER A BLIND WRITE. A patch is only applied when the file currently holds the exact expected
 /// byte. Anything else means a different build, or someone else's edit, and the file is left alone
@@ -85,20 +93,51 @@ public static class Fixes
         catch { return null; }
     }
 
-    /// <summary>Flip the patch. Returns true if anything was written.</summary>
-    public static bool Apply(string path, BytePatch[] patches, bool enable)
+    /// <summary>SHA-256 of ninja.exe as the game ships it (Steam), signature intact.</summary>
+    public const string ShippedExe = "4E290CB301F52AA0F0102C5B38768992A0419B155B458D23E4656826003FB056";
+
+    /// <summary>
+    /// Put a ninja.exe an older launcher patched back as it shipped. Returns what it did:
+    /// "clean" (nothing of ours in it), "restored", or "unknown" (left alone).
+    /// </summary>
+    /// <remarks>
+    /// Byte by byte, because the patches were sometimes only half written (the author's own copy has just the
+    /// NOPs of nullfix's second part). Every byte must be the shipped or the patched value, and the
+    /// result must be the shipped exe by SHA-256 -- or, on another build, a set that was cleanly on.
+    /// The file keeps its time: GameMirror compares times, and would copy the patched one back.
+    /// </remarks>
+    public static string Restore(string path)
     {
-        var state = State(path, patches)
-            ?? throw new InvalidOperationException(
-                "this ninja.exe does not match the expected build — left untouched");
-        if (state == (enable ? "on" : "off")) return false;
-        using var f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
-        foreach (var p in patches)
+        byte[] data;
+        try { data = File.ReadAllBytes(path); } catch { return "unknown"; }
+        int changed = 0;
+        foreach (var fx in Defs.Values)
+            foreach (var p in fx.Patches)
+            {
+                if (p.Offset >= data.Length) return "unknown";
+                byte b = data[p.Offset];
+                if (b == p.Orig) continue;
+                if (b != p.Fixed) return "unknown";
+                data[p.Offset] = p.Orig;
+                changed++;
+            }
+        if (changed == 0) return "clean";
+        bool shipped = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)) == ShippedExe;
+        if (!shipped && Defs.Values.Any(fx => State(path, fx.Patches) is null)) return "unknown";
+        var tmp = path + ".restoring";
+        try
         {
-            f.Position = p.Offset;
-            f.WriteByte(enable ? p.Fixed : p.Orig);
+            var time = File.GetLastWriteTimeUtc(path);
+            File.WriteAllBytes(tmp, data);
+            File.SetLastWriteTimeUtc(tmp, time);
+            File.Move(tmp, path, overwrite: true);
+            return "restored";
         }
-        return true;
+        catch (Exception e)
+        {
+            try { File.Delete(tmp); } catch { }
+            return "still patched, could not be put back: " + e.Message;
+        }
     }
 
     /// <summary>

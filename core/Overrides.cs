@@ -13,7 +13,11 @@ public readonly record struct OverrideKey(string Archive, string Entry)
 }
 
 /// <summary>A run of bytes written at a fixed offset inside an existing entry.</summary>
-public readonly record struct Edit(int Offset, byte[] Data);
+/// <param name="In">In a .TEX: the ninja's own picture (<see cref="OwnItems.Picture"/>) the offset is in. Null: in the file.</param>
+public readonly record struct Edit(int Offset, byte[] Data, string? In = null);
+
+/// <summary>New contents for one of a .prm's chunks (the pieces it is made of), by its number.</summary>
+public readonly record struct ChunkEdit(int Chunk, byte[] Data);
 
 /// <summary>
 /// What one mod wants that entry to contain — either the whole new contents, or a list of edits
@@ -26,12 +30,20 @@ public readonly record struct Edit(int Offset, byte[] Data);
 /// of materialising anything.
 /// </para>
 /// </summary>
-public sealed record Ovr(byte[]? Bytes, Edit[]? Edits, string FromMod)
+/// <param name="Chunks">
+/// For a .prm: the chunks that change. ⚠ This, not the whole new file, is what lets two mods reshape two things in
+/// one level: the file came out patched by one of them alone, whichever was last.
+/// </param>
+public sealed record Ovr(byte[]? Bytes, Edit[]? Edits, string FromMod, ChunkEdit[]? Chunks = null)
 {
     public Ovr(byte[] bytes, string fromMod) : this(bytes, null, fromMod) { }
     public Ovr(Edit[] edits, string fromMod) : this(null, edits, fromMod) { }
+    public Ovr(ChunkEdit[] chunks, string fromMod) : this(null, null, fromMod, chunks) { }
 
-    public bool IsWholeContent => Bytes is not null;
+    /// <summary>The things that have to be on their own in the level first (<see cref="OwnItems"/>): a bit each.</summary>
+    public int Own { get; init; }
+
+    public bool IsWholeContent => Bytes is not null && Edits is null && Chunks is null;
 
     string? _h;
     /// <summary>Content hash, computed once. Tells "same change" from "different change".</summary>
@@ -40,35 +52,134 @@ public sealed record Ovr(byte[]? Bytes, Edit[]? Edits, string FromMod)
         get
         {
             if (_h is not null) return _h;
-            if (Bytes is not null) return _h = Convert.ToHexString(SHA256.HashData(Bytes), 0, 8);
+            if (Bytes is not null && Edits is null && Chunks is null && Own == 0) return _h = Convert.ToHexString(SHA256.HashData(Bytes), 0, 8);
             using var sha = SHA256.Create();
-            foreach (var e in Edits!)
+            if (Bytes is not null) sha.TransformBlock(Bytes, 0, Bytes.Length, null, 0);
+            foreach (var e in Edits ?? [])
             {
                 sha.TransformBlock(BitConverter.GetBytes(e.Offset), 0, 4, null, 0);
                 sha.TransformBlock(e.Data, 0, e.Data.Length, null, 0);
+                if (e.In is not null) { var key = Encoding.UTF8.GetBytes(e.In); sha.TransformBlock(key, 0, key.Length, null, 0); }
             }
+            foreach (var c in Chunks ?? [])
+            {
+                sha.TransformBlock(BitConverter.GetBytes(~c.Chunk), 0, 4, null, 0);
+                sha.TransformBlock(c.Data, 0, c.Data.Length, null, 0);
+            }
+            if (Own != 0) sha.TransformBlock(BitConverter.GetBytes((long)Own << 32 | OwnItems.Version), 0, 8, null, 0);
             sha.TransformFinalBlock([], 0, 0);
             return _h = Convert.ToHexString(sha.Hash!, 0, 8);
         }
     }
 
     /// <summary>Roughly what this costs to keep, for reporting.</summary>
-    public int Weight => Bytes?.Length ?? Edits!.Sum(e => e.Data.Length + 8);
+    public int Weight => (Bytes?.Length ?? 0) + (Edits?.Sum(e => e.Data.Length + 8) ?? 0) + (Chunks?.Sum(c => c.Data.Length + 8) ?? 0);
 
     /// <summary>Produce the finished entry from the pristine one.</summary>
-    public byte[] Materialise(byte[] pristine)
+    /// <param name="own">What is on its own in this level (<see cref="Own"/>): <paramref name="pristine"/> is already so.</param>
+    public byte[] Materialise(byte[] pristine, OwnItems? own = null)
     {
-        if (Bytes is not null) return Bytes;
-        var d = (byte[])pristine.Clone();
-        foreach (var e in Edits!)
+        if (IsWholeContent) return Bytes!;
+        var d = (byte[])(Bytes ?? pristine).Clone();
+        foreach (var e in Edits ?? [])
         {
-            if (e.Offset < 0 || e.Offset + e.Data.Length > d.Length)
+            int at = e.Offset + (e.In is null ? 0 : (own ?? throw new InvalidDataException($"\"{e.In}\" is not on its own in this level")).At(e.In));
+            if (at < 0 || at + e.Data.Length > d.Length)
                 throw new InvalidDataException(
-                    $"edit at {e.Offset}+{e.Data.Length} falls outside a {d.Length}-byte entry — " +
+                    $"edit at {at}+{e.Data.Length} falls outside a {d.Length}-byte entry — " +
                     "the cached mod was built against different pristine data");
-            e.Data.CopyTo(d, e.Offset);
+            e.Data.CopyTo(d, at);
         }
-        return d;
+        return Chunks is { Length: > 0 } ? PrmChunks.Apply(d, Chunks) : d;
+    }
+
+    /// <summary>
+    /// This mod's changes to a file and, over them, another mod's. What they both change is the second one's;
+    /// <paramref name="clash"/> says whether there was any such thing.
+    /// </summary>
+    public Ovr Then(Ovr next, out bool clash)
+    {
+        clash = false;
+        if (next.Hash == Hash) return next;
+        if (next.Bytes is not null) { clash = true; return next; }      // the whole file: nothing of ours is left
+        var chunks = new SortedDictionary<int, byte[]>();
+        foreach (var c in Chunks ?? []) chunks[c.Chunk] = c.Data;
+        foreach (var c in next.Chunks ?? [])
+        {
+            if (chunks.TryGetValue(c.Chunk, out var had) && !had.AsSpan().SequenceEqual(c.Data)) clash = true;
+            chunks[c.Chunk] = c.Data;
+        }
+        Edit[] edits = [.. Edits ?? [], .. next.Edits ?? []];
+        // the same bytes twice? (both lists are written in order, so the second mod's stay on top)
+        if (Edits is { Length: > 0 } && next.Edits is { Length: > 0 })
+        {
+            var all = Edits.GroupBy(e => e.In ?? "").ToDictionary(g => g.Key, g => g.OrderBy(e => e.Offset).ToArray());
+            foreach (var e in next.Edits)
+            {
+                if (!all.TryGetValue(e.In ?? "", out var mine)) continue;
+                int lo = 0, hi = mine.Length;
+                while (lo < hi) { int mid = (lo + hi) / 2; if (mine[mid].Offset + mine[mid].Data.Length <= e.Offset) lo = mid + 1; else hi = mid; }
+                if (lo < mine.Length && mine[lo].Offset < e.Offset + e.Data.Length) { clash = true; break; }
+            }
+        }
+        return new Ovr(Bytes, edits.Length > 0 ? edits : null, next.FromMod,
+                       chunks.Count > 0 ? [.. chunks.Select(c => new ChunkEdit(c.Key, c.Value))] : null) { Own = Own | next.Own };
+    }
+}
+
+/// <summary>A .prm as the numbered chunks it is made of: which of them a mod changed, and putting the changes of several mods in.</summary>
+public static class PrmChunks
+{
+    static (int Toc, int Count) Head(byte[] prm)
+    {
+        if (prm.Length < 16) return (0, -1);
+        int toc = BitConverter.ToInt32(prm, 0), n = BitConverter.ToInt32(prm, 4);
+        return toc < 16 || n < 0 || (long)toc + (long)n * 16 > prm.Length ? (0, -1) : (toc, n);
+    }
+
+    /// <summary>The chunks that differ, or null when the files are not the same .prm at all.</summary>
+    public static ChunkEdit[]? Diff(byte[] pristine, byte[] patched)
+    {
+        var (t0, n) = Head(pristine); var (t1, m) = Head(patched);
+        if (n < 0 || n != m) return null;
+        var outp = new List<ChunkEdit>();
+        for (int i = 0; i < n; i++)
+        {
+            var a = Body(pristine, t0, i); var b = Body(patched, t1, i);
+            if (a.Length != b.Length || !a.SequenceEqual(b)) outp.Add(new ChunkEdit(i, b.ToArray()));
+        }
+        return [.. outp];
+    }
+
+    static ReadOnlySpan<byte> Body(byte[] prm, int toc, int i)
+    {
+        int o = BitConverter.ToInt32(prm, toc + i * 16), z = BitConverter.ToInt32(prm, toc + i * 16 + 4);
+        return o < 0 || z <= 0 || (long)o + z > prm.Length ? [] : prm.AsSpan(o, z);
+    }
+
+    /// <summary>The .prm with those chunks in it: in place where they still fit, else at the end.</summary>
+    public static byte[] Apply(byte[] prm, ChunkEdit[] edits)
+    {
+        var (toc, n) = Head(prm);
+        if (n < 0) throw new InvalidDataException("not a .prm");
+        var at = new Dictionary<int, int>();
+        for (int i = 0; i < n; i++) { int o = BitConverter.ToInt32(prm, toc + i * 16); at[o] = at.GetValueOrDefault(o) + 1; }
+        using var outp = new MemoryStream(prm.Length + edits.Sum(e => e.Data.Length + 16));
+        outp.Write(prm);
+        foreach (var (i, data) in edits)
+        {
+            if (i < 0 || i >= n) throw new InvalidDataException($"chunk {i} of {n}");
+            int e = toc + i * 16, off = BitConverter.ToInt32(prm, e), size = BitConverter.ToInt32(prm, e + 4);
+            if (data.Length == size && at[off] == 1) { outp.Position = off; outp.Write(data); outp.Position = outp.Length; continue; }
+            outp.Position = outp.Length;
+            while (outp.Length % 16 != 0) outp.WriteByte(0);
+            int pos = (int)outp.Length;
+            outp.Write(data);
+            outp.Position = e;
+            outp.Write(BitConverter.GetBytes(pos)); outp.Write(BitConverter.GetBytes(data.Length));
+            outp.Position = outp.Length;
+        }
+        return outp.ToArray();
     }
 }
 
@@ -124,7 +235,8 @@ public sealed class Composed
 public static class Composer
 {
     /// <summary>
-    /// Merge the enabled mods in load order; later mods win an entry and the loss is recorded.
+    /// Merge the enabled mods in load order. Two mods may change the same file (one level holds every texture and
+    /// every model): what each changes in it goes in, and only what they BOTH change is the later one's (recorded).
     /// </summary>
     /// <remarks>
     /// This replaces the Python baker's pristine-MD5 check, which could only detect that another
@@ -137,9 +249,9 @@ public static class Composer
         foreach (var m in enabledInOrder)
             foreach (var (k, v) in m.Items)
             {
-                if (c.Items.TryGetValue(k, out var prev) && prev.Hash != v.Hash)
-                    c.Conflicts.Add(new Conflict(k, v.FromMod, prev.FromMod));
-                c.Items[k] = v;
+                if (!c.Items.TryGetValue(k, out var prev)) { c.Items[k] = v; continue; }
+                c.Items[k] = prev.Then(v, out bool clash);
+                if (clash) c.Conflicts.Add(new Conflict(k, v.FromMod, prev.FromMod));
             }
         return c;
     }

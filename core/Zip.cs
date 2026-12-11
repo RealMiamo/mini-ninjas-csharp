@@ -167,6 +167,18 @@ public static class Zip
         var central = new List<byte[]>(entries.Count);
         var pool = new byte[1 << 20];
 
+        // the ninjas' things that mods change here, each made its own first (the mods all together, so just once)
+        int which = replace.Values.Aggregate(0, (a, o) => a | o.Own);
+        var read = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        byte[] Stock(ZipEntry e) => read.Remove(e.Name, out var had) ? had : ReadEntry(inFs, e);
+        var own = OwnItems.Build(ending =>
+        {
+            if (entries.Find(e => e.Name.EndsWith(ending, StringComparison.OrdinalIgnoreCase)) is not { } e) return null;
+            var b = ReadEntry(inFs, e);
+            if (replace.ContainsKey(e.Name)) read[e.Name] = b;
+            return b;
+        }, which);
+
         foreach (var e in entries)
         {
             long offset = outFs.Position;
@@ -175,8 +187,13 @@ public static class Zip
 
             if (replace.TryGetValue(e.Name, out var ovr))
             {
-                var nb = ovr.IsWholeContent ? ovr.Bytes! : ovr.Materialise(ReadEntry(inFs, e));
-                usize = (uint)nb.Length;
+                var nb = ovr.Bytes;
+                if (!ovr.IsWholeContent)
+                {
+                    var stock = Stock(e);
+                    nb = ovr.Materialise(ovr.Own != 0 && own is not null ? own.File(Path.GetExtension(e.Name), stock) : stock, own);
+                }
+                usize = (uint)nb!.Length;
                 crc = Crc32.Compute(nb);
                 if (store == Store.Stored) { method = 0; body = nb; }
                 else

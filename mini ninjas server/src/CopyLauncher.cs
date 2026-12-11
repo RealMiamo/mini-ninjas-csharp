@@ -10,7 +10,7 @@
 // ⚠ NO PYTHON AT ALL ANY MORE, AND NO SINGLE WORKER. This used to run the Mod Launcher's
 // `runtime_hooks.py` -- one worker process that spawned every copy, because two Frida workers kill
 // each other's game. The launcher is C# now and its in-game side is a native dll, so each copy is
-// completely independent: one `mninject.exe` per copy, which starts ninja.exe suspended, puts the
+// completely independent: one `mninject.exe` per copy, which starts ninja.exe (its dinput8 proxy loads the
 // overlay inside it, and resumes it. Nothing is shared between copies, so nothing can clash.
 //
 // What the overlay does for a copy, which is what the worker used to do:
@@ -64,7 +64,8 @@ public static class CopyLauncher
                 var dir = sub.Length > 0 ? Path.Combine(root, sub) : root;
                 var inject = Path.Combine(dir, InjectExe);
                 var overlay = Path.Combine(dir, OverlayDll);
-                if (!File.Exists(inject) || !File.Exists(overlay)) continue;
+                // mn_dinput8.dll is what mninject puts beside the game to bring the overlay in
+                if (!File.Exists(inject) || !File.Exists(overlay) || !File.Exists(Path.Combine(dir, "mn_dinput8.dll"))) continue;
                 s.Inject = inject;
                 s.Overlay = overlay;
                 s.FoundIn = root;
@@ -77,7 +78,7 @@ public static class CopyLauncher
             s.Problem = string.IsNullOrWhiteSpace(launcherDir)
                 ? "the Mod Launcher was not found. Set its folder in Settings -- the one with " +
                   "\"" + SteamFinder.LauncherExe + "\" and a \"tools\" folder in it."
-                : $"no tools\\{InjectExe} and tools\\{OverlayDll} under '{launcherDir}' " +
+                : $"no tools\\{InjectExe}, tools\\{OverlayDll} and tools\\mn_dinput8.dll under '{launcherDir}' " +
                   "(build the launcher's overlay: build-overlay.cmd)";
         else if (s.GameExe.Length == 0)
             s.Problem = "ninja.exe was not found in the game folder on the main window";
@@ -218,11 +219,11 @@ public static class CopyLauncher
             opts.Add("name=" + (copies > 1 ? $"{who}-{i + 1}" : who));
             if (port > 0) opts.Add("mp=127.0.0.1:" + port);
 
-            // ⚠ THE COPIES ARE STAGGERED BY THEIR OWN SUSPEND, not by sleeping here. This runs on
-            // the window's thread, so a Thread.Sleep between copies would freeze the window for as
-            // long as it took. Each injector holds its game suspended while the overlay goes in
-            // anyway, so a later copy is simply held a little longer.
-            var delay = 2000 + i * 1500;
+            // ⚠ THE COPIES ARE STAGGERED BY mninject, not by sleeping here. This runs on the
+            // window's thread, so a Thread.Sleep between copies would freeze the window for as long
+            // as it took. mninject waits (delay - 2500) ms before starting its copy -- see
+            // injector/Program.cs: the game is no longer held suspended, so 2500 is the zero point.
+            var delay = 2500 + i * 1500;
             var args = $"--spawn {Quote(s.Overlay)} {Quote(string.Join(";", opts))} " +
                        $"{Quote(s.GameExe)} --resume-delay {delay}";
 

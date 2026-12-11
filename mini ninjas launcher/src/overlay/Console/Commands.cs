@@ -216,8 +216,11 @@ internal static unsafe class Commands
                 : $"set {tgt} = {val}  ({changed} stack{(changed == 1 ? "" : "s")} set)");
         });
 
-        Add("pos", "`pos` shows where you are; `pos set <x> <y> <z>`, `pos save|goto|forget <name>`, `pos marks`",
-            a => Position.Run(a, 1));
+        const string posHelp = "`pos` shows where you are (Ctrl+C then copies it); `pos set <x> <y> <z>`, `pos save|goto|forget <name>`, `pos marks`";
+        Add("pos", posHelp, a => Position.Run(a, 1));
+        Add("position", posHelp, a => Position.Run(a, 1));
+        Add("tp", "`tp <x> <y> <z>` - teleport there (paste a position from `pos` with Ctrl+V), or `tp <waypoint>`", Position.Teleport);
+        Add("teleport", "the same as `tp`", Position.Teleport);
         Add("speedrun", "`speedrun on|off|reset` - level timer: starts when you move, stops at the finish",
             a => Speedrun.Run(a, 1));
         Add("display", "`display speedrun [on|off]` - show the speedrun timer", a =>
@@ -938,6 +941,7 @@ internal static unsafe class Commands
         ["scroll"] = ["all", .. Scrolls.All.Select(s => s.Name)],
         // ⚠ inline, not PosWords: static fields initialise in TEXT ORDER and PosWords comes later
         ["pos"] = ["show", "set", "save", "goto", "marks", "forget"],
+        ["position"] = ["show", "set", "save", "goto", "marks", "forget"],
         ["player"] = ["position"],
         ["timescale"] = ["reset", "50", "100", "200"],
         ["speedrun"] = ["on", "off", "reset"],
@@ -959,7 +963,7 @@ internal static unsafe class Commands
         cmd = cmd.ToLowerInvariant(); second = second.ToLowerInvariant();
         if (cmd == "scroll") return ["on", "off"];
         if (cmd == "set" && TryLevel(second, out _)) return ["statues", "animals", "shrines", "ingredients", "coins", "tengu"];
-        if (cmd == "pos" && second is "goto" or "forget" or "tp") return Position.MarkNames;
+        if (cmd is "pos" or "position" && second is "goto" or "forget" or "tp") return Position.MarkNames;
         if (cmd == "player" && second is "position" or "pos") return PosWords;
         return [];
     }
@@ -974,6 +978,7 @@ internal static unsafe class Commands
         // put in Scenes\Locations -- not only the shipped list (the author 2026-11-30: "missing auto
         // complete suggestion in game but it did load")
         if (string.Equals(cmd, "load", StringComparison.OrdinalIgnoreCase)) return [.. CustomLevelNames(), .. _subs["load"]];
+        if (cmd.ToLowerInvariant() is "tp" or "teleport") return Position.MarkNames;
         return _subs.TryGetValue(cmd, out var v) ? v : [];
     }
 

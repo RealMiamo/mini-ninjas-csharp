@@ -28,10 +28,16 @@
          (LevelBaker.cs) by the very code the studio builds it with -->
     <Compile Include="../../../mini ninjas studio/src/io/**/*.cs" Link="studio/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../../mini ninjas studio/src/io/recipes/*.json" LogicalName="recipes/%(Filename)%(Extension)" />
+    <!-- Hiro's rig (the studio's): the inventory poses the ninjas with it -->
+    <EmbeddedResource Include="../../../mini ninjas studio/src/io/data/*.json" LogicalName="anim/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="../../../core/MiniNinjas.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="skintest" />
   </ItemGroup>
 
 </Project>

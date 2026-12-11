@@ -46,6 +46,34 @@ public static class LevelTemplate
 
     static string Md5(byte[] b) => Convert.ToHexString(MD5.HashData(b)).ToLowerInvariant();
 
+    /// <summary>
+    /// The entries (0-based) the recipe switched off -- C02's own world, dead in every custom level
+    /// (the bytes the recipe changes in the .gms are exactly their control words). Empty when the
+    /// .gms is no longer laid out as the template's (a recipe byte not on a control word): then
+    /// nothing is known to be free.
+    /// </summary>
+    internal static HashSet<int> SwitchedOff(byte[] gms)
+    {
+        int table = LE32.I(gms, 0), count = LE32.I(gms, table);
+        var at = new Dictionary<int, int>(count * 4);
+        for (int e = 0; e < count; e++)
+        {
+            int d = SceneGraph.DeclarationOffset(gms, e) + SceneGraph.ControlOff;
+            for (int k = 0; k < 4; k++) at[d + k] = e;
+        }
+        var off = new HashSet<int>();
+        foreach (var r in Recipe()["gms"]!.AsArray())
+        {
+            int o = (int)r![0]!, n = r[1]!.ToString().Length / 2;
+            for (int k = 0; k < n; k++)
+            {
+                if (!at.TryGetValue(o + k, out var e)) return [];
+                off.Add(e);
+            }
+        }
+        return off;
+    }
+
     /// <summary>A level zip read and renamed from C02 to TES, the way the launcher always minted it.</summary>
     static LevelFile Renamed(string c02Zip)
     {

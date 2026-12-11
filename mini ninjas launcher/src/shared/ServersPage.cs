@@ -5,6 +5,31 @@ public sealed class ServerRow
 {
     public string Id = "", Name = "", Level = "";
     public int Players, Max;
+
+    /// <summary>The computer it runs on, shown at the end of a LAN row; empty on the Servers page.</summary>
+    public string Host = "";
+}
+
+/// <summary>
+/// Which of the two pages: the Servers page (sessions on THIS computer) or the LAN page (every session
+/// on the home network, this computer's included, with the address to join it on). Same page, same
+/// rows, same join -- only where the sessions come from differs.
+/// </summary>
+/// <remarks>
+/// The author: "i dont mean a button in mod launcher i mean in game like the server button" -- so the LAN
+/// page is the Servers page again, under its own button.
+/// <para>
+/// ⚠ EVERYTHING THAT IS SEARCHED FOR IN MEMORY DIFFERS BETWEEN THE TWO: the note line and (through
+/// the host at the end of a LAN row) the rows. The overlay finds a row by its text, so two pages
+/// saying the same thing would each write over the other.
+/// </para>
+/// </remarks>
+public sealed class ServersPageKind
+{
+    public required string Window, Title, RefreshScene, ButtonText, EmptyNote;
+
+    /// <summary>Rows end with the address of the computer the session is on.</summary>
+    public bool ShowsHost;
 }
 
 /// <summary>
@@ -30,6 +55,23 @@ public static class ServersPage
 {
     public const string Window = "ServersMenu";
     public const string RefreshScene = "MP_Servers_Refresh";
+
+    public const string LanWindow = "LanMenu";
+    public const string LanRefreshScene = "MP_Lan_Refresh";
+
+    /// <summary>Sessions on this computer, from the local registry.</summary>
+    public static readonly ServersPageKind Local = new()
+    {
+        Window = Window, Title = "Servers", RefreshScene = RefreshScene, ButtonText = "Servers",
+        EmptyNote = "No servers running - press Refresh",
+    };
+
+    /// <summary>Every session on the home network, found by a broadcast.</summary>
+    public static readonly ServersPageKind Lan = new()
+    {
+        Window = LanWindow, Title = "LAN", RefreshScene = LanRefreshScene, ButtonText = "LAN",
+        EmptyNote = "No servers found on your network - press Refresh", ShowsHost = true,
+    };
 
     /// <summary>A row's scene name: <c>MP_Slot_00</c>. Fixed, so the row never has to be rewritten.</summary>
     public const string SlotPrefix = "MP_Slot_";
@@ -146,16 +188,37 @@ public static class ServersPage
         var name = r.Name.Length > 16 ? r.Name[..16] : r.Name.PadRight(16);
         var count = $"{r.Players}/{r.Max}";
         var level = r.Level.Trim().Length > 0 ? r.Level.Trim() : "no level set";
+        // a LAN row says which computer: two PCs both running "Mini Ninjas" must not look alike
+        var host = r.Host.Trim();
 
         // ⚠ THE LEVEL GETS WHAT IS LEFT. It is the thing being chosen between, so the name gives
         // way to it rather than the other way round.
-        int room = LabelWidth - name.Length - count.Length - 3;
+        int room = LabelWidth - name.Length - count.Length - 3 - (host.Length > 0 ? host.Length + 2 : 0);
         if (level.Length > room && room > 1) level = level[..room];
-        return Pad($"{name} {count}  {level}");
+        return Pad(host.Length > 0 ? $"{name} {count}  {level}  {host}" : $"{name} {count}  {level}");
     }
 
     static string Esc(string? t) => (t ?? "")
         .Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+
+    /// <summary>
+    /// Attribute text as the engine holds it in memory: what the overlay searches for.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE FILE SAYS <c>&amp;amp;</c>, THE SCREEN SAYS <c>&amp;</c>. A server named "Tom &amp; the author"
+    /// was searched for with the escape in it and its row was never found.
+    /// </remarks>
+    public static string Unesc(string t) => t
+        .Replace("&quot;", "\"").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&amp;", "&");
+
+    /// <summary>The session id in a row's scene name (<c>MP_Join_&lt;id&gt;@&lt;level&gt;</c>), or "" for an old slot row.</summary>
+    public static string IdIn(string scene)
+    {
+        if (!scene.StartsWith(JoinPrefix, StringComparison.OrdinalIgnoreCase)) return "";
+        var tail = scene[JoinPrefix.Length..];
+        int at = tail.IndexOf('@');
+        return at >= 0 ? tail[..at] : tail;
+    }
 
     const int RowH = 32;
 
@@ -163,20 +226,24 @@ public static class ServersPage
     const int GroupY = 135;
 
     /// <summary>The main menu's own entry, which opens the page.</summary>
-    public static string Button =>
-        $"<GuiElement Type=\"OpenWindow\" Window=\"{Window}\" Text=\"Servers\" Template=\"CenteredMenuTextEntry\" />";
+    public static string Button => ButtonFor(Local);
+
+    public static string ButtonFor(ServersPageKind kind) =>
+        $"<GuiElement Type=\"OpenWindow\" Window=\"{kind.Window}\" Text=\"{Esc(kind.ButtonText)}\" Template=\"CenteredMenuTextEntry\" />";
 
     /// <summary>The whole &lt;Window&gt; block, ready to splice into the menu XML.</summary>
     /// <param name="rows">
     /// What to show at launch. The overlay rewrites these in place afterwards, so this is only
     /// the first thing seen — and an empty list is perfectly normal.
     /// </param>
-    public static string Build(IReadOnlyList<ServerRow> rows)
+    public static string Build(IReadOnlyList<ServerRow> rows) => Build(rows, Local);
+
+    public static string Build(IReadOnlyList<ServerRow> rows, ServersPageKind kind)
     {
         var entries = new List<string>
         {
             // first, so it is where the hand already is when the page has nothing on it
-            $"<GuiElement Type=\"LoadScene\" Scene=\"{RefreshScene}\" Text=\"Refresh\" Template=\"CenteredMenuTextEntry\" />",
+            $"<GuiElement Type=\"LoadScene\" Scene=\"{kind.RefreshScene}\" Text=\"Refresh\" Template=\"CenteredMenuTextEntry\" />",
         };
 
         int shown = Math.Min(rows.Count, MaxRows);
@@ -197,7 +264,7 @@ public static class ServersPage
         // IS the answer -- nothing running, and more servers than fit -- and those carry
         // their own room in real words, because Pad() trims and trailing spaces would shove
         // a centred line off to the left.
-        var note = rows.Count == 0 ? "No servers running - press Refresh"
+        var note = rows.Count == 0 ? kind.EmptyNote
                  : rows.Count > MaxRows ? $"and {rows.Count - MaxRows} more - press Refresh to see them"
                  : "";
 
@@ -211,8 +278,8 @@ public static class ServersPage
             + $" AlignH=\"Center\" ColorSet=\"White\" X=\"0\" Y=\"{noteY}\" Shadow=\"True\"/>";
 
         return $"""
-          <Window Name="{Window}" LocaleBasePath="" Template="WindowDefault">
-            <GuiElement Type="TextBlock" Text="Servers" Link="False" Font="BigText" AlignH="Center" ColorSet="White" X="0" Y="80" Shadow="True"/>
+          <Window Name="{kind.Window}" LocaleBasePath="" Template="WindowDefault">
+            <GuiElement Type="TextBlock" Text="{Esc(kind.Title)}" Link="False" Font="BigText" AlignH="Center" ColorSet="White" X="0" Y="80" Shadow="True"/>
             <GuiElement Type="Frame" Frame="MenuBackground" AlignH="Center" ColorSet="White" Priority="5" X="0" Y="120" W="520" H="{h}"/>{noteXml}
             <GuiElement Type="GUIGroup" AlignH="Center" Navigation="Vertical" Y="{GroupY}">
         {body}
@@ -229,9 +296,11 @@ public static class ServersPage
     /// It is the one TextBlock on the page that is not the title, and the overlay writes over it
     /// the same way it writes over a row.
     /// </remarks>
-    public static string? NoteIn(string menuXml)
+    public static string? NoteIn(string menuXml) => NoteIn(menuXml, Local);
+
+    public static string? NoteIn(string menuXml, ServersPageKind kind)
     {
-        var start = menuXml.IndexOf("<Window Name=\"" + Window + "\"", StringComparison.Ordinal);
+        var start = menuXml.IndexOf("<Window Name=\"" + kind.Window + "\"", StringComparison.Ordinal);
         if (start < 0) return null;
         var end = menuXml.IndexOf("</Window>", start, StringComparison.Ordinal);
         if (end < 0) return null;
@@ -247,7 +316,7 @@ public static class ServersPage
             var q = page.IndexOf('"', t);
             if (q < 0) continue;
             var text = page[t..q];
-            if (text == "Servers") continue;                 // that one is the title
+            if (text == Esc(kind.Title)) continue;           // that one is the title
             return text;
         }
         return null;
@@ -260,6 +329,9 @@ public static class ServersPage
     /// no agreement beyond the page they both read.
     /// </remarks>
     public static List<string> RowsIn(string menuXml) => Rows(menuXml).ConvertAll(r => r.Text);
+
+    public static List<string> RowsIn(string menuXml, ServersPageKind kind) =>
+        Rows(menuXml, kind).ConvertAll(r => r.Text);
 
     /// <summary>
     /// The rows on the page: each one's scene name and the text it shows, in the order they appear.
@@ -275,10 +347,12 @@ public static class ServersPage
     /// frontend again and again.
     /// </para>
     /// </remarks>
-    public static List<(string Scene, string Text)> Rows(string menuXml)
+    public static List<(string Scene, string Text)> Rows(string menuXml) => Rows(menuXml, Local);
+
+    public static List<(string Scene, string Text)> Rows(string menuXml, ServersPageKind kind)
     {
         var outv = new List<(string, string)>();
-        var start = menuXml.IndexOf("<Window Name=\"" + Window + "\"", StringComparison.Ordinal);
+        var start = menuXml.IndexOf("<Window Name=\"" + kind.Window + "\"", StringComparison.Ordinal);
         if (start < 0) return outv;
         var end = menuXml.IndexOf("</Window>", start, StringComparison.Ordinal);
         if (end < 0) return outv;
