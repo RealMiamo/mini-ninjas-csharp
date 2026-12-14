@@ -28,7 +28,7 @@ public partial class MainWindow : Window
 {
     /// <summary>The tab row, in the page's order.</summary>
     internal static readonly string[] TabNames =
-        ["MODS", "BROWSE", "INVENTORY", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS"];
+        ["MODS", "BROWSE", "INVENTORY", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS", "PROFILE"];
 
     internal readonly Api Api = new();
     internal JsonObject Config = new();
@@ -51,7 +51,14 @@ public partial class MainWindow : Window
             gear.Click += async (_, _) => await new SettingsDialog(this).ShowDialog(this);
         if (this.FindControl<Button>("Account") is { } account)
             account.Click += async (_, _) => { if (LoggedIn is null) await new LoginDialog(this).ShowDialog(this); };
+        if (this.FindControl<Button>("Friends") is { } friends)
+            friends.Click += (_, _) => { if (FriendsPanel.IsOpen) FriendsPanel.Close(); else FriendsPanel.Open(this); };
         ShowAccount();
+        FriendsPanel.Apply(this);       // "Always show the friends list"
+        // the online accounts' check-in: a new profile, a picture that arrived, logged out by the server
+        Api.AccountsChanged += () => Dispatcher.UIThread.Post(AccountsChanged);
+        // signed in with Steam the first time and closed before the welcome was done: it comes back
+        Opened += async (_, _) => await Welcome();
 
         // ⚠ "drag a .zip here" is what the empty list says, so it has to be true of the window
         DragDrop.SetAllowDrop(this, true);
@@ -69,6 +76,7 @@ public partial class MainWindow : Window
         });
 
         Closed += (_, _) => Api.StopAchievementWatch();
+        Closed += (_, _) => { try { Api.Accounts.MarkSeen(); } catch { } };     // "last online" on friends' lists
         Api.StartAchievementWatch();
         StartWatching();
 
@@ -130,7 +138,13 @@ public partial class MainWindow : Window
                 Content = new TextBlock { Text = TabNames[i], LetterSpacing = 0.84 },
             };
             b.Classes.Add("tab");
-            b.Click += (_, _) => ShowTab(which);
+            // the PROFILE tab itself is always your own profile (a friend's is opened from Friends)
+            b.Click += (_, _) =>
+            {
+                if (TabNames[which] == "PROFILE") ProfilePage.Mine();
+                if (TabNames[which] == "INVENTORY") Inventory.Mine();     // (likewise your own inventory)
+                ShowTab(which);
+            };
             _tabs.Add(b);
         }
         host.ItemsSource = _tabs;
@@ -140,6 +154,12 @@ public partial class MainWindow : Window
     {
         if (which < 0 || which >= _tabs.Count) which = 0;
         _active = which;
+        if (TabNames[which] != "PROFILE")
+        {
+            ReleaseWallpaper();     // the PROFILE page holds it itself
+            ProfilePage.Mine();     // and coming back shows your own profile, not the friend's you were looking at
+        }
+        if (TabNames[which] != "INVENTORY") Inventory.Mine();
         for (int i = 0; i < _tabs.Count; i++)
             _tabs[i].Classes.Set("active", i == which);
         if (this.FindControl<ContentControl>("PanelHost") is { } host)
@@ -158,25 +178,173 @@ public partial class MainWindow : Window
         get { try { return Api.Accounts.Me; } catch { return null; } }
     }
 
-    /// <summary>The button at the top: "Log in", or who is logged in (with a menu to log out).</summary>
+    /// <summary>The button at the top: "Log in", or who is logged in (picture, display name, and a menu).</summary>
+    bool _welcoming;
+
+    /// <summary>
+    /// A first Steam sign-in: the player picks their @name and makes their profile (<see cref="ProfileDialog"/> as the
+    /// welcome). Closing it without finishing logs them out.
+    /// </summary>
+    internal async Task Welcome()
+    {
+        if (_welcoming || !Api.Accounts.NeedsSetup) return;
+        _welcoming = true;
+        try { await new ProfileDialog(this, welcome: true).ShowDialog(this); }
+        finally { _welcoming = false; }
+    }
+
+    /// <summary>The online accounts changed by themselves (<see cref="Api.AccountsChanged"/>).</summary>
+    void AccountsChanged()
+    {
+        var before = _shownKey;
+        ShowAccount();
+        if (before is not null && LoggedIn is null)
+        {
+            Inventory.Mine();
+            RefreshIf("INVENTORY");     // (multiplayer items lock)
+            // (banned by an admin: the server's words, else the plain one)
+            SetStatus(Api.Accounts.GoneWhy ?? "You were logged out. Log in again.");
+        }
+        // items or outfits came from the server (a gift, one taken away, another player's): the Inventory shows them
+        else if (Api.Accounts.ItemsStamp != _itemsStamp)
+        {
+            _itemsStamp = Api.Accounts.ItemsStamp;
+            try { if (Api.WardrobeOpen) Api.Wardrobe.Refit(); } catch { }
+            RefreshIf("INVENTORY");
+        }
+        // an admin turned the server off (said once), or back on
+        bool closed = Api.Accounts.ServerClosed;
+        if (closed != _serverClosed)
+        {
+            _serverClosed = closed;
+            SetStatus(closed ? "The server is turned off for now. You stay logged in; it works again when an admin turns it back on."
+                             : "The server is back on.");
+        }
+        // (an account that still has no @name: the welcome, e.g. one made before the welcome existed)
+        if (Api.Accounts.NeedsSetup) _ = Welcome();
+    }
+
+    int _itemsStamp;
+    bool _serverClosed;
+
+    string? _shownKey;
+
     internal void ShowAccount()
     {
+        _shownKey = LoggedIn?.Key;
+        ShowEnvironment();
         if (this.FindControl<Button>("Account") is not { } b) return;
+        if (_tabs.Count > 0) RefreshIf("PROFILE");      // the page shows the same profile
+        // multiplayer items are the account's: another one logged in (or none) wears its own
+        try { if (Api.WardrobeOpen && Api.Wardrobe.Refit()) RefreshIf("INVENTORY"); } catch { }
+        FriendsPanel.Refresh(this);                     // and the friends list who is logged in
         var me = LoggedIn;
-        b.Content = me is null ? "Log in" : me.Name + "  ▾";
-        if (me is null) { b.Flyout = null; return; }
+        var profile = me is null ? null : Api.Accounts.MyProfile;
+        ShowFriendsButton();
+        if (me is null || profile is null)
+        {
+            b.Content = "Log in";
+            b.ClearValue(Button.PaddingProperty);
+            b.Flyout = null;
+            FriendsPanel.Close();
+            return;
+        }
+        ProfilePage.KeepShowcase(this);     // what friends see of your achievements
+        var pic = Api.Accounts.PictureFile(profile) is { } f ? ProfileDialog.Load(f) : null;
+        b.Content = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            Spacing = 8,
+            Children =
+            {
+                ProfileDialog.Avatar(pic, profile.Display, 20),
+                new TextBlock
+                {
+                    Text = profile.Display + "  ▾",
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                    MaxWidth = 200,
+                    TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis,
+                },
+            },
+        };
+        b.Padding = new Avalonia.Thickness(8, 5, 14, 5);
         var menu = new MenuFlyout();
         menu.Items.Add(new MenuItem { Header = "Logged in as " + me.Name, IsEnabled = false });
+        var mine = new MenuItem { Header = "Profile" };
+        mine.Click += (_, _) => ShowTab(Array.IndexOf(TabNames, "PROFILE"));
+        menu.Items.Add(mine);
+        var friendsItem = new MenuItem { Header = "Friends" };
+        friendsItem.Click += (_, _) => FriendsPanel.Open(this);
+        menu.Items.Add(friendsItem);
+        var edit = new MenuItem { Header = "Edit profile" };
+        edit.Click += async (_, _) => await new ProfileDialog(this).ShowDialog(this);
+        menu.Items.Add(edit);
+        var settings = new MenuItem { Header = "Profile settings" };
+        settings.Click += async (_, _) => await new ProfileDialog(this, settings: true).ShowDialog(this);
+        menu.Items.Add(settings);
+        menu.Items.Add(new Separator());
         var leave = new MenuItem { Header = "Log out" };
         leave.Click += (_, _) =>
         {
             Api.Accounts.Logout();
+            Inventory.Mine();
             ShowAccount();
+            RefreshIf("INVENTORY");     // (multiplayer items lock)
             SetStatus("Logged out.");
         };
         menu.Items.Add(leave);
         b.Flyout = menu;
     }
+
+    /// <summary>The orange DEV tag at the top: which accounts are in use when they aren't Live (a developer's launcher only).</summary>
+    void ShowEnvironment()
+    {
+        if (this.FindControl<Avalonia.Controls.Border>("DevTag") is not { } tag) return;
+        AccountsEnv env;
+        try { env = Api.AccountsEnv; } catch { return; }
+        tag.IsVisible = Environments.DevBuild && env != AccountsEnv.Live;
+        if (this.FindControl<TextBlock>("DevTagText") is { } t) t.Text = env == AccountsEnv.DevOnline ? "DEV · ONLINE" : "DEV · THIS PC";
+        ToolTip.SetTip(tag, env == AccountsEnv.DevOnline
+            ? "Test accounts on the test copy of the server. Settings changes it."
+            : "Test accounts, only on this PC. Settings changes it. Players never see this.");
+    }
+
+    /// <summary>The Friends button at the top: hidden while logged out; the number of requests waiting in a green dot.</summary>
+    void ShowFriendsButton()
+    {
+        if (this.FindControl<Button>("Friends") is not { } f) return;
+        // ⚠ not while the list is always shown: it is already in sight
+        if (LoggedIn is null || FriendsPanel.Docked(this)) { f.IsVisible = false; return; }
+        int waiting = 0;
+        try { waiting = Api.Accounts.RequestsToMe().Count; } catch { }
+        var row = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 7 };
+        row.Children.Add(new TextBlock { Text = "👥  Friends", VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center });
+        if (waiting > 0)
+            row.Children.Add(new Border
+            {
+                MinWidth = 18,
+                Height = 18,
+                CornerRadius = new Avalonia.CornerRadius(9),
+                Background = Avalonia.Media.Brush.Parse("#4FA82A"),
+                Padding = new Avalonia.Thickness(5, 0),
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = waiting > 99 ? "99+" : waiting.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    FontSize = 11,
+                    FontWeight = Avalonia.Media.FontWeight.Bold,
+                    Foreground = Avalonia.Media.Brushes.White,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                },
+            });
+        f.Content = row;
+        ToolTip.SetTip(f, waiting > 0 ? $"Friends ({waiting} {(waiting == 1 ? "request" : "requests")} waiting)" : "Friends");
+        f.IsVisible = true;
+    }
+
+    /// <summary>Friends changed (a request, accept, remove, block): the button at the top, the profile and the list follow.</summary>
+    internal void FriendsChanged() => ShowAccount();
 
     // ── state ───────────────────────────────────────────────────────────────────────────────
     internal void LoadState()
@@ -244,11 +412,12 @@ public partial class MainWindow : Window
     void ApplyAppearance()
     {
         double blur = Num("ui_bg_blur", 26), dim = Num("ui_bg_dim", 55), zoom = Num("ui_bg_zoom", 125);
-        if (this.FindControl<Image>("Wallpaper") is { } img)
-        {
-            img.Effect = new Avalonia.Media.BlurEffect { Radius = Math.Clamp(blur * 2.8, 0, 200) };
-            img.RenderTransform = new Avalonia.Media.ScaleTransform(zoom / 100.0, zoom / 100.0);
-        }
+        foreach (var name in new[] { "Wallpaper", "WallpaperHoldImage" })
+            if (this.FindControl<Image>(name) is { } img)
+            {
+                img.Effect = new Avalonia.Media.BlurEffect { Radius = Math.Clamp(blur * 2.8, 0, 200) };
+                img.RenderTransform = new Avalonia.Media.ScaleTransform(zoom / 100.0, zoom / 100.0);
+            }
         if (this.FindControl<Panel>("Dim") is { } d)
             d.Background = new Avalonia.Media.SolidColorBrush(Avalonia.Media.Colors.Black,
                 Math.Clamp(dim / 100.0 + 0.10, 0, 1));
@@ -270,10 +439,36 @@ public partial class MainWindow : Window
     void StartSlideshow()
     {
         _slideshow?.Stop();
-        if (_wallpapers.Count < 2) return;
+        if (_wallpapers.Count < 2 || _held) return;
         _slideshow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(18) };
-        _slideshow.Tick += (_, _) => { _wallIndex++; ShowWallpaper(); };
+        _slideshow.Tick += (_, _) => { if (_held) return; _wallIndex++; ShowWallpaper(); };
         _slideshow.Start();
+    }
+
+    bool _held;
+
+    /// <summary>
+    /// The PROFILE tab: the profile's banner fades in over the window's wallpaper and the slideshow stops (the author 2026-12-13:
+    /// "fade into the banner one, stay the banner one untill i click back too another part of the launcher").
+    /// <paramref name="colour"/> is drawn when there is no picture (a profile with neither banner nor picture).
+    /// </summary>
+    internal void HoldWallpaper(Bitmap? picture, Avalonia.Media.IBrush? colour)
+    {
+        if (this.FindControl<Border>("WallpaperHold") is not { } hold || this.FindControl<Image>("WallpaperHoldImage") is not { } img) return;
+        _held = true;
+        _slideshow?.Stop();
+        img.Source = picture;
+        hold.Background = picture is null ? colour : null;
+        hold.Opacity = 1;
+    }
+
+    /// <summary>Back to the slideshow (any tab but PROFILE): the banner fades out.</summary>
+    internal void ReleaseWallpaper()
+    {
+        if (!_held) return;
+        _held = false;
+        if (this.FindControl<Border>("WallpaperHold") is { } hold) hold.Opacity = 0;
+        StartSlideshow();
     }
 
     /// <summary>Write the config back the way the page does — eagerly, on every change.</summary>
@@ -414,6 +609,32 @@ public partial class MainWindow : Window
     }
 
     // ── launching ───────────────────────────────────────────────────────────────────────────
+    /// <summary>The enabled mods' files, in the list's order (what Launch builds the game from).</summary>
+    List<string> EnabledPaths()
+    {
+        var enabled = EnabledMods();
+        var paths = new List<string>();
+        foreach (var m in Mods)
+        {
+            var fn = m?["filename"]?.ToString() ?? "";
+            var path = m?["path"]?.ToString() ?? "";
+            if (fn.Length > 0 && path.Length > 0 && enabled.Contains(fn)) paths.Add(path);
+        }
+        return paths;
+    }
+
+    /// <summary>
+    /// The Inventory changed: if the game is running, it changes there too, without a relaunch (Api.LiveUpdate).
+    /// Returns whether the game is running, so the page can say "in the game" instead of "press Launch".
+    /// </summary>
+    internal bool LiveUpdate()
+    {
+        var game = GamePath;
+        if (game.Length == 0 || !MiniNinjas.Launcher.Api.GameRunning()) return false;
+        Api.LiveUpdate(game, [.. EnabledPaths()], text => Dispatcher.UIThread.Post(() => SetStatus(text)));
+        return true;
+    }
+
     internal async Task Launch()
     {
         if (this.FindControl<Button>("LaunchButton") is not { } go) return;
@@ -427,14 +648,7 @@ public partial class MainWindow : Window
         go.Content = new TextBlock { Text = "Working…", LetterSpacing = 0.42 };
         try
         {
-            var enabled = EnabledMods();
-            var paths = new List<string>();
-            foreach (var m in Mods)
-            {
-                var fn = m?["filename"]?.ToString() ?? "";
-                var path = m?["path"]?.ToString() ?? "";
-                if (fn.Length > 0 && path.Length > 0 && enabled.Contains(fn)) paths.Add(path);
-            }
+            var paths = EnabledPaths();
             var result = await Api.launch(game, [.. paths], Config["install_hash"]?.ToString(), Config["shader"]);
             var node = JsonSerializer.SerializeToNode(result)?.AsObject();
             bool ok = node?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;

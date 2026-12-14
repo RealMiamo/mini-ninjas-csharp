@@ -30,7 +30,8 @@
       <Setter Property="Foreground" Value="#66FFFFFF"/>
       <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="Bold"/>
-      <Setter Property="Padding" Value="14,6"/>
+      <!-- 10,6 (was 14,6): ten tabs since PROFILE (2026-12-13) fit the 980 window beside the version chip -->
+      <Setter Property="Padding" Value="10,6"/>
       <Setter Property="Margin" Value="0,0,4,0"/>
     </Style>
     <Style Selector="Button.tab /template/ ContentPresenter">
@@ -170,18 +171,36 @@
         <BlurEffect Radius="72"/>
       </Image.Effect>
     </Image>
+    <!-- on the PROFILE tab the profile's banner fades in over the slideshow and stays until another tab
+         (the author 2026-12-13); blur and zoom are the wallpaper's own (ApplyAppearance) -->
+    <Border x:Name="WallpaperHold" Opacity="0" IsHitTestVisible="False">
+      <Border.Transitions>
+        <Transitions>
+          <DoubleTransition Property="Opacity" Duration="0:0:0.9"/>
+        </Transitions>
+      </Border.Transitions>
+      <Image x:Name="WallpaperHoldImage" Stretch="UniformToFill" RenderTransformOrigin="50%,50%"/>
+    </Border>
     <Panel x:Name="Dim" Background="#A6000000"/>
 
     <DockPanel>
       <!-- ── top bar ── -->
       <Border DockPanel.Dock="Top" Background="#47000000" BorderBrush="#12FFFFFF"
               BorderThickness="0,0,0,1" Padding="18,10">
-        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto">
           <Image x:Name="Logo" Grid.Column="0" Height="54" HorizontalAlignment="Left"/>
-          <TextBlock Grid.Column="2" x:Name="WhoAmI" Text="" Foreground="#6BFFFFFF" FontSize="12"
-                     VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
-          <Button Grid.Column="3" x:Name="Account" Classes="gear" Content="Log in" Margin="14,0,0,0"/>
-          <Button Grid.Column="4" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="8,0,0,0"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+            <TextBlock x:Name="WhoAmI" Text="" Foreground="#6BFFFFFF" FontSize="12"
+                       VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
+            <!-- which accounts, when they aren't Live (a developer's launcher only: Environments.cs) -->
+            <Border x:Name="DevTag" IsVisible="False" Background="#D9822B" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
+              <TextBlock x:Name="DevTagText" Text="DEV" Foreground="White" FontSize="11" FontWeight="Bold"/>
+            </Border>
+          </StackPanel>
+          <!-- the friends list (FriendsPanel.cs), only while logged in; a green number = requests waiting -->
+          <Button Grid.Column="3" x:Name="Friends" Classes="gear" IsVisible="False" Margin="14,0,0,0"/>
+          <Button Grid.Column="4" x:Name="Account" Classes="gear" Content="Log in" Margin="8,0,0,0"/>
+          <Button Grid.Column="5" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="8,0,0,0"/>
         </Grid>
       </Border>
 
@@ -195,6 +214,10 @@
           <TextBlock Text="Launch" LetterSpacing="0.42"/>
         </Button>
       </Grid>
+
+      <!-- ── the friends list, always shown, when Settings says so (FriendsPanel.Apply; the window grows by it) ── -->
+      <Border DockPanel.Dock="Right" x:Name="FriendsDock" Width="300" IsVisible="False" Margin="0,14,18,8"
+              Background="#2E000000" BorderBrush="#12FFFFFF" BorderThickness="1" CornerRadius="8" ClipToBounds="True"/>
 
       <!-- ── tabs and the active panel ── -->
       <Grid Margin="18,14,18,8" RowDefinitions="Auto,*" RowSpacing="8">

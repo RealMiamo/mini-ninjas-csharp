@@ -152,7 +152,12 @@ public sealed class WeaponSkin
     public static byte[] Turned(byte[] points, Vector3 axis, Vector3 grip)
     {
         Vector3 from = Vector3.Normalize(axis), to = Vector3.Normalize(new Vector3(0.18f, 1, 0));
-        var turn = Quaternion.Normalize(new Quaternion(Vector3.Cross(from, to), 1 + Vector3.Dot(from, to)));
+        float dot = Vector3.Dot(from, to);
+        // ⚠ the very other way about (Hiro's hat paddle hangs from his hand, its blade down) has no shortest turn: it
+        // goes over sideways, its front staying its front
+        var turn = dot < -0.9999f
+            ? Quaternion.CreateFromAxisAngle(Vector3.Normalize(Vector3.Cross(Vector3.UnitZ, to)), MathF.PI)
+            : Quaternion.Normalize(new Quaternion(Vector3.Cross(from, to), 1 + dot));
         var d = (byte[])points.Clone();
         for (int o = 0; o + 40 <= d.Length; o += 40)
         {
@@ -163,6 +168,16 @@ public sealed class WeaponSkin
         }
         return d;
         static byte B(float v) => (byte)Math.Clamp(MathF.Round((v + 1) * 127.5f), 0, 255);
+    }
+
+    /// <summary>The colour of every point (the picture is multiplied by it) times <paramref name="by"/> (red, green, blue).</summary>
+    public static byte[] Tinted(byte[] points, Vector3 by)
+    {
+        var d = (byte[])points.Clone();
+        static byte B(float v) => (byte)Math.Clamp(MathF.Round(v), 0, 255);
+        for (int o = 16; o + 24 <= d.Length; o += 40)
+            (d[o + 2], d[o + 1], d[o]) = (B(d[o + 2] * by.X), B(d[o + 1] * by.Y), B(d[o] * by.Z));
+        return d;
     }
 
     /// <summary>Made this much bigger or smaller, and moved (in the hand: up along it, and sideways).</summary>

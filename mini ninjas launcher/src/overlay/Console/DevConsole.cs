@@ -31,8 +31,26 @@ internal static class DevConsole
     static readonly Dictionary<int, long> _repeat = [];
     static long _lastPoll;
 
+    /// <summary>Lines logged on this thread go here too while <see cref="Captured"/> runs.</summary>
+    [ThreadStatic] static List<string>? _capture;
+
+    /// <summary>
+    /// Run <paramref name="run"/> and return every line it logged on this thread: a mod's command (ModApi)
+    /// gets back what the command printed. Lines a <c>wait</c> put off come later and are not in it.
+    /// </summary>
+    public static List<string> Captured(Action run)
+    {
+        var prev = _capture;
+        var mine = new List<string>();
+        _capture = mine;
+        try { run(); }
+        finally { _capture = prev; }
+        return mine;
+    }
+
     public static void Log(string s)
     {
+        if (_capture is { } cap) cap.AddRange(s.Split('\n'));
         lock (_gate)
         {
             foreach (var part in s.Split('\n')) _lines.Add(part);

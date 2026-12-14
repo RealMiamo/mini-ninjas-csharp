@@ -33,6 +33,7 @@ internal static class Panels
         "ACHIEVEMENTS" => Achievements(w),
         "UPDATES" => Updates(w),
         "SOCIALS" => Socials(w),
+        "PROFILE" => ProfilePage.Build(w),
         _ => Mods(w),
     };
 
@@ -222,6 +223,13 @@ internal static class Panels
             // attached or torn down; comparing with the config makes that a no-op.
             bool want = tick.IsChecked == true;
             if (w.EnabledMods().Contains(filename) == want) return;
+            // ⚠ A MOD WITH CODE OF ITS OWN IS A PROGRAM ON THIS PC: it goes on only after a yes (once per mod)
+            if (want && Flag(mod, "has_code") && !Flag(mod, "code_allowed"))
+            {
+                tick.IsChecked = false;
+                ConfirmCode(w, mod, filename);
+                return;
+            }
             w.SetEnabled(filename, want);
             w.SetStatus($"{(want ? "On" : "Off")}: {mod["name"]?.ToString() ?? filename}");
         };
@@ -481,6 +489,9 @@ internal static class Panels
             bool cmdOn = mod["console_enabled"] is JsonValue cv && cv.TryGetValue<bool>(out var c) && c;
             outp.Add(Badge("⌨ commands" + (cmdOn ? "" : " (off)"), cmdOn ? "cmd" : "cmdoff"));
         }
+
+        if (Flag(mod, "has_code"))
+            outp.Add(Badge("⚙ runs its own code" + ((mod["code_needs"]?.ToString() ?? "") is { Length: > 0 } nd ? " (" + nd + ")" : ""), "newer"));
 
         bool hasBake = mod["has_bake"] is JsonValue bv && bv.TryGetValue<bool>(out var b) && b;
         if (hasBake)
@@ -869,6 +880,102 @@ internal static class Panels
         _ = win.ShowDialog(w);
     }
 
+    static bool Flag(JsonObject mod, string key) => mod[key] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+
+    /// <summary>
+    /// The warning before a mod with code of its own is turned on for the first time (CodeMods).
+    /// </summary>
+    /// <remarks>
+    /// The author 2026-12-13: "we should probably add a warning for mods that uses custom code". A mod's own
+    /// program can do anything a program can do, so it says that plainly and asks once per mod.
+    /// </remarks>
+    /// <param name="allowed">What to do once allowed; null = turn the mod on (the Mods tab's tick).</param>
+    internal static void ConfirmCode(MainWindow w, JsonObject mod, string filename, Action? allowed = null)
+    {
+        var name = mod["name"]?.ToString() ?? filename;
+        var needs = mod["code_needs"]?.ToString() ?? "";
+        var body = new StackPanel { Spacing = 14 };
+        body.Children.Add(new TextBlock
+        {
+            Text = "This mod runs its own code",
+            FontSize = 15,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Brush.Parse("#FFE8BD6A"),
+        });
+        body.Children.Add(new TextBlock
+        {
+            Text = name + "\n" + filename
+                 + "\n\nThis mod comes with a program of its own (or a DLL), made by whoever made the mod. "
+                 + "When you press Launch it runs on your PC next to the game, and it can do anything a "
+                 + "program can do, not only change the game."
+                 + "\n\nOnly turn it on if you trust where it came from. You are asked once for each mod."
+                 + (needs.Equals("python", StringComparison.OrdinalIgnoreCase)
+                    ? "\n\nIt is written in Python. If Python is not on this PC, Fixes → Install Python adds it."
+                    : ""),
+            FontSize = 12,
+            Foreground = Brush.Parse("#8CFFFFFF"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var cancel = new Button
+        {
+            Content = "Cancel",
+            Background = Brush.Parse("#12FFFFFF"),
+            Foreground = Brush.Parse("#CCFFFFFF"),
+            BorderBrush = Brush.Parse("#21FFFFFF"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(18, 7),
+        };
+        var allow = new Button
+        {
+            Content = "Allow and turn on",
+            Background = Brush.Parse("#FF8A5A12"),
+            Foreground = Brushes.White,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(18, 7),
+            FontWeight = FontWeight.SemiBold,
+        };
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 6, 0, 0),
+        };
+        row.Children.Add(cancel);
+        row.Children.Add(allow);
+        body.Children.Add(row);
+
+        var win = new Window
+        {
+            Title = "Mod with code",
+            Width = 460,
+            SizeToContent = SizeToContent.Height,
+            Background = Brush.Parse("#14161A"),
+            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            ShowInTaskbar = false,
+            Content = new Border { Padding = new Thickness(20), Child = body },
+        };
+        cancel.Click += (_, _) => win.Close();
+        allow.Click += (_, _) =>
+        {
+            var res = Obj(Call(() => w.Api.allow_code(filename, true), w, "allow the mod's code"));
+            win.Close();
+            if (!Ok(res)) { w.SetStatus(res?["error"]?.ToString() ?? "That mod could not be allowed."); return; }
+            mod["code_allowed"] = true;
+            if (allowed is not null) { allowed(); return; }
+            w.SetEnabled(filename, true);
+            w.SetStatus("On: " + name);
+            w.LoadState();
+            w.RefreshTab();
+        };
+        _ = win.ShowDialog(w);
+    }
+
     /// <summary>Does this mod answer to what was typed? Name, description, author, file name.</summary>
     static bool Matches(JsonObject mod, string filename, string needle)
     {
@@ -891,6 +998,15 @@ internal static class Panels
     // ── BROWSE ──────────────────────────────────────────────────────────────────────────────
     static string _gbSearch = "";
     static string _gbCategory = "";
+    static bool _gbLiked;
+
+    /// <summary>Browse, showing only the mods the player liked (the profile's "Liked").</summary>
+    internal static void ShowLiked(MainWindow w)
+    {
+        _gbLiked = true;
+        _gbCategory = "";
+        w.ShowTab(Array.IndexOf(MainWindow.TabNames, "BROWSE"));
+    }
 
     static Control Browse(MainWindow w)
     {
@@ -936,6 +1052,42 @@ internal static class Panels
         return card;
     }
 
+    /// <summary>♡ Like / ♥ Liked on a Browse row: kept with the account, changed in place (no new fetch).</summary>
+    static Button LikePill(MainWindow w, JsonObject gb)
+    {
+        var id = gb["id"]?.ToString() ?? "";
+        var name = gb["name"]?.ToString() ?? "";
+        Button? b = null;
+        void Dress(bool on)
+        {
+            b!.Content = on ? "♥ Liked" : "♡ Like";
+            b.Classes.Set("on", on);
+            if (on) b.Foreground = Brush.Parse("#FF8FA3"); else b.ClearValue(Button.ForegroundProperty);
+        }
+        b = Pill("", false, async () =>
+        {
+            var acc = w.Api.Accounts;
+            if (acc.Me is null)
+            {
+                w.SetStatus("Log in to like mods.");
+                await new LoginDialog(w).ShowDialog(w);
+                if (acc.Me is null) return;
+            }
+            bool now = !acc.Liked(id);
+            if (!acc.Like(id, now, name, gb["author"]?.ToString() ?? "", gb["category"]?.ToString() ?? "",
+                          gb["profile_url"]?.ToString() ?? "", gb["thumb"]?.ToString() ?? ""))
+            {
+                w.SetStatus(acc.PasswordLogin ? "That didn't work." : "Couldn't reach the accounts server. Try again in a moment.");
+                return;
+            }
+            Dress(now);
+            w.SetStatus(now ? "Liked " + name + ". It shows on your profile." : "Unliked " + name + ".");
+        });
+        b.Margin = new Thickness(8, 0, 0, 0);
+        Dress(w.Api.Accounts.Liked(id));
+        return b;
+    }
+
     /// <summary>What to say after a download, which is not always a mod.</summary>
     /// <remarks>
     /// ⚠ A SHADING PACK NEVER REACHES THE MODS LIST. Saying "it is in your mods list" sent
@@ -970,16 +1122,35 @@ internal static class Panels
             foreach (var it in items)
                 if (it?["category"]?.ToString() is { Length: > 0 } c && !seen.Contains(c)) seen.Add(c);
             cats.Children.Clear();
-            cats.Children.Add(Pill("All", _gbCategory.Length == 0, () => { _gbCategory = ""; w.RefreshTab(); }));
+            cats.Children.Add(Pill("All", _gbCategory.Length == 0 && !_gbLiked, () => { _gbCategory = ""; _gbLiked = false; w.RefreshTab(); }));
+            cats.Children.Add(Pill("♥ Liked", _gbLiked, () => { _gbCategory = ""; _gbLiked = true; w.RefreshTab(); }));
             foreach (var c in seen)
             {
                 var cat = c;
-                cats.Children.Add(Pill(cat, _gbCategory == cat, () => { _gbCategory = cat; w.RefreshTab(); }));
+                cats.Children.Add(Pill(cat, _gbCategory == cat && !_gbLiked, () => { _gbCategory = cat; _gbLiked = false; w.RefreshTab(); }));
             }
 
-            foreach (var it in items)
+            // ⚠ LIKED MODS ARE NOT ALL IN THE FEED (it holds only the newest), so the ones missing from it come
+            // from what was kept when they were liked
+            var acc = w.Api.Accounts;
+            var rows = items.OfType<JsonObject>().ToList();
+            if (_gbLiked)
             {
-                if (it is not JsonObject gb) continue;
+                var inFeed = rows.Select(x => x["id"]?.ToString() ?? "").ToHashSet();
+                rows = [.. rows.Where(x => acc.Liked(x["id"]?.ToString() ?? ""))];
+                foreach (var l in acc.MyLikes())
+                    if (!inFeed.Contains(l.Id))
+                        rows.Add(new JsonObject
+                        {
+                            ["id"] = l.Id, ["name"] = l.Name, ["author"] = l.Author, ["category"] = l.Category,
+                            ["profile_url"] = l.Url, ["thumb"] = l.Thumb,
+                        });
+                if (rows.Count == 0)
+                    list.Children.Add(Empty(acc.Me is null ? "Log in to like mods." : "You haven't liked any mods yet. Press ♡ Like on a mod you like."));
+            }
+
+            foreach (var gb in rows)
+            {
                 var cName = gb["category"]?.ToString() ?? "";
                 if (_gbCategory.Length > 0 && cName != _gbCategory) continue;
                 if (_gbSearch.Trim().Length > 0 &&
@@ -1035,6 +1206,7 @@ internal static class Panels
                 bool inShaders = !installed && packPresets.Count > 0;
                 var id = gb["id"]?.ToString() ?? "";
                 var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                actions.Children.Add(LikePill(w, gb));
                 var get = Pill(installed ? "Installed ✓" : inShaders ? "In Shaders ✓" : "⬇ Install",
                                installed || inShaders, async () =>
                 {
@@ -1117,7 +1289,7 @@ internal static class Panels
     static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(12) };
     static readonly Dictionary<string, Avalonia.Media.Imaging.Bitmap?> _thumbs = [];
 
-    static async Task FillThumb(Border tile, string url)
+    internal static async Task FillThumb(Border tile, string url)
     {
         try
         {
@@ -1567,8 +1739,76 @@ internal static class Panels
 
         foreach (var (id, name, kind, what) in FixList)
             body.Children.Add(FixRow(w, id, name, kind, what));
+        body.Children.Add(PythonRow(w));
 
         return Card("FIXES", Scroll(body));
+    }
+
+    /// <summary>
+    /// Install Python, for mods written in it (the author 2026-12-13: "innside fixes we can have a install python").
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE ONE FIX THAT INSTALLS ON THE PC, not into the game folder, and the row says so (see Python in
+    /// CodeMods.cs). Only ever when the player presses the button.
+    /// </remarks>
+    static Control PythonRow(MainWindow w)
+    {
+        var st = Obj(Call(() => w.Api.python_status(), w, "look for Python"));
+        bool have = st?["installed"] is JsonValue iv && iv.TryGetValue<bool>(out var i) && i;
+
+        var head = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
+        var title = new TextBlock { Text = "Install Python", VerticalAlignment = VerticalAlignment.Center };
+        title.Classes.Add("srow-name");
+        head.Children.Add(title);
+
+        var state = Dim(have ? "Python " + (st?["version"]?.ToString() ?? "") + " is on this PC" : "not on this PC");
+        state.HorizontalAlignment = HorizontalAlignment.Right;
+        Grid.SetColumn(state, 1);
+        head.Children.Add(state);
+
+        var b = new Button
+        {
+            Content = have ? "Installed" : "Install",
+            IsEnabled = !have,
+            Background = Brush.Parse("#2D5A86"),
+            Foreground = Brushes.White,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(12, 4),
+            FontSize = 12,
+            FontWeight = FontWeight.Bold,
+            Margin = new Thickness(10, 0, 0, 0),
+        };
+        b.Click += async (_, _) =>
+        {
+            b.IsEnabled = false;
+            b.Content = "Installing…";
+            w.SetStatus("Installing Python… this takes a few minutes.");
+            JsonObject? r;
+            try { r = Obj(await w.Api.install_python()); }
+            catch (Exception e) { r = Obj(new { ok = false, error = e.Message }); }
+            if (Ok(r)) w.SetStatus("Python " + (r?["version"]?.ToString() ?? "") + " is installed.");
+            else w.ShowProblem("Python was not installed", (r?["error"]?.ToString() ?? "No reason was given.")
+                + "\n\nPress Copy and send this text as a report, so it can be fixed in the launcher.");
+            w.RefreshTab();
+        };
+        Grid.SetColumn(b, 3);
+        head.Children.Add(b);
+
+        var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 18) };
+        stack.Children.Add(head);
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Only needed for mods written in Python: a mod that needs it says so on its row. Unlike "
+                 + "the fixes above, this one installs on your PC: Python 3.13, for your Windows user only, "
+                 + "no admin needed, through Windows' own package manager (or from python.org when the PC "
+                 + "has none). Remove it any time in Windows Settings → Apps.",
+            Foreground = Brush.Parse("#59FFFFFF"),
+            FontSize = 11,
+            Margin = new Thickness(26, 3, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        return stack;
     }
 
     static Control FixRow(MainWindow w, string id, string name, FixKind kind, string what)
@@ -1959,7 +2199,7 @@ internal static class Panels
         };
     }
 
-    static string TierInk(string tier) => tier.ToLowerInvariant() switch
+    internal static string TierInk(string tier) => tier.ToLowerInvariant() switch
     {
         "bronze" => "#FFD79A51",
         "silver" => "#FFCFCFD6",

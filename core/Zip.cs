@@ -192,6 +192,8 @@ public static class Zip
                 {
                     var stock = Stock(e);
                     nb = ovr.Materialise(ovr.Own != 0 && own is not null ? own.File(Path.GetExtension(e.Name), stock) : stock, own);
+                    // (every piece a mod changes is marked: the live Inventory tells them apart by it)
+                    if (ovr.Chunks is { Length: > 0 } ch && e.Name.EndsWith(".prm", StringComparison.OrdinalIgnoreCase)) LiveLooks.MarkPrm(nb, ch, e.Name);
                 }
                 usize = (uint)nb!.Length;
                 crc = Crc32.Compute(nb);

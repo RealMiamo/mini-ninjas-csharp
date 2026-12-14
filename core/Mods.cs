@@ -19,6 +19,26 @@ public sealed class ModManifest
     public string? author { get; set; }
     public string? format { get; set; }
     public ModChanges? changes { get; set; }
+    /// <summary>The mod's own program or DLL, if it has one: see docs/code_mods.md.</summary>
+    public ModCode? code { get; set; }
+}
+
+/// <summary>
+/// A mod that runs code of its own (docs/code_mods.md). Everything it names lives under <c>code/</c> in the
+/// mod's zip; the launcher unpacks that folder before starting it.
+/// </summary>
+public sealed class ModCode
+{
+    /// <summary>Which version of the game's mod connection it was written for (1).</summary>
+    public int api { get; set; } = 1;
+    /// <summary>A program started once the game is started ("code/my_mod.exe", "code/main.py").</summary>
+    public string? run { get; set; }
+    /// <summary>What it is started with, after its own name.</summary>
+    public List<string>? args { get; set; }
+    /// <summary>A 32-bit DLL the game loads into itself when it starts.</summary>
+    public string? dll { get; set; }
+    /// <summary>What has to be on the PC for <see cref="run"/> to start: "python", or nothing.</summary>
+    public string? needs { get; set; }
 }
 
 public sealed class ModChanges
@@ -214,6 +234,9 @@ public sealed class ModCompiler : IModCompiler
 
     /// <summary>The same for a weapon somebody else in the game carries: (the ninja's weapon, the other one, the game's folder).</summary>
     public static Func<string, string, string, WeaponSkin>? WeaponSkins { get; set; }
+
+    /// <summary>And for one in each hand of a ninja (<see cref="ClawSwap"/>: Tora instead of his claws, Shun instead of his bow): (what goes, the weapon, the game's folder).</summary>
+    public static Func<string, string, string, ClawSkin>? ClawSkins { get; set; }
 
     /// <summary>
     /// The levels a mod declares (<c>changes.levels</c>): a level shipped as source and not prebaked
@@ -526,9 +549,9 @@ public sealed class ModCompiler : IModCompiler
                 if (te is not null)
                 {
                     var tex = Bytes(te);
-                    var (edits, n, _) = Tex.PlanDxt1(tex, skin.Material, skin.Picture, (w, h) => mips.GetOrAdd((false, w, h), _ => Tex.EncodeDxt1(skin.Picture.Resize(w, h))));
+                    var (edits, n, _) = Tex.PlanDxt1(tex, skin.PictureName, skin.Picture, (w, h) => mips.GetOrAdd((false, w, h), _ => Tex.EncodeDxt1(skin.Picture.Resize(w, h))));
                     // the second picture of that name says where the ninja SHINES, laid out for their own model
-                    var (shine, _, _) = Tex.PlanDxt1(tex, skin.Material, dull, (w, h) => mips.GetOrAdd((true, w, h), _ => Tex.EncodeDxt1(dull.Resize(w, h))), nth: 1);
+                    var (shine, _, _) = Tex.PlanDxt1(tex, skin.PictureName, dull, (w, h) => mips.GetOrAdd((true, w, h), _ => Tex.EncodeDxt1(dull.Resize(w, h))), nth: 1);
                     edits.AddRange(shine);
                     found.Add((new OverrideKey(rel, te.FullName), new Ovr(edits.ToArray(), mod.Id)));
                 }
@@ -544,6 +567,7 @@ public sealed class ModCompiler : IModCompiler
     static void CompileWeapon(ModPackage mod, ArchiveInventory inv, string weapon, string look,
                               Dictionary<OverrideKey, Ovr> items, Action<string>? log)
     {
+        if (ClawSwap.For(weapon) is { } hands) { CompileClaws(mod, inv, hands, look, items, log); return; }
         if (WeaponSkins is null) throw new InvalidOperationException($"{mod.Id}: this launcher cannot make a {weapon} into a {look}");
         var skin = WeaponSkins(weapon, look, inv.Root);
         var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
@@ -569,6 +593,97 @@ public sealed class ModCompiler : IModCompiler
         });
         foreach (var (k, v) in found) Put(items, k, v);
         log?.Invoke($"  {mod.Id}: {weapon} -> {look} in {found.Count} level(s)");
+    }
+
+    /// <summary>
+    /// A ninja with a weapon in each hand (Tora instead of his claws, Shun instead of his bow), in every level they are
+    /// in: their model, and their pictures with room made for the weapon's. A mod may bring their picture as it is
+    /// painted (<c>tora.png</c>, <c>shun.png</c>).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ BOTH OR NEITHER: their points are made for the squeezed picture, so a level whose picture cannot be changed
+    /// keeps their model too. And Shun's bow goes with it or he stays as he is: a bow and a dagger in one hand.
+    /// <para>
+    /// ⚠ Shun's bow is the samurai archers' bow (one model): where they share it, his is made his own first
+    /// (<see cref="OwnItems"/>, as a bow of another shape is), and only his own copy goes.
+    /// </para>
+    /// </remarks>
+    static void CompileClaws(ModPackage mod, ArchiveInventory inv, ClawSwap.Hands hands, string look,
+                             Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        if (ClawSkins is null) throw new InvalidOperationException($"{mod.Id}: this launcher cannot put a {look} in {hands.Who}'s hands");
+        var skin = ClawSkins(hands.Weapon, look, inv.Root);
+        if (mod.Entries.Contains($"{hands.Part}.png")) skin = skin.WithBody(Png.Decode(mod.Read($"{hands.Part}.png")));
+        var mips = new System.Collections.Concurrent.ConcurrentDictionary<(bool, int, int), byte[]>();
+        var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
+        var owned = new System.Collections.Concurrent.ConcurrentBag<(string Rel, string Zip, OwnItems Own)>();
+        Parallel.ForEach(inv.Archives, rel =>
+        {
+            try
+            {
+                string full = Path.Combine(inv.Root, rel.Replace('/', Path.DirectorySeparatorChar));
+                using var zip = ZipFile.OpenRead(full);
+                ZipArchiveEntry? One(string ext) => zip.Entries.FirstOrDefault(e => e.FullName.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+                byte[] Bytes(ZipArchiveEntry e)
+                {
+                    using var s = e.Open(); using var ms = new MemoryStream((int)e.Length);
+                    s.CopyTo(ms); return ms.ToArray();
+                }
+                var (pe, me, te) = (One(".prm"), One(".mat"), One(".tex"));
+                if (pe is null || me is null) return;
+                var prm = Bytes(pe);
+                var mat = Bytes(me);
+                if (Character.Find(prm, mat, hands.Material).Count == 0) return;
+                OwnItems? own = null;
+                var gone = new List<ChunkEdit>();
+                if (hands.Bow)
+                {
+                    var bow = ChunkFinder.Locate(prm);
+                    if (bow.Problem is not null) { log?.Invoke($"    {rel} :: {hands.Who} left alone ({bow.Problem})"); return; }
+                    if (bow.ShunBow is { } sb)
+                    {
+                        int[] pieces = sb.Piece2 is { } p2 ? [sb.Main.Vertex, p2.Vertex] : [sb.Main.Vertex];
+                        byte[]? File(string ending) => ending == ".prm" ? prm : One(ending) is { } e ? Bytes(e) : null;
+                        switch (OwnItems.BowHisAlone(File))
+                        {
+                            case true:
+                                gone.AddRange(pieces.Select(c => ClawSwap.Gone(prm, c)));
+                                break;
+                            case false:
+                                own = OwnItems.Build(File, OwnItems.BowModel);
+                                if (own is null || pieces.Any(c => own.Copy(c) is null))
+                                { log?.Invoke($"    {rel} :: {hands.Who} left alone (his bow is the samurai's as well here, and could not be made his own)"); return; }
+                                prm = own.File(".prm", prm);
+                                gone.AddRange(pieces.Select(c => ClawSwap.Gone(prm, own.Copy(c)!.Value)));
+                                break;
+                            default:
+                                log?.Invoke($"    {rel} :: {hands.Who} left alone (his bow is there, but not as an object of his)");
+                                return;
+                        }
+                    }
+                }
+                var chunks = ClawSwap.Patch(prm, mat, hands, skin, s => log?.Invoke($"    {rel} :: {s}"));
+                if (chunks.Length == 0) return;
+                if (te is null) { log?.Invoke($"    {rel} :: {hands.Who} left alone (no pictures)"); return; }
+                var tex = Bytes(te);
+                var (edits, n, _) = Tex.PlanDxt1(tex, hands.Picture, skin.Picture, (w, h) => mips.GetOrAdd((false, w, h), _ => Tex.EncodeDxt1(skin.Picture.Resize(w, h))));
+                var (shine, _, _) = Tex.PlanDxt1(tex, hands.Picture, skin.Shine, (w, h) => mips.GetOrAdd((true, w, h), _ => Tex.EncodeDxt1(skin.Shine.Resize(w, h))), nth: 1);
+                if (n == 0) { log?.Invoke($"    {rel} :: {hands.Who} left alone (the picture is not one that can be changed)"); return; }
+                edits.AddRange(shine);
+                found.Add((new OverrideKey(rel, pe.FullName), new Ovr(chunks.Concat(gone).ToArray(), mod.Id) { Own = own is null ? 0 : OwnItems.BowModel }));
+                found.Add((new OverrideKey(rel, te.FullName), new Ovr(edits.ToArray(), mod.Id)));
+                if (own is not null) owned.Add((rel, full, own));
+                log?.Invoke($"    {rel} :: {hands.Weapon} -> {look}, {chunks.Length} chunk(s){(gone.Count > 0 ? $", bow gone{(own is null ? "" : " (his own copy)")}" : "")}");
+            }
+            catch (Exception ex) { log?.Invoke($"    {rel} :: {hands.Who} left alone ({ex.Message})"); }
+        });
+        foreach (var (k, v) in found) Put(items, k, v);
+        foreach (var (rel, full, own) in owned)
+        {
+            using var zip = ZipFile.OpenRead(full);
+            PutOwn(items, rel, zip, own, OwnItems.BowModel, mod.Id);
+        }
+        log?.Invoke($"  {mod.Id}: {hands.Weapon} -> {look} in {found.Count(f => f.Item1.Entry.EndsWith(".prm", StringComparison.OrdinalIgnoreCase))} level(s)");
     }
 
     /// <summary>
@@ -765,6 +880,13 @@ public sealed class CompileCache(string dir, IModCompiler compiler)
     }
 
     public string KeyOf(ModPackage m, ArchiveInventory inv) => Key(m, inv);
+
+    /// <summary>What was kept under <paramref name="key"/> (<see cref="KeyOf"/>), or null when it is not kept any more.</summary>
+    public ModOverrides? Kept(string key, string modId)
+    {
+        var p = Path.Combine(dir, key + ".ovr");
+        try { return File.Exists(p) ? ReadFile(p, modId) : null; } catch { return null; }
+    }
 
     /// <summary>
     /// Delete what nothing can read any more: kept for a mod that is gone or has changed since, by an older

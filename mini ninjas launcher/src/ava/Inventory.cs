@@ -51,9 +51,17 @@ internal sealed class Inventory
     readonly CrosshairPage _aimPage;
     Control? _skinsView;
     readonly TextBlock _name = new(), _by = new(), _state = new();
-    sealed class TileBox { public required Border Box, Tick; public required SkinRow Skin; public required Image Pic; public required TextBlock Label; }
+    sealed class TileBox { public required Border Box, Tick; public required SkinRow Skin; public required Image Pic; public required TextBlock Label; public Border? Fresh; }
     readonly List<TileBox> _tileList = [];
     int _job;
+
+    // ── another player's (the author 2026-12-14: "i want too be able too browse others inventory") ──
+    static string? _viewing;
+    readonly string? _them;                             // whose inventory this is, when it isn't yours
+    readonly string _theirName = "";
+    Dictionary<string, string> _theirs = [];            // what they wear in multiplayer
+    readonly Button _give = Green("Give"), _take = LinkButton("Take it away");
+    HashSet<string> _unseen = [];                       // items given to you that you haven't looked at (NEW)
 
     // presets (their suits and more in any colour)
     readonly Button _add = Green("Add preset");
@@ -78,7 +86,16 @@ internal sealed class Inventory
 
     Inventory(MainWindow w)
     {
-        _w = w; _inv = w.Api.Wardrobe; _shown = _inv.Worn(_part);
+        _w = w; _inv = w.Api.Wardrobe;
+        var acc = w.Api.Accounts;
+        // ⚠ a player who blocked you can't be looked at (like their profile)
+        if (_viewing is { } key && acc.Me is { } me && key != me.Key && acc.AccountOf(key) is { } them && !acc.HasBlocked(key, me.Key))
+        {
+            _them = key; _theirName = acc.ProfileOf(key)?.Display ?? them.Name; _theirs = acc.LoadoutOf(key);
+            _aiming = false;
+        }
+        else _viewing = null;
+        _shown = WornOf(_part);
         _aimPage = new CrosshairPage(w, _inv.Crosshairs, Filters);
     }
 
@@ -107,8 +124,10 @@ internal sealed class Inventory
             return Panels.Card("INVENTORY", Panels.Empty("Reading the ninjas from your game…\nThis takes a few seconds the first time."));
         }
 
+        // multiplayer: what the account logged in now wears there (another may have logged in, an item been taken away)
+        try { inv.Refit(); } catch { }
         var me = new Inventory(w);
-        var card = Panels.Card("INVENTORY", me.Layout(), Panels.Link("Open mods/", () => w.Api.open_mods_folder()));
+        var card = Panels.Card(me._them is null ? "INVENTORY" : $"{me._theirName.ToUpperInvariant()}'S INVENTORY", me.Layout(), Panels.Link("Open mods/", () => w.Api.open_mods_folder()));
         // the mods folder may have changed since: look, and draw again only if it did
         var before = Sig(inv);
         _ = Task.Run(() =>
@@ -118,6 +137,43 @@ internal sealed class Inventory
         });
         return card;
     }
+
+    /// <summary>Open another player's inventory: what they own and wear in multiplayer (your own, when it is you).</summary>
+    internal static void ShowOf(MainWindow w, string key)
+    {
+        _viewing = w.Api.Accounts.Me?.Key == key ? null : key;
+        w.ShowTab(Array.IndexOf(MainWindow.TabNames, "INVENTORY"));
+    }
+
+    /// <summary>The tab shows your own inventory again (it was clicked, or another tab was).</summary>
+    internal static void Mine() => _viewing = null;
+
+    /// <summary>Whose inventory is showing, when it isn't your own (for tests).</summary>
+    internal static string? Viewing => _viewing;
+
+    /// <summary>What one thing wears here: yours, or theirs in multiplayer.</summary>
+    SkinRow WornOf(string part) => _them is null ? _inv.Worn(part) : _inv.WornIn(_theirs, part);
+
+    Func<string, SkinRow>? WornBy => _them is null ? null : WornOf;
+
+    /// <summary>The multiplayer items with their locks: someone else's, or yours while multiplayer is on.</summary>
+    bool ItemsView => _them is not null || _inv.Multiplayer;
+
+    /// <summary>Whose items they are (null: logged out).</summary>
+    string? Owner => _them ?? _w.Api.Accounts.Me?.Key;
+
+    bool Locked(SkinRow s) =>
+        s.How != "game" && (_them is null ? _inv.Locked(s) : !_w.Api.Accounts.Owns(_them, SkinInventory.ItemOf(s)));
+
+    List<SkinRow> SkinsFor(string part)
+    {
+        if (_them is null) return _inv.For(part);
+        var worn = WornOf(part);
+        return [_inv.Get("default|" + part)!, .. worn.Preset ? [worn] : Array.Empty<SkinRow>(), .. _inv.Items(part)];
+    }
+
+    static string ItemName(SkinRow s) =>
+        (s.Preset ? Presets.Of(s.Part)?.Custom ?? "Custom color" : s.Name) + $" ({NinjaParts.NinjaOf(s.Part).Name})";
 
     static string Sig(SkinInventory inv) => string.Join("\n", NinjaParts.Parts.SelectMany(p => inv.For(p.Key).Select(s => s.Id + s.Name + s.Print).Append(inv.Worn(p.Key).Id)));
 
@@ -155,7 +211,10 @@ internal sealed class Inventory
         _name.Foreground = Brushes.White; _name.FontSize = 16; _name.FontWeight = FontWeight.Bold; _name.TextTrimming = TextTrimming.CharacterEllipsis; _name.TextAlignment = TextAlignment.Center;
         _by.Foreground = Dim; _by.FontSize = 11.5; _by.TextAlignment = TextAlignment.Center; _by.TextTrimming = TextTrimming.CharacterEllipsis;
         _state.FontSize = 12; _state.TextAlignment = TextAlignment.Center; _state.Margin = new Thickness(0, 5, 0, 0); _state.TextWrapping = TextWrapping.Wrap;
-        var words = new StackPanel { Margin = new Thickness(12, 8, 12, 12), Children = { _name, _by, _state } };
+        _give.Click += (_, _) => Give();
+        _take.Click += (_, _) => Take();
+        var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 8, 0, 0), Children = { _give, _take } };
+        var words = new StackPanel { Margin = new Thickness(12, 8, 12, 12), Children = { _name, _by, _state, acts } };
         _stage.Background = new RadialGradientBrush
         {
             Center = new RelativePoint(0.5, 0.45, RelativeUnit.Relative), GradientOrigin = new RelativePoint(0.5, 0.45, RelativeUnit.Relative),
@@ -183,6 +242,12 @@ internal sealed class Inventory
         main.Children.Add(rightBox);
 
         var body = new DockPanel();
+        if (_them is not null)
+        {
+            var bar = TheirBar();
+            DockPanel.SetDock(bar, Dock.Top);
+            body.Children.Add(bar);
+        }
         DockPanel.SetDock(strip, Dock.Top);
         body.Children.Add(strip);
         _skinsView = main;
@@ -200,6 +265,12 @@ internal sealed class Inventory
     /// </summary>
     Control Sides()
     {
+        if (_them is not null)
+            return new Border
+            {
+                Background = Back, BorderBrush = Plain, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(0, 8), Margin = new Thickness(12, 10, 12, 4),
+                Child = new TextBlock { Text = "Multiplayer", Foreground = Brushes.White, FontSize = 12, FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center },
+            };
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*") };
         foreach (bool multi in new[] { false, true })
         {
@@ -226,7 +297,8 @@ internal sealed class Inventory
         try { _inv.Use(multiplayer); }
         catch (Exception e) { _w.SetStatus("The skins could not be changed over: " + e.Message); return; }
         _w.SyncEnabledMods();
-        _w.SetStatus(multiplayer ? "Your multiplayer skins are on. Launch starts the game in them." : "Your singleplayer skins are on. Launch starts the game in them.");
+        var side = !multiplayer ? "Your singleplayer skins are on." : _w.Api.Accounts.Me is null ? "Multiplayer is on. Log in to wear your items." : "Your multiplayer items are on.";
+        _w.SetStatus(side + (_w.LiveUpdate() ? " Changing it in the game…" : " Launch starts the game in them."));
         _w.RefreshIf("INVENTORY");
     }
 
@@ -254,7 +326,7 @@ internal sealed class Inventory
         {
             var pic = new Image();
             var body = n.Parts[0];
-            _ = Fill(pic, body.Key, _inv.Worn(body.Key), PickW, PickH);
+            _ = Fill(pic, body.Key, WornOf(body.Key), PickW, PickH);
             // (from the crosshair, to the next one's crosshair)
             _ninjas.Children.Add(Pick(n.Name, pic, n.Key == _ninja, PickW, PickH, () => Go(n.Key, _aiming ? Aim : n.Parts[0].Key)));
         }
@@ -263,10 +335,11 @@ internal sealed class Inventory
         foreach (var p in mine.Parts.OrderBy(p => p.Kind switch { "weapon" => 0, "ninja" => 1, _ => 2 }))
         {
             var pic = new Image();
-            _ = Fill(pic, p.Key, _inv.Worn(p.Key), PickW, PickH);
+            _ = Fill(pic, p.Key, WornOf(p.Key), PickW, PickH);
             _things.Children.Add(Pick(p.Kind == "ninja" ? "Outfit" : p.Label, pic, p.Key == _part && !_aiming, PickW, PickH, () => Go(_ninja, p.Key)));
         }
-        // and the crosshair they aim with
+        // and the crosshair they aim with (yours only: it isn't an item)
+        if (_them is not null) return;
         var aim = new Image();
         _things.Children.Add(Pick("Crosshair", aim, _aiming, PickW, PickH, () => Go(_ninja, Aim)));
         CrosshairPage.Picture(aim, _inv.Crosshairs.Used(_ninja), PickW);
@@ -284,7 +357,7 @@ internal sealed class Inventory
         if (!aim)
         {
             _part = part;
-            _shown = _inv.Worn(part);
+            _shown = WornOf(part);
             _editor.IsVisible = false;          // (so that Show fills it in)
         }
         Filters();
@@ -298,23 +371,32 @@ internal sealed class Inventory
     {
         var part = NinjaParts.Part(_part)!;
         var ninja = NinjaParts.NinjaOf(_part);
-        var skins = _inv.For(_part);
+        var skins = SkinsFor(_part);
         int job = ++_job;
+        var acc = _w.Api.Accounts;
+        _unseen = _them is null && _inv.Multiplayer && acc.Me is { } me ? [.. acc.ItemsOf(me.Key).Where(o => !o.Seen).Select(o => o.Item)] : [];
         _tilesTitle.Text = part.Kind == "ninja" ? ninja.Name : $"{ninja.Name}'s {part.Label.ToLowerInvariant()}";
-        _tilesCount.Text = part.Slots.Length == 0 ? "" : skins.Count == 1 ? "no skins yet" : $"{skins.Count - 1} skin{(skins.Count == 2 ? "" : "s")}";
-        _add.IsVisible = Presets.Can(_part);
+        // Tora's claws: nothing to paint (they are his body's), but a weapon can go in his hands instead
+        bool claws = part.Slots.Length == 0;
+        _tilesCount.Text = claws && skins.Count == 1 ? "" : skins.Count == 1 ? (ItemsView ? "" : "no skins yet") : $"{skins.Count - 1} {(claws ? "weapon" : "skin")}{(skins.Count == 2 ? "" : "s")}";
+        if (ItemsView && _inv.Items(_part) is { Count: > 0 } items)
+            _tilesCount.Text = _them is null && acc.Me is null ? "Log in to use your multiplayer items" : $"{items.Count(s => !Locked(s))} of {items.Count} unlocked";
+        // presets are made from the custom color: not of someone else's, not while it is locked
+        _add.IsVisible = Presets.Can(_part) && _them is null && !(ItemsView && skins.FirstOrDefault(x => x.Custom) is { } custom && Locked(custom));
         _tiles.Children.Clear(); _tileList.Clear();
 
-        if (part.Slots.Length == 0)
+        if (claws && skins.Count == 1)
             _tiles.Children.Add(new TextBlock { Text = "Tora's claws are part of the outfit, so they change with it.", Foreground = Dim, FontSize = 12.5, Margin = new Thickness(6, 4), TextWrapping = TextWrapping.Wrap });
         else
         {
             foreach (var s in skins) _tiles.Children.Add(Tile(s));
-            if (skins.Count == 1)
+            if (skins.Count == 1 && ItemsView)
+                _tiles.Children.Add(new TextBlock { Text = "Nothing to unlock for this yet.", Foreground = Dim, FontSize = 12, Margin = new Thickness(14, 60, 0, 0), MaxWidth = 220, TextWrapping = TextWrapping.Wrap });
+            else if (skins.Count == 1)
                 _tiles.Children.Add(new TextBlock { Text = $"Add a mod with a skin for {(part.Kind == "ninja" ? ninja.Name : "this")} and it shows up here.", Foreground = Dim, FontSize = 12, Margin = new Thickness(14, 60, 0, 0), MaxWidth = 220, TextWrapping = TextWrapping.Wrap });
         }
         Mark();
-        Show(_inv.Get(_shown.Id) ?? _inv.Worn(_part));
+        Show(skins.FirstOrDefault(x => x.Id == _shown.Id) ?? WornOf(_part));
 
         // one after another, so the first ones are there quickly
         var todo = _tileList.ToList();
@@ -337,21 +419,37 @@ internal sealed class Inventory
             Child = new TextBlock { Text = "✓", Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
         };
         var label = new TextBlock { Text = s.Name, Foreground = Text, FontSize = 12, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(2, 2, 2, 1) };
+        // multiplayer: locked until the account owns it; NEW when it was given and not looked at yet
+        bool locked = ItemsView && Locked(s);
+        var padlock = new Border
+        {
+            Background = Brush.Parse("#D9101317"), CornerRadius = new CornerRadius(9), Width = 20, Height = 20, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Child = new TextBlock { Text = "🔒", FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            IsVisible = locked,
+        };
+        var fresh = new Border
+        {
+            Background = Brush.Parse("#4FA82A"), CornerRadius = new CornerRadius(4), Padding = new Thickness(5, 1), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Child = new TextBlock { Text = "NEW", Foreground = Brushes.White, FontSize = 9.5, FontWeight = FontWeight.Bold },
+            IsVisible = !locked && _unseen.Contains(SkinInventory.ItemOf(s)),
+        };
+        if (locked) { pic.Opacity = 0.35; label.Foreground = Dim; }
         var box = new Border
         {
             Width = 124, Margin = new Thickness(0, 0, 8, 8), CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(2), Background = Back, BorderBrush = Plain,
             Padding = new Thickness(4), Cursor = new Cursor(StandardCursorType.Hand),
             Child = new StackPanel { Children =
             {
-                new Panel { Children = { pic, tick } },
+                new Panel { Children = { pic, tick, padlock, fresh } },
                 label,
             } },
         };
-        ToolTip.SetTip(box, s.How == "game" ? "The game's own look" : s.Custom ? $"Pick your own color for {Presets.Of(s.Part)?.What}" : s.Preset ? "Your preset. Right-click it to delete it." : s.Borrowed ? $"{s.Name}, from the game" : $"{s.Name}{(s.Author.Length > 0 ? " by " + s.Author : "")}\n{s.File}");
+        ToolTip.SetTip(box, locked ? (_them is not null ? $"{_theirName} doesn't have it" : _w.Api.Accounts.Me is null ? "Log in to use your multiplayer items" : "Locked in multiplayer. An admin can give it to you.") :
+            s.How == "game" ? "The game's own look" : s.Custom ? $"Pick your own color for {Presets.Of(s.Part)?.What}" : s.Preset ? "Your preset. Right-click it to delete it." : s.Borrowed ? $"{s.Name}, from the game" : $"{s.Name}{(s.Author.Length > 0 ? " by " + s.Author : "")}\n{s.File}");
         ToolTip.SetShowDelay(box, 900);
         // ⚠ the tile says which skin: a preset's name and colour change while it is here
-        var tile = new TileBox { Box = box, Tick = tick, Skin = s, Pic = pic, Label = label };
-        if (s.Preset && !s.Custom)
+        var tile = new TileBox { Box = box, Tick = tick, Skin = s, Pic = pic, Label = label, Fresh = fresh };
+        if (s.Preset && !s.Custom && _them is null)
         {
             var menu = new MenuFlyout { Placement = PlacementMode.Pointer };
             menu.Items.Add(Panels.Item("Delete", () => Delete(tile.Skin)));
@@ -370,7 +468,7 @@ internal sealed class Inventory
     /// <summary>Colour the tiles: green with a tick is the one that is kept, white is the one being looked at.</summary>
     void Mark()
     {
-        var worn = _inv.Worn(_part).Id;
+        var worn = WornOf(_part).Id;
         foreach (var t in _tileList)
         {
             t.Tick.IsVisible = t.Skin.Id == worn;
@@ -379,10 +477,21 @@ internal sealed class Inventory
         }
         bool on = _shown.Id == worn;
         var part = NinjaParts.Part(_part)!;
-        _name.Text = part.Slots.Length == 0 ? part.Label : _shown.Name;
+        _name.Text = part.Slots.Length == 0 && _shown.How == "game" ? part.Label : _shown.Name;
         _by.Text = _shown.Author.Length > 0 ? "by " + _shown.Author : _shown.How == "game" ? "the game's own" : _shown.Custom ? "your own color" : _shown.Preset ? "your preset" : _shown.Borrowed ? "from the game" : "";
-        _state.Text = part.Slots.Length == 0 ? "" : on ? "✓ Selected" : "Double-click it to select it";
+        _state.Text = on ? "✓ Selected" : "Double-click it to select it";
         _state.Foreground = on ? Brush.Parse("#8BD968") : Brush.Parse("#A6FFFFFF");
+        bool locked = ItemsView && Locked(_shown);
+        if (_them is not null) _state.Text = on ? "✓ Wearing it" : locked ? "🔒 Doesn't have it" : "Has it";
+        else if (locked) _state.Text = _w.Api.Accounts.Me is null ? "🔒 Log in to use your multiplayer items" : "🔒 Locked in multiplayer. An admin can give it to you.";
+        if (locked) _state.Foreground = Brush.Parse("#E8A0A0");
+
+        // an admin gives it, or takes it away (yours too)
+        bool admin = ItemsView && _shown.How != "game" && Owner is not null && _w.Api.Accounts.AmAdmin;
+        _give.IsVisible = admin && locked;
+        _take.IsVisible = admin && !locked;
+        _give.Content = _them is null ? "Unlock it (admin)" : $"Give it to {_theirName}";
+        ToolTip.SetTip(_take, _them is null ? "Take it out of your own multiplayer inventory" : $"Take it out of {_theirName}'s inventory");
     }
 
     void Show(SkinRow s)
@@ -391,8 +500,14 @@ internal sealed class Inventory
         bool same = _editor.IsVisible && _shown.Id == s.Id;
         _shown = s;
         Mark();
-        if (s.Preset && !same) Edit(s);
-        _editor.IsVisible = s.Preset;
+        bool edit = s.Preset && _them is null && !(ItemsView && Locked(s));
+        if (edit && !same) Edit(s);
+        _editor.IsVisible = edit;
+        if (_unseen.Remove(SkinInventory.ItemOf(s)))
+        {
+            try { _w.Api.Accounts.SeeItem(SkinInventory.ItemOf(s)); } catch { }
+            foreach (var t in _tileList.Where(t => SkinInventory.ItemOf(t.Skin) == SkinInventory.ItemOf(s))) if (t.Fresh is { } f) f.IsVisible = false;
+        }
         Redraw();
     }
 
@@ -405,7 +520,7 @@ internal sealed class Inventory
         _ = Task.Run(() =>
         {
             Scene? scene = null;
-            try { scene = _inv.Show(part, s); } catch { }
+            try { scene = _inv.Show(part, s, WornBy); } catch { }
             Dispatcher.UIThread.Post(() =>
             {
                 _making = false;
@@ -418,7 +533,24 @@ internal sealed class Inventory
     void Keep(SkinRow s)
     {
         SaveName();
+        if (_them is not null) { _w.SetStatus($"This is {_theirName}'s inventory: they pick what they wear."); return; }
+        if (ItemsView && Locked(s))
+        {
+            _w.SetStatus(_w.Api.Accounts.Me is null ? "Log in to wear your multiplayer items." : $"{s.Name} is locked in multiplayer. An admin can give it to you.");
+            return;
+        }
         s = _inv.Get(s.Id) ?? s;
+        // ⚠ WEARING A SKIN SWITCHES ITS MOD ON, so a mod with code of its own gets the same warning here
+        // as a tick in the Mods tab (the author 2026-12-13: it used to go on without one, and its code was then
+        // just skipped at Launch)
+        if (s.File.Length > 0 && !_w.EnabledMods().Contains(s.File)
+            && _w.Mods.OfType<JsonObject>().FirstOrDefault(m => string.Equals(m["filename"]?.ToString(), s.File, StringComparison.OrdinalIgnoreCase)) is { } mod
+            && mod["has_code"] is JsonValue hc && hc.TryGetValue<bool>(out var has) && has
+            && !MiniNinjas.Launcher.CodeMods.Allowed(MiniNinjas.Launcher.Api.AppDir).Contains(s.File))
+        {
+            Panels.ConfirmCode(_w, mod, s.File, () => Keep(s));
+            return;
+        }
         try { _inv.Wear(s.Id); }
         catch (Exception e) { _w.SetStatus("That skin could not be selected: " + e.Message); return; }
         _w.SyncEnabledMods();
@@ -427,7 +559,95 @@ internal sealed class Inventory
         Filters();               // the pictures up there wear it now
         var part = NinjaParts.Part(_part)!;
         var what = part.Kind == "ninja" ? NinjaParts.NinjaOf(_part).Name : $"{NinjaParts.NinjaOf(_part).Name}'s {part.Label.ToLowerInvariant()}";
-        _w.SetStatus(s.How == "game" ? $"{what}: back to the game's own look." : $"{what}: {s.Name}. Press Launch to see it in the game.");
+        // ⚠ THE GAME IS RUNNING: it changes there too (the level reloads where you are), no relaunch
+        bool live = _w.LiveUpdate();
+        _w.SetStatus(s.How == "game" ? $"{what}: back to the game's own look." + (live ? " Changing it in the game…" : "")
+                                     : $"{what}: {s.Name}." + (live ? " Changing it in the game…" : " Press Launch to see it in the game."));
+    }
+
+    // ── an admin's (the author 2026-12-14: "i want an admin account that can give other users inventory items / skins") ──
+
+    void Give()
+    {
+        if (Owner is not { } to) return;
+        var s = _shown;
+        string? bad;
+        try { bad = _w.Api.Accounts.Give(to, SkinInventory.ItemOf(s)); } catch (Exception e) { bad = "It could not be given: " + e.Message; }
+        if (bad is not null) { _w.SetStatus(bad); return; }
+        _w.SetStatus(_them is null ? $"{ItemName(s)} is unlocked. Double-click it to wear it." : $"Gave {_theirName} {ItemName(s)}.");
+        Tiles();
+    }
+
+    void Take()
+    {
+        if (Owner is not { } from) return;
+        var s = _shown;
+        string? bad;
+        try { bad = _w.Api.Accounts.Take(from, SkinInventory.ItemOf(s)); } catch (Exception e) { bad = "It could not be taken away: " + e.Message; }
+        if (bad is not null) { _w.SetStatus(bad); return; }
+        Changed();
+        _w.SetStatus(_them is null ? $"{ItemName(s)} is locked again." : $"Took {ItemName(s)} away from {_theirName}.");
+    }
+
+    /// <summary>Their items changed: what they wear may have too.</summary>
+    void Changed()
+    {
+        if (_them is not null) _theirs = _w.Api.Accounts.LoadoutOf(_them);
+        else if (_inv.Refit()) _w.LiveUpdate();         // (taken off in the game too, if it is running)
+        if (_inv.Get(_shown.Id) is null) _shown = WornOf(_part);
+        Filters();
+        Tiles();
+    }
+
+    void Everything(bool give)
+    {
+        if (Owner is not { } who) return;
+        var acc = _w.Api.Accounts;
+        int n = 0;
+        foreach (var s in _inv.Items())
+        {
+            var item = SkinInventory.ItemOf(s);
+            if (acc.Owns(who, item) == give) continue;
+            if ((give ? acc.Give(who, item) : acc.Take(who, item)) is { } bad) { _w.SetStatus(bad); return; }
+            n++;
+        }
+        Changed();
+        var whose = _them is null ? "your" : _theirName + "'s";
+        _w.SetStatus(n == 0 ? (give ? "They already have everything." : "There was nothing to take away.")
+                            : give ? $"Gave {n} item{(n == 1 ? "" : "s")}: {whose} inventory has everything now." : $"Took {n} item{(n == 1 ? "" : "s")} away: {whose} inventory is empty now.");
+    }
+
+    /// <summary>Above someone else's inventory: back to their profile, and what an admin can do.</summary>
+    Control TheirBar()
+    {
+        var back = new Button
+        {
+            Content = $"←  Back to {_theirName.Replace("_", "__")}'s profile", FontSize = 12.5,     // "_" = shortcut mark in a button Foreground = Brush.Parse("#E6FFFFFF"), Background = Brush.Parse("#B3101317"),
+            BorderBrush = Brush.Parse("#26FFFFFF"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 4),
+            VerticalAlignment = VerticalAlignment.Center, Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        var key = _them!;
+        back.Click += (_, _) => { Mine(); ProfilePage.Show(_w, key); };
+        var words = new TextBlock
+        {
+            Text = $"What {_theirName} owns and wears in multiplayer", Foreground = Dim, FontSize = 12, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(14, 0), TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), Children = { back, words } };
+        Grid.SetColumn(words, 1);
+        if (_w.Api.Accounts.AmAdmin)
+        {
+            var admin = LinkButton("Admin  ▾");
+            admin.Foreground = Text;
+            var menu = new MenuFlyout();
+            menu.Items.Add(Panels.Item($"Give {_theirName} everything", () => Everything(true)));
+            menu.Items.Add(Panels.Item("Take everything away", () => Everything(false)));
+            admin.Flyout = menu;
+            ToolTip.SetTip(admin, "Pick an item to give it or take it away, or do all of them");
+            Grid.SetColumn(admin, 2);
+            grid.Children.Add(admin);
+        }
+        return new Border { BorderBrush = Plain, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(12, 8), Child = grid };
     }
 
     // ── presets ─────────────────────────────────────────────────────────────────────────────
@@ -591,13 +811,13 @@ internal sealed class Inventory
     {
         if (gone.Id == _shown.Id) { _saveName.Stop(); _typed = false; } else SaveName();
         Sure();
-        bool worn = _inv.Worn(_part).Id == gone.Id;
+        bool worn = WornOf(_part).Id == gone.Id;
         try { _inv.DeletePreset(gone.Id); }
         catch (Exception e) { _w.SetStatus("The preset could not be deleted: " + e.Message); return; }
-        if (gone.Id == _shown.Id) _shown = _inv.Worn(_part);
+        if (gone.Id == _shown.Id) _shown = WornOf(_part);
         Tiles();
         if (worn) Filters();
-        _w.SetStatus($"{gone.Name} deleted.");
+        _w.SetStatus($"{gone.Name} deleted." + (worn && _w.LiveUpdate() ? " Changing it in the game…" : ""));
     }
 
     void SaveName()
@@ -647,9 +867,9 @@ internal sealed class Inventory
             tile.Skin = now;
             if (colour is not null) _ = Fill(tile.Pic, now.Part, now, 112, 104);
         }
-        if (colour is null || _inv.Worn(now.Part).Id != now.Id) return;
+        if (colour is null || WornOf(now.Part).Id != now.Id) return;
         Filters();               // it is on: the picture up there changes too
-        _w.SetStatus($"{now.Name} changed. Press Launch to see it in the game.");
+        _w.SetStatus($"{now.Name} changed." + (_w.LiveUpdate() ? " Changing it in the game…" : " Press Launch to see it in the game."));
     }
 
     void Named()
@@ -705,9 +925,10 @@ internal sealed class Inventory
         // a ninja's picture has everything else they wear in it too
         var key = $"{skin.Id}:{skin.Added.Ticks}:{w}x{h}@{scale}" + (skin.Preset ? skin.Print : "");
         if (NinjaParts.Part(part)!.Kind == "ninja" || NinjaParts.Part(part)!.Slots.Length == 0)
-            key += string.Join(",", NinjaParts.NinjaOf(part).Parts.Where(p => p.Key != part).Select(p => _inv.Worn(p.Key)).Select(w => w.Preset ? w.Id + w.Print : w.Id));
+            key += string.Join(",", NinjaParts.NinjaOf(part).Parts.Where(p => p.Key != part).Select(p => WornOf(p.Key)).Select(w => w.Preset ? w.Id + w.Print : w.Id));
         if (_pics.TryGetValue(key, out var had)) { into.Source = had; return; }
-        var img = await Task.Run(() => { try { return _inv.Show(part, skin)?.Draw((int)(w * scale), (int)(h * scale), 0, 3); } catch { return null; } });
+        var by = WornBy;
+        var img = await Task.Run(() => { try { return _inv.Show(part, skin, by)?.Draw((int)(w * scale), (int)(h * scale), 0, 3); } catch { return null; } });
         if (img is null) return;
         if (_pics.Count > 200) _pics.Clear();
         into.Source = _pics[key] = ToBitmap(img);

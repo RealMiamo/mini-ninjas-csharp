@@ -42,6 +42,8 @@
     <Compile Include="../shared/LanFinder.cs" />
     <!-- the crosshairs made in the launcher: drawn by the same code there and here -->
     <Compile Include="../shared/Skins/Crosshair.cs" />
+    <!-- what the Inventory changes in the running game: the launcher writes it, this reads it (Tpf/LiveDraw) -->
+    <Compile Include="../../../core/LiveLooksFile.cs" />
   </ItemGroup>
 
   <!-- a RELEASE overlay: `dotnet publish -c Release -p:ShipBuild=true` drops the dev-only diagnostic hooks -->

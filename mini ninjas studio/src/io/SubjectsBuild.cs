@@ -13,7 +13,9 @@ namespace MiniNinjas.Studio.IO;
 /// The RECIPE (embedded, recipes/subjects_recipe.json, the Python studio's own file) says, per part,
 /// which level PRM chunks it is, the affine that places it, its bones; the geometry and pictures
 /// come out of the player's level archives. A handful of parts the game does not hold as plain
-/// chunks are stored in the recipe whole ("geom"), and two pictures ("data").
+/// chunks are stored in the recipe whole ("geom") -- only the holster now, a strip hand-made on the
+/// sword piece's mesh layout that no level holds. A cut-out part ("idx") is points picked from
+/// chunks, at its "stride", through its "affine" when it has one.
 /// <para>
 /// ⚠ MATCHES PYTHON EXACTLY: same rounding (round-half-even on the exact double), the same
 /// first-zip-wins search order, and DXT colours bit-replicated (r&lt;&lt;3|r&gt;&gt;2), not scaled
@@ -152,16 +154,20 @@ public static class SubjectsBuild
                 var chunks = pr["chunks"]!.AsArray().Select(c => c!.GetValue<int>()).ToList();
                 if (pr["idx"] is JsonArray idxs)
                 {
-                    // a hand-split subset of these chunks (always read at stride 52)
+                    // a hand-split subset of these chunks (stride 52 unless it says, placed by its affine if it has one)
+                    int stride = pr["stride"] is JsonNode sn ? sn.GetValue<int>() : 52;
                     var V = new List<double[]>(); var U = new List<double[]>(); var T = new List<int[]>();
                     foreach (var c in chunks)
                     {
-                        var r = ReadChunk(prm, c, 52) ?? throw new InvalidOperationException($"part {pi}: chunk {c} unreadable");
+                        var r = ReadChunk(prm, c, stride) ?? throw new InvalidOperationException($"part {pi}: chunk {c} unreadable");
                         int bse = V.Count; V.AddRange(r.V); U.AddRange(r.U);
                         T.AddRange(r.T.Select(t => new[] { t[0] + bse, t[1] + bse, t[2] + bse }));
                     }
                     var idx = idxs.Select(i => i!.GetValue<int>()).ToList();
-                    part["verts"] = new JsonArray(idx.Select(i => (JsonNode)Arr(V[i].Select(x => R(x, 3)))).ToArray());
+                    if (idx.Any(i => i < 0 || i >= V.Count)) throw new InvalidOperationException($"part {pi}: the chunks hold {V.Count} points, fewer than the recipe picks");
+                    var A = pr["affine"] is JsonArray aff ? aff.Select(row => row!.AsArray().Select(x => x!.GetValue<double>()).ToArray()).ToArray() : null;
+                    double[] At(double[] v) => A is null ? v : [.. Enumerable.Range(0, 3).Select(k => v[0] * A[0][k] + v[1] * A[1][k] + v[2] * A[2][k] + A[3][k])];
+                    part["verts"] = new JsonArray(idx.Select(i => (JsonNode)Arr(At(V[i]).Select(x => R(x, 3)))).ToArray());
                     part["uvs"] = new JsonArray(idx.Select(i => (JsonNode)Arr(U[i].Select(x => R(x, 5)))).ToArray());
                     if (pr["tris"] is JsonNode tr) part["tris"] = tr.DeepClone();
                     else
@@ -225,13 +231,19 @@ public static class SubjectsBuild
 
         progress?.Invoke("pictures");
         var want = new Dictionary<string, string>();          // slot -> texture name
+        var punch = new HashSet<string>();                     // names whose DXT1 "transparent" colour is see-through
         var textures = new JsonObject();
         foreach (var (slot, tr) in rec["textures"]!.AsObject())
         {
             if (tr!["data"] is JsonNode d) textures[slot] = d.GetValue<string>();
-            else { want[slot] = tr["name"]!.GetValue<string>(); textures[slot] = ""; }
+            else
+            {
+                var nm = tr["name"]!.GetValue<string>();
+                want[slot] = nm; textures[slot] = "";
+                if (tr["punch"] is JsonNode pn && pn.GetValueKind() == JsonValueKind.True) punch.Add(nm);
+            }
         }
-        var found = Textures(zips, want.Values.ToHashSet());
+        var found = Textures(zips, want.Values.ToHashSet(), punch);
         foreach (var (slot, name) in want)
             if (found.TryGetValue(name, out var uri)) textures[slot] = uri;
 
@@ -248,7 +260,7 @@ public static class SubjectsBuild
     // ── pictures by name (extract_game_assets._tex_entries + _dxt_decode) ─────────────────────
 
     /// <summary>Each wanted name's PNG data URI, from the first level .TEX (in zip order) that has it.</summary>
-    static Dictionary<string, string> Textures(List<string> zips, HashSet<string> names)
+    static Dictionary<string, string> Textures(List<string> zips, HashSet<string> names, HashSet<string> punch)
     {
         var outp = new Dictionary<string, string>();
         foreach (var zp in zips)
@@ -264,7 +276,7 @@ public static class SubjectsBuild
                 int w = e.H, h = e.W;                                     // transposed
                 int ls0 = Math.Max(1, (w + 3) / 4) * Math.Max(1, (h + 3) / 4) * e.Bpb;
                 int start = e.Ps + 4, len = Math.Max(0, Math.Min(ls0, data.Length - start));
-                var rgba = DxtExact(data.AsSpan(start, len).ToArray(), w, h, e.Dxt5);
+                var rgba = DxtExact(data.AsSpan(start, len).ToArray(), w, h, e.Dxt5, punch.Contains(e.Name));
                 outp[e.Name] = "data:image/png;base64," + Convert.ToBase64String(Catalogue.Png(rgba, w, h));
             }
         }
@@ -313,8 +325,9 @@ public static class SubjectsBuild
         return (r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2);
     }
 
-    /// <summary>_dxt_decode(punch=False): DXT1 index 3 stays opaque black; DXT5 always 4 colours.</summary>
-    static byte[] DxtExact(byte[] d, int w, int h, bool dxt5)
+    /// <summary>_dxt_decode: DXT1 index 3 (when c0 &lt;= c1) is opaque black, or see-through black with
+    /// <paramref name="punch"/> (the flute and the hat sign have holes); DXT5 always 4 colours.</summary>
+    static byte[] DxtExact(byte[] d, int w, int h, bool dxt5, bool punch = false)
     {
         var o = new byte[w * h * 4];
         int bpb = dxt5 ? 16 : 8, bx = (w + 3) / 4;
@@ -345,8 +358,9 @@ public static class SubjectsBuild
                         int x = bxi * 4 + px, y = by * 4 + py;
                         if (x >= w || y >= h) continue;
                         int k = py * 4 + px;
-                        var c = col[(bits >> (2 * k)) & 3];
-                        int a = 255;
+                        int ci = (int)((bits >> (2 * k)) & 3);
+                        var c = col[ci];
+                        int a = punch && !dxt5 && c0 <= c1 && ci == 3 ? 0 : 255;
                         if (dxt5)
                         {
                             int ac = (int)((abits >> (3 * k)) & 7);

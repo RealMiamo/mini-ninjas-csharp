@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using MiniNinjas.Launcher;
 
 namespace MiniNinjas.Ava;
 
@@ -27,13 +28,15 @@ internal sealed class SettingsDialog : Window
     readonly TextBox _path = new();
     readonly TextBox _author = new();
     readonly CheckBox _thumbs = new();
+    readonly CheckBox _friends = new();
+    readonly List<(RadioButton Button, AccountsEnv Env)> _envs = [];
 
     public SettingsDialog(MainWindow owner)
     {
         _owner = owner;
         Title = "Settings";
         Width = 560;
-        Height = 330;
+        SizeToContent = SizeToContent.Height;
         Background = Brush.Parse("#14161A");
         RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -88,8 +91,55 @@ internal sealed class SettingsDialog : Window
         _thumbs.Content = "Show mod thumbnail images";
         _thumbs.IsChecked = thumbsOn;
         _thumbs.Foreground = Brush.Parse("#E0FFFFFF");
-        _thumbs.Margin = new Thickness(0, 0, 0, 20);
+        _thumbs.Margin = new Thickness(0, 0, 0, 4);
         root.Children.Add(_thumbs);
+
+        // The author 2026-12-13: "it might be better too allways show friends list ... a setting too toggle that on off"
+        _friends.Content = "Always show the friends list";
+        _friends.IsChecked = FriendsPanel.Docked(_owner);
+        _friends.Foreground = Brush.Parse("#E0FFFFFF");
+        root.Children.Add(_friends);
+        root.Children.Add(new TextBlock
+        {
+            Text = "It gets its own column on the right, and the window gets wider to make room. Off: the Friends button at the top slides it in.",
+            Foreground = Brush.Parse("#66FFFFFF"),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(28, 0, 0, 20),
+        });
+
+        // which accounts: only in a developer's launcher (the author 2026-12-14: "I want a seperate dev enviroment like we have now
+        // where we can create profiles locally too test new features maybe a dev enviorment button?")
+        if (Environments.DevBuild)
+        {
+            root.Children.Add(Label("DEVELOPER: ACCOUNTS"));
+            var now = _owner.Api.AccountsEnv;
+            foreach (var env in new[] { AccountsEnv.Live, AccountsEnv.Dev, AccountsEnv.DevOnline })
+            {
+                bool ready = Environments.Ready(env);
+                var what = env switch { AccountsEnv.Live => Environments.PlayersOnLive ? "everyone" : "the real server (players aren't on it yet)", AccountsEnv.Dev => "test profiles, only on this PC", _ => "a test copy of the server" };
+                var rb = new RadioButton
+                {
+                    GroupName = "accounts_env",
+                    Content = $"{Environments.Name(env)}  ·  {what}" + (ready ? "" : "  (not set up yet)"),
+                    IsChecked = env == now,
+                    IsEnabled = ready,
+                    Foreground = Brush.Parse(ready ? "#E0FFFFFF" : "#66FFFFFF"),
+                    MinHeight = 0,
+                    Margin = new Thickness(0, 0, 0, 2),
+                };
+                _envs.Add((rb, env));
+                root.Children.Add(rb);
+            }
+            root.Children.Add(new TextBlock
+            {
+                Text = $"Each one has its own accounts and its own login. While it isn't Live, an orange DEV tag shows at the top. Players never see this: it is here because of the \"{Environments.MarkerFile}\" file beside the launcher.",
+                Foreground = Brush.Parse("#66FFFFFF"),
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(28, 2, 0, 20),
+            });
+        }
 
         var save = Small("Save", Save);
         save.Background = Brush.Parse("#276B0D");
@@ -118,10 +168,24 @@ internal sealed class SettingsDialog : Window
         _owner.Config["game_path"] = game;
         _owner.Config["author_name"] = (_author.Text ?? "").Trim();
         _owner.Config["show_mod_thumbs"] = _thumbs.IsChecked == true;
+        _owner.Config["friends_docked"] = _friends.IsChecked == true;
+        // another environment: its accounts and its login from now on
+        var picked = _envs.Where(e => e.Button.IsChecked == true).Select(e => (AccountsEnv?)e.Env).FirstOrDefault();
+        bool switched = picked is { } p && p != _owner.Api.AccountsEnv;
+        if (picked is { } pick) Environments.Pick(_owner.Config, pick);
+        if (switched) { try { _owner.Api.Accounts.MarkSeen(); } catch { } }        // ("last online" there)
         _owner.SaveConfig();
+        if (switched)
+        {
+            _owner.Api.ReopenAccounts();
+            Inventory.Mine();
+            ProfilePage.Mine();
+        }
         _owner.LoadState();
+        FriendsPanel.Apply(_owner);
+        _owner.ShowAccount();
         _owner.RefreshTab();
-        _owner.SetStatus("Settings saved.");
+        _owner.SetStatus(switched ? $"Settings saved. Accounts: {Environments.Name(_owner.Api.AccountsEnv)}." : "Settings saved.");
         Close();
     }
 

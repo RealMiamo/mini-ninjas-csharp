@@ -19,9 +19,11 @@ public static class GameStart
 
     /// <summary>
     /// Start the game. <paramref name="overlayDll"/> null = the plain game, no add-on.
-    /// Throws what Windows says when it refuses.
+    /// Throws what Windows says when it refuses. <paramref name="env"/>: more for the add-on to read
+    /// (the mods' connection: <c>MN_API_PORT</c>, <c>MN_API_TOKEN</c>, <c>MN_MOD_DLLS</c>, see CodeMods).
     /// </summary>
-    public static Process? Start(string exe, string? overlayDll, string overlayArgs)
+    public static Process? Start(string exe, string? overlayDll, string overlayArgs,
+                                 IReadOnlyDictionary<string, string>? env = null)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -32,6 +34,7 @@ public static class GameStart
         {
             psi.Environment["MN_OVERLAY_DLL"] = overlayDll;
             psi.Environment["MN_OVERLAY_ARGS"] = overlayArgs;   // "-" included, as the add-on expects it
+            foreach (var (k, v) in env ?? new Dictionary<string, string>()) psi.Environment[k] = v;
         }
         return Process.Start(psi);
     }

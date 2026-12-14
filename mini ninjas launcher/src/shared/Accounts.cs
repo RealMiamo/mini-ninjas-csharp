@@ -23,30 +23,53 @@ public sealed record SessionRow(string TokenHash, string Account, DateTime Made)
 /// ⚠ NOT in the launcher's folder, where a release or a copied folder would carry it along: in the user's
 /// local app data.
 /// </para>
+/// <para>
+/// ⚠ This is the <b>Dev (this PC)</b> environment now (<see cref="Environments"/>): the windows see it as <see cref="IAccounts"/>,
+/// and Live will be the online service behind the same calls (docs/hosting_plan.md).
+/// </para>
 /// </remarks>
-public sealed class Accounts
+public sealed partial class Accounts : IAccounts
 {
     const int Rounds = 310_000;
 
+    readonly Database _db;
     readonly Table<AccountRow> _accounts;
     readonly Table<SessionRow> _sessions;
-    readonly string _tokenFile;
+    readonly Table<ProfileRow> _profiles;
+    readonly Table<LikeRow> _likes;
+    readonly Table<FriendRow> _friends;
+    readonly Table<BlockRow> _blocks;
+    readonly Table<CodeRow> _codes;
+    readonly Table<SeenRow> _seen;
+    readonly Table<ShowcaseRow> _showcase;
+    readonly string _tokenFile, _pictures;
     readonly Dictionary<string, (int Fails, DateTime Until)> _wrong = [];
 
     /// <summary>The account logged in, or null.</summary>
     public AccountRow? Me { get; private set; }
 
+    /// <remarks>⚠ The headless tests set MININJAS_TEST_ACCOUNTS to a folder of their own, so they never open the real
+    /// logins on this PC (Dev online, Live) or the accounts made here.</remarks>
     public static string Folder =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MiniNinjasLauncher");
+        Environment.GetEnvironmentVariable("MININJAS_TEST_ACCOUNTS") is { Length: > 0 } test ? test
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MiniNinjasLauncher");
 
     public Accounts(string? folder = null)
     {
         folder ??= Folder;
         Directory.CreateDirectory(folder);
-        var db = Database.Open(Path.Combine(folder, "accounts.db"), shared: true);
+        var db = _db = Database.Open(Path.Combine(folder, "accounts.db"), shared: true);
         _accounts = db.Table<AccountRow>("accounts", a => a.Key);
         _sessions = db.Table<SessionRow>("sessions", s => s.TokenHash);
+        _profiles = db.Table<ProfileRow>("profiles", p => p.Key);
+        _likes = db.Table<LikeRow>("likes", l => l.Key);
+        _friends = db.Table<FriendRow>("friends", f => f.Key);
+        _blocks = db.Table<BlockRow>("blocks", b => b.Key);
+        _codes = db.Table<CodeRow>("codes", c => c.Code);
+        _seen = db.Table<SeenRow>("seen", s => s.Account);
+        _showcase = db.Table<ShowcaseRow>("showcase", s => s.Account);
         _tokenFile = Path.Combine(folder, "login.txt");
+        _pictures = Path.Combine(folder, "pictures");
         // still logged in from last time?
         try
         {
@@ -94,6 +117,7 @@ public sealed class Accounts
 
     public void Logout()
     {
+        MarkSeen();
         try
         {
             if (File.Exists(_tokenFile))
@@ -104,6 +128,88 @@ public sealed class Accounts
         }
         catch (IOException) { }
         Me = null;
+    }
+
+    // ── the profile ─────────────────────────────────────────────────────────────────────────
+    /// <summary>The logged-in player's profile (made from the account when they never saved one); null when nobody is.</summary>
+    public ProfileRow? MyProfile => Me is { } a ? _profiles.Get(a.Key) ?? Profiles.Blank(a) : null;
+
+    /// <summary>Where a profile's picture is, or null when it has none (or the file is gone).</summary>
+    public string? PictureFile(ProfileRow p)
+    {
+        if (p.Picture.Length == 0) return null;
+        var f = Path.Combine(_pictures, p.Picture);
+        return File.Exists(f) ? f : null;
+    }
+
+    /// <summary>
+    /// Keep the profile. <paramref name="picture"/>: a new picture (PNG), or null to keep the one there is;
+    /// <paramref name="dropPicture"/> takes it away. Null when it worked, otherwise what is wrong, in words.
+    /// </summary>
+    public string? SaveProfile(string display, string about, string country, byte[]? picture = null, bool dropPicture = false, string? banner = null)
+    {
+        if (MyProfile is not { } p) return "Log in first.";
+        display = display.Trim();
+        about = about.Replace("\r\n", "\n").Trim();
+        if (Profiles.DisplayProblem(display) is { } bad) return bad;
+        if (Profiles.AboutProblem(about) is { } bad2) return bad2;
+        if (country.Length > 0 && Profiles.CountryName(country).Length == 0) return "Pick a country from the list.";
+        banner ??= p.Banner ?? "";
+        if (banner.Length > 0 && (Path.GetFileName(banner) != banner || banner.StartsWith('.'))) return "Pick a banner from the list.";
+
+        var old = p.Picture;
+        var file = old;
+        if (picture is not null)
+        {
+            // a new name every time, so nothing shows an old copy of it
+            file = $"{p.Key}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant()}.png";
+            try { Directory.CreateDirectory(_pictures); File.WriteAllBytes(Path.Combine(_pictures, file), picture); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "The picture could not be saved: " + e.Message; }
+        }
+        else if (dropPicture) file = "";
+
+        _profiles.Put(p with { Display = display, About = about, Country = country, Picture = file, Banner = banner, Changed = DateTime.UtcNow });
+        if (old.Length > 0 && old != file) try { File.Delete(Path.Combine(_pictures, old)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return null;
+    }
+
+    // ── liked mods ──────────────────────────────────────────────────────────────────────────
+    /// <summary>Whether the logged-in player liked the GameBanana mod <paramref name="id"/>.</summary>
+    public bool Liked(string id) => Me is { } a && _likes.Get(a.Key + "|" + id) is not null;
+
+    /// <summary>The mods the logged-in player liked, the newest like first.</summary>
+    public List<LikeRow> MyLikes() => Me is { } a ? LikesOf(a.Key) : [];
+
+    /// <summary>The mods a player liked, the newest like first (their profile shows them).</summary>
+    public List<LikeRow> LikesOf(string account) => [.. _likes.Where(l => l.Account == account).OrderByDescending(l => l.Liked)];
+
+    /// <summary>Like (or stop liking) a mod. False when nobody is logged in.</summary>
+    public bool Like(string id, bool like, string name = "", string author = "", string category = "", string url = "", string thumb = "")
+    {
+        if (Me is not { } a || id.Length == 0) return false;
+        var key = a.Key + "|" + id;
+        if (like) _likes.Put(new LikeRow(key, a.Key, id, name, author, category, url, thumb, DateTime.UtcNow));
+        else _likes.Remove(key);
+        return true;
+    }
+
+    /// <summary>
+    /// Link the profile to a Steam account, or (null) unlink it. Null when it worked, otherwise what is wrong, in words.
+    /// </summary>
+    /// <remarks>⚠ One Steam account, one launcher account: later that is what "Log in with Steam" finds the account by.</remarks>
+    public string? SetSteam(SteamUser? user)
+    {
+        if (MyProfile is not { } p) return "Log in first.";
+        if (user is not null && _profiles.First(o => o.Key != p.Key && o.Steam?.Id == user.Id) is { } other)
+            return $"That Steam account is already linked to @{_accounts.Get(other.Key)?.Name ?? other.Key} on this PC. Unlink it there first.";
+        _profiles.Put(p with { Steam = user, Changed = DateTime.UtcNow });
+        return null;
+    }
+
+    /// <summary>Connect the profile to a speedrun.com user, or (null) take it off.</summary>
+    public void SetSpeedrun(SpeedrunUser? user)
+    {
+        if (MyProfile is { } p) _profiles.Put(p with { Speedrun = user, Changed = DateTime.UtcNow });
     }
 
     void Enter(AccountRow a)

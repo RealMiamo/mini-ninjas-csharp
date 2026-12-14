@@ -62,8 +62,11 @@ public static class CharacterSwap
 
     /// <summary>For every bone of the donor, how its piece moves from the donor's model to the model of the one wearing it.</summary>
     /// <param name="size">How much bigger the wearer is, sideways of the bones.</param>
-    public static Matrix4x4[] Fit(Character donor, Character on, int[] map, float size = 1.15f)
+    /// <param name="head">How much bigger their head is (NaN: as <paramref name="size"/>).</param>
+    /// <param name="tilt">How far the head looks down (Futo looks at the ground when he stands).</param>
+    public static Matrix4x4[] Fit(Character donor, Character on, int[] map, float size = 1.15f, float head = float.NaN, float tilt = 0.2f)
     {
+        if (float.IsNaN(head)) head = size;
         var stand = Standing(on);
         var turn = new Matrix4x4[donor.Bones.Length];
         var outp = new Matrix4x4[donor.Bones.Length];
@@ -89,7 +92,7 @@ public static class CharacterSwap
             else if (bone.Name.EndsWith("_FOOT", StringComparison.Ordinal)) m = Stretch(Vector3.UnitY, at.Y / Math.Max(from.Y, 1f), size);
             else if (bone.Parent >= 0 && bone.Parent < b && bone.Name != "HEAD") { t = turn[bone.Parent]; m *= t; }
             // Futo looks at the ground when he stands, and a beak is a long thing to look at the ground with
-            else if (bone.Name == "HEAD") { t = Matrix4x4.CreateRotationX(0.2f); m *= t; }
+            else if (bone.Name == "HEAD") { t = Matrix4x4.CreateRotationX(tilt); m = Matrix4x4.CreateScale(head) * t; }
             turn[b] = t;
             outp[b] = Matrix4x4.CreateTranslation(-from) * m * Matrix4x4.CreateTranslation(at);
             // it was fitted to the one wearing it standing; the model is kept with the neck bent
@@ -162,33 +165,58 @@ public static class CharacterSwap
     /// ⚠ NOTHING BUT POINTS AND TRIANGLES IS WRITTEN. Which bones a mesh may use is a list the game shares between
     /// characters, so it stays as it is, and a point on a bone that is not in it rides the next one up (the far-away
     /// copy has no fingers, the one sitting in the boat no legs: those are left out).
+    /// <para>
+    /// ⚠ A BODY IN PIECES (Hiro's, 2026-12-12): a mesh may use only so many bones, so his legs are a mesh of their own
+    /// (and his hands and face, and his feet). The look's legs go in the mesh with his legs' bones, the rest in the
+    /// body; his other pieces are not shown.
+    /// </para>
+    /// <para>
+    /// ⚠ THE BOAT STAYS: in the boat look a ninja sits in their hat (a mesh of theirs, with the sign on it). Hidden
+    /// with the hats before 2026-12-12, so a Tengu Futo sat on the water.
+    /// </para>
     /// </remarks>
     public static ChunkEdit[] Patch(byte[] prm, byte[] mat, CharacterSkin skin, Action<string>? log = null)
     {
         var outp = new SortedDictionary<int, byte[]>();
         var p = new Character.Chunks(prm);
+        var theirs = new HashSet<int>();
+        uint? drawnWith = null;
         foreach (var c in Character.Find(prm, mat, skin.Material))
         {
             if (!c.Bones.Select(b => b.Name).SequenceEqual(skin.Bones)) { log?.Invoke($"character {c.Root} has other bones ({c.Bones.Length}): left alone"); continue; }
             int Points(CharMesh m) => p.I(m.Sidecar, 0);
+            bool HasLegs(CharMesh m) => m.Bones.Any(b => c.Bones[b].Name.EndsWith("_CALF", StringComparison.Ordinal));
+            var looks = c.Meshes.GroupBy(m => (m.Variant, m.Lod)).ToList();
             // the biggest mesh of every look (with a hat, in the boat...) and distance is the body; the rest are
             // the hat, the mask and the like, and are not shown
-            var bodies = c.Meshes.GroupBy(m => (m.Variant, m.Lod)).Select(g => g.MaxBy(Points)!).Where(m => Points(m) > 800).ToList();
+            var bodies = looks.Select(g => g.MaxBy(Points)!).Where(m => Points(m) > 800).ToList();
             var body = bodies.Select(m => m.Vertex).ToHashSet();
             if (body.Count == 0) continue;
+            var picture = MaterialSplit.MatDiffuseTxid(mat, bodies[0].Material);
+            theirs.Add(c.Root);
+            drawnWith ??= picture;
+            var legs = new HashSet<int>();
+            foreach (var b in bodies.Where(b => !HasLegs(b)))
+                if (looks.First(g => g.Key == (b.Variant, b.Lod)).Where(m => !body.Contains(m.Vertex) && HasLegs(m) && MaterialSplit.MatDiffuseTxid(mat, m.Material) == picture).MaxBy(Points) is { } l)
+                    legs.Add(l.Vertex);
+            var boat = c.Meshes.Where(m => m.MaterialName.Contains("Boat", StringComparison.OrdinalIgnoreCase)).ToList();
+            var keep = c.Meshes.Where(m => boat.Any(b => b.Variant == m.Variant && b.Bones.SequenceEqual(m.Bones)) || skin.Keep.Any(k => m.MaterialName.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                               .Select(m => m.Vertex).ToHashSet();
             foreach (int v in c.Meshes.Select(m => m.Vertex).Distinct())
-                if (!body.Contains(v)) outp[v] = new byte[p.Size(v)];
+                if (!body.Contains(v) && !legs.Contains(v) && !keep.Contains(v)) outp[v] = new byte[p.Size(v)];
 
-            foreach (var same in c.Meshes.Where(m => body.Contains(m.Vertex)).GroupBy(m => m.Index))
+            var isLeg = c.Bones.Select(b => Legs.Any(l => b.Name.Contains(l, StringComparison.Ordinal))).ToArray();
+            bool Leg(int v) => isLeg[skin.Points[v * 52 + 24]];
+            foreach (var same in c.Meshes.Where(m => body.Contains(m.Vertex) || legs.Contains(m.Vertex)).GroupBy(m => m.Index))
             {
-                bool legs = same.All(m => m.Bones.Any(b => c.Bones[b].Name.EndsWith("_CALF", StringComparison.Ordinal)));
-                var isLeg = c.Bones.Select(b => Legs.Any(l => b.Name.Contains(l, StringComparison.Ordinal))).ToArray();
-                bool Leg(int v) => isLeg[skin.Points[v * 52 + 24]];
+                // the legs' mesh: the look's legs. A body with legs: all of it. One without: all but the legs.
+                bool onlyLegs = same.Any(m => legs.Contains(m.Vertex)), all = !onlyLegs && same.All(HasLegs);
                 var tris = new List<int>(skin.Triangles.Length);
                 for (int t = 0; t + 2 < skin.Triangles.Length; t += 3)
                 {
                     var (x, y, z) = (skin.Triangles[t], skin.Triangles[t + 1], skin.Triangles[t + 2]);
-                    if (!legs && (Leg(x) ? 1 : 0) + (Leg(y) ? 1 : 0) + (Leg(z) ? 1 : 0) >= 2) continue;
+                    bool leg = (Leg(x) ? 1 : 0) + (Leg(y) ? 1 : 0) + (Leg(z) ? 1 : 0) >= 2;
+                    if (!all && leg != onlyLegs) continue;
                     tris.Add(x); tris.Add(y); tris.Add(z);
                 }
                 outp[same.Key] = Prm.BuildIndex(tris, BinaryPrimitives.ReadUInt16LittleEndian(p.Data(same.Key)));
@@ -202,7 +230,44 @@ public static class CharacterSwap
                 }
             }
         }
+        if (drawnWith is { } pic && skin.Own is { Length: 4 } own) OwnThings(p, mat, pic, theirs, own, outp, log);
         return [.. outp.Select(x => new ChunkEdit(x.Key, x.Value))];
+    }
+
+    /// <summary>
+    /// The other things drawn with the ninja's picture (Hiro's: the cloth ribbon on his headband, and a see-through
+    /// copy of him with its eyes) find it where the sheet keeps it (<see cref="CharacterSkin.Own"/>), so they look as
+    /// they did. ⚠ Only where on the picture changes: the ribbon is moved by the game's cloth, its points stay.
+    /// </summary>
+    static void OwnThings(Character.Chunks p, byte[] mat, uint picture, HashSet<int> theirs, float[] own, SortedDictionary<int, byte[]> outp, Action<string>? log)
+    {
+        var done = new HashSet<int>();
+        for (int root = 0; root < p.Count; root++)
+        {
+            if (theirs.Contains(root) || p.Size(root) != 64 || p.U(root, 0) != 0x00070100) continue;
+            int n = p.I(root, 5), list = p.I(root, 6);
+            if (n <= 0 || n > 16 || !p.Has(list, n * 4)) continue;
+            for (int k = 0; k < n; k++)
+            {
+                int o = p.I(list, k);
+                if (o <= 0 || !p.Has(o, 64) || p.U(o, 0) >> 16 != 8) continue;
+                int rec = p.I(o, 10);
+                if (rec <= 0 || !p.Has(rec, 4) || !p.Has(p.I(rec, 0), 16)) continue;
+                int side = p.I(rec, 0), v = p.I(side, 1), count = p.I(side, 0);
+                // (40 bytes a point: a thing that stands as it is, not one with bones)
+                if (count <= 0 || p.Size(v) < count * 40 || p.Size(v) >= count * 52 || outp.ContainsKey(v) || !done.Add(v)) continue;
+                if (MaterialSplit.MatDiffuseTxid(mat, (int)(p.U(o, 4) >> 16)) != picture) continue;
+                var d = p.Data(v).ToArray();
+                for (int i = 0; i < count; i++)
+                {
+                    float u = BinaryPrimitives.ReadSingleLittleEndian(d.AsSpan(i * 40 + 20)), w = BinaryPrimitives.ReadSingleLittleEndian(d.AsSpan(i * 40 + 24));
+                    BinaryPrimitives.WriteSingleLittleEndian(d.AsSpan(i * 40 + 20), own[0] + Math.Clamp(u, 0, 1) * own[2]);
+                    BinaryPrimitives.WriteSingleLittleEndian(d.AsSpan(i * 40 + 24), own[1] + Math.Clamp(w, 0, 1) * own[3]);
+                }
+                outp[v] = d;
+                log?.Invoke($"model {root}: drawn with the ninja's picture, which it still finds");
+            }
+        }
     }
 
     /// <summary>The points with their bones counted the way one mesh counts them.</summary>
@@ -225,8 +290,15 @@ public static class CharacterSwap
 /// <summary>Another character's look, ready for a ninja to wear: its model on the ninja's bones, its pictures on one sheet.</summary>
 public sealed class CharacterSkin
 {
-    /// <summary>The material (and the name of the picture) of the ninja who wears it.</summary>
+    /// <summary>The material of the ninja who wears it.</summary>
     public required string Material { get; init; }
+    /// <summary>The name of their picture (Futo's is his material's; Hiro's is "MiniNinja01").</summary>
+    public string PictureName { get => _picture ?? Material; init => _picture = value; }
+    string? _picture;
+    /// <summary>What of theirs stays, by its material (Hiro's backpack).</summary>
+    public string[] Keep { get; init; } = [];
+    /// <summary>Where on the sheet their own picture is (x, y, width, height, 0..1), for their other things drawn with it; null: nowhere.</summary>
+    public float[]? Own { get; init; }
     /// <summary>The wearer's bones, in order. A character with any others is left alone.</summary>
     public required string[] Bones { get; init; }
     /// <summary>52 bytes a point, as the game has them, except that the four bones are the skeleton's own numbers. The first is the one it follows most.</summary>
@@ -238,10 +310,12 @@ public sealed class CharacterSkin
     public sealed record Piece(CharMesh Mesh, float X, float Y, float W, float H, bool BothSides);
 
     /// <summary>A donor out of a level, fitted onto the wearer.</summary>
-    public static CharacterSkin Make(string material, byte[] prm, Character donor, Character on, IEnumerable<Piece> pieces, Rgba picture)
+    /// <param name="size">How much bigger the wearer is, sideways of the bones; <paramref name="head"/> and <paramref name="tilt"/> the same for the head (<see cref="CharacterSwap.Fit"/>).</param>
+    public static CharacterSkin Make(string material, byte[] prm, Character donor, Character on, IEnumerable<Piece> pieces, Rgba picture,
+                                     float size = 1.15f, float head = float.NaN, float tilt = 0.2f)
     {
         var map = CharacterSwap.BoneMap(donor, on);
-        var fit = CharacterSwap.Fit(donor, on, map);
+        var fit = CharacterSwap.Fit(donor, on, map, size, head, tilt);
         var points = new List<byte>(); var tris = new List<int>();
         foreach (var piece in pieces)
         {
@@ -288,7 +362,9 @@ public sealed class CharacterSkin
     {
         using (var w = new BinaryWriter(File.Create(path + ".part")))
         {
-            w.Write("character-1"); w.Write(Material);
+            w.Write("character-2"); w.Write(Material); w.Write(PictureName);
+            w.Write(Keep.Length); foreach (var k in Keep) w.Write(k);
+            w.Write(Own?.Length ?? 0); foreach (var f in Own ?? []) w.Write(f);
             w.Write(Bones.Length); foreach (var b in Bones) w.Write(b);
             w.Write(Points.Length); w.Write(Points);
             w.Write(Triangles.Length); foreach (int t in Triangles) w.Write((ushort)t);
@@ -301,11 +377,19 @@ public sealed class CharacterSkin
     public static CharacterSkin Load(string path)
     {
         using var r = new BinaryReader(File.OpenRead(path));
-        if (r.ReadString() != "character-1") throw new InvalidDataException("not a character skin");
+        var kind = r.ReadString();
+        if (kind is not ("character-1" or "character-2")) throw new InvalidDataException("not a character skin");
         var material = r.ReadString();
+        string picture = material; string[] keep = []; float[] own = [];
+        if (kind == "character-2")
+        {
+            picture = r.ReadString();
+            keep = new string[r.ReadInt32()]; for (int i = 0; i < keep.Length; i++) keep[i] = r.ReadString();
+            own = new float[r.ReadInt32()]; for (int i = 0; i < own.Length; i++) own[i] = r.ReadSingle();
+        }
         var bones = new string[r.ReadInt32()]; for (int i = 0; i < bones.Length; i++) bones[i] = r.ReadString();
         var points = r.ReadBytes(r.ReadInt32());
         var tris = new int[r.ReadInt32()]; for (int i = 0; i < tris.Length; i++) tris[i] = r.ReadUInt16();
-        return new CharacterSkin { Material = material, Bones = bones, Points = points, Triangles = tris, Picture = Png.Decode(r.ReadBytes(r.ReadInt32())) };
+        return new CharacterSkin { Material = material, PictureName = picture, Keep = keep, Own = own.Length == 4 ? own : null, Bones = bones, Points = points, Triangles = tris, Picture = Png.Decode(r.ReadBytes(r.ReadInt32())) };
     }
 }

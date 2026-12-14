@@ -298,6 +298,7 @@ internal static unsafe class D3D9Hook
         // detour is installed and never called -- a shutdown check there would never fire.
         try { NoteShutdownIfWindowGone(GameWindow); } catch { }
         try { Tpf.CrosshairSwap.Tick(); } catch { }
+        try { Tpf.LiveDraw.Tick(device); } catch { }
         try { Renderer.Beat(); Renderer.Draw(device); } catch { }
         return ((delegate* unmanaged[Stdcall]<IntPtr, int>)_origEndScene)(device);
     }
@@ -398,7 +399,9 @@ internal static unsafe class D3D9Hook
                             .Where(l => l.Length > 0 && File.Exists(l))
                             .ToList();
             Tpf.CrosshairSwap.Start();
-            if (paths.Count == 0 && !Tpf.CrosshairSwap.On) return;
+            // the Inventory, changed while the game runs (its models drawn, its pictures painted, nothing reloaded)
+            Tpf.LiveDraw.Start(dev);
+            if (paths.Count == 0 && !Tpf.CrosshairSwap.On && !Tpf.LiveDraw.On) return;
             Win32.Log($"tpf: {paths.Count} enabled .tpf mod(s)");
             Tpf.TextureSwap.Install(dev, paths);
         }

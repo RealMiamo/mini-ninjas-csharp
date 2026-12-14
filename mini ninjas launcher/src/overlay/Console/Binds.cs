@@ -125,7 +125,8 @@ internal static class Binds
                 var t = step.Trim();
                 if (t.Length == 0 || t.StartsWith("wait ", StringComparison.OrdinalIgnoreCase)) continue;
                 var name = t.Split(' ')[0];
-                if (!Commands.Exists(name)) return (false, $"unknown command '{name}' in bind");
+                // (a mod's command counts: its mod connects after the saved binds are loaded)
+                if (!Commands.Exists(name) && !Commands.IsModName(name)) return (false, $"unknown command '{name}' in bind");
             }
 
             g.Text = text;

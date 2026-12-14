@@ -18,8 +18,10 @@ namespace MiniNinjas.Launcher.Skins;
 /// <param name="Fittings">What colour (0xRRGGBB) a sword's fittings are made, if not the one they have.</param>
 /// <param name="Stand">How it lies in its own level, if not the way every held thing does (<see cref="WeaponSkin.Turned"/>).</param>
 /// <param name="DrawnLike">What its picture is found by in every level, if its own meshes are only in a few (<see cref="WeaponSkin.Donor"/>).</param>
+/// <param name="Retint">Is <paramref name="DrawnLike"/> another picture than its own (only a few levels have that)? Then its
+/// points take on the colour its own picture has, and that one is drawn with the colours of the one it gets.</param>
 public sealed record WeaponLook(string Key, string Part, string Weapon, string Name, string Level, (string Material, int Count)[] Meshes, float Tall, bool OwnPicture, float Size, Vector3 Move, int? Fittings = null,
-                                Upright? Stand = null, (string Material, int Count)[]? DrawnLike = null)
+                                Upright? Stand = null, (string Material, int Count)[]? DrawnLike = null, bool Retint = false)
 {
     public string Id => $"game|{Key}|{Part}";
     public SkinRow Row => new(Id, Part, Name, "", "", "held", default, Id);
@@ -37,6 +39,15 @@ public static class WeaponSkins
     static readonly (string, int)[] Fool = [("Weapons/Sword_Ninja_01_WPN_LN", 393), ("Weapons/Sword_Ninja_01_WPN_LN", 180)];
     // (the middle of its handle: 71.6, -100, 12.7 and 61.9, -25, 21.1; held 20 up, under the guard)
     static readonly Upright FoolStands = new(new(-0.129f, 1, 0.112f), new(56.12f, 20, 26.14f));
+    // the paddle Hiro rows his hat with ("Hat_Paddle_Hiro_01", in every level): held under its T end, the blade down --
+    // turned over, the blade up and the T end under the hand, as a sword's handle is
+    static readonly (string, int)[] HatPaddle = [("_Test/Allan/Wood_01", 122)];
+    static readonly Upright PaddleStands = new(new(-0.1736f, -0.9848f, 0), new(8.02f, 0, -0.28f));
+    // the oar of the boats in C04, C06 and C08 ("Attach02_Oar"): lying at a slant, the blade down; held just under its
+    // grip, the blade up. ⚠ Its picture (the boats' wood) is in those levels only: it is drawn with the hat paddle's
+    // wood, made as dark as its own
+    static readonly (string, int)[] Oar = [("Locations/C09/Wood/Wood_Boat_01_Ninja_C09", 50)];
+    static readonly Upright OarStands = new(new(0.4625f, -0.7732f, -0.4339f), new(-21.7f, 38.24f, 19.5f));
 
     public static readonly WeaponLook[] All =
     [
@@ -56,6 +67,22 @@ public static class WeaponSkins
         // hammer does not have: found by Hiro's sword, which every level has.
         new("fool_sword", "hiro.weapon", "sword", "Lumbering Fool's Sword", "C03", Fool, 783, false, 0.16f, new(7.8f, -2.6f, 0), Stand: FoolStands),
         new("fool_sword", "futo.weapon", "hammer", "Lumbering Fool's Sword", "C03", Fool, 783, true, 0.3f, new(18.4f, 56, 0.5f), Stand: FoolStands, DrawnLike: [("Weapons/Sword_Ninja_01_WPN_LN", 244)]),
+        // Tora: one in each hand instead of his claws (ClawSwap). His skeleton is Hiro's, so what fits Hiro's hand fits his.
+        new("hiro_sword", "tora.weapon", ClawSwap.Weapon, "Hiro's Sword", "C01", [("Weapons/Sword_Ninja_01_WPN_LN", 244)], 82, false, 1, Vector3.Zero),
+        new("samurai_sword", "tora.weapon", ClawSwap.Weapon, "Samurai Sword", "C01", [("Weapons/Sword_Ninja_01_WPN_LN", 299)], 93, false, 1, Vector3.Zero, Gold),
+        new("samurai_sword_steel", "tora.weapon", ClawSwap.Weapon, "Silver Samurai", "C01", [("Weapons/Sword_Ninja_01_WPN_LN", 299)], 93, false, 1, Vector3.Zero, Steel),
+        new("hiro_sword_gold", "tora.weapon", ClawSwap.Weapon, "Gold Hiro Sword", "C01", [("Weapons/Sword_Ninja_01_WPN_LN", 244)], 82, false, 1, Vector3.Zero, Gold),
+        new("fool_sword", "tora.weapon", ClawSwap.Weapon, "Lumbering Fool's Sword", "C03", Fool, 783, false, 0.16f, new(7.8f, -2.6f, 0), Stand: FoolStands),
+        // Tora too: the straw-hatted samurai's short sword ("Characters/Ninja/Assassin", in C09 to C15), one in each hand
+        // instead of his claws. Their skeleton is Hiro's, and so is his.
+        new("hatted_dagger", "tora.weapon", ClawSwap.Weapon, "Hatted Samurai's Daggers", "C10", [("Weapons/Sword_Ninja_01_WPN_LN", 186)], 60, false, 1, Vector3.Zero),
+        // the boats' paddles (the author 2026-12-13). Where they go in the hand is where the ninja's own weapon is: Hiro's sword
+        // runs up through x 7.6 at the hand, Futo's hammer through 8 (both leaning 0.18 x for every y). Futo holds it
+        // by its end like his hammer (whose end is 16 under his hand), his two hands on its shaft.
+        new("hat_paddle", "hiro.weapon", "sword", "Hat Boat Paddle", "C01", HatPaddle, 84, true, 1, new(7.8f, 0, 0.07f), Stand: PaddleStands),
+        new("hat_paddle", "futo.weapon", "hammer", "Hat Boat Paddle", "C01", HatPaddle, 84, true, 2, new(10.8f, 16, 0.45f), Stand: PaddleStands),
+        new("boat_oar", "hiro.weapon", "sword", "Boat Oar", "C06", Oar, 162, true, 0.5f, new(7.8f, 0, 0.07f), Stand: OarStands, DrawnLike: HatPaddle, Retint: true),
+        new("boat_oar", "futo.weapon", "hammer", "Boat Oar", "C06", Oar, 162, true, 1, new(8f, 0, 0.45f), Stand: OarStands, DrawnLike: HatPaddle, Retint: true),
     ];
 
 
@@ -106,6 +133,18 @@ public static class WeaponSkins
                 var img = new Rgba(pic?.W ?? 4, pic?.H ?? 4);
                 if (pic is { } dec) dec.Rgba.CopyTo(img.Pixels, 0);
                 for (int i = 3; i < img.Pixels.Length; i += 4) img.Pixels[i] = 255;
+                // drawn with another picture: as dark (as red...) as its own, and shown with what the game draws it with
+                if (look.Retint && look.DrawnLike is { } like && pic is { } own && WeaponSwap.Find(prm, mat, like) is [var lk, ..]
+                    && MaterialSplit.MatDiffuseTxid(mat, lk.Meshes[0].Material) is { } lid && TexDecode.Decode(Bytes(".tex"), (int)lid) is { } got)
+                {
+                    var (u0, u1, v0, v1) = UvBox(points);
+                    var mine = Average(own.Rgba, own.W, own.H, u0, u1, v0, v1);
+                    var theirs = Average(got.Rgba, got.W, got.H, 0, 1, 0, 1);
+                    points = WeaponSkin.Tinted(points, mine / Vector3.Max(theirs, Vector3.One));
+                    img = new Rgba(got.W, got.H);
+                    got.Rgba.CopyTo(img.Pixels, 0);
+                    for (int i = 3; i < img.Pixels.Length; i += 4) img.Pixels[i] = 255;
+                }
                 if (look.Stand is { } stand) points = WeaponSkin.Turned(points, stand.Axis, stand.Grip);
                 points = WeaponSkin.Fit(points, look.Size, look.Move);
                 if (look.Fittings is { } metal) points = WeaponSkin.Coloured(points, points.Length / 40, metal);
@@ -114,6 +153,29 @@ public static class WeaponSkins
             if (best is not null) return best;
         }
         throw new InvalidDataException($"{look.Name} is not in this game's {look.Level}");
+    }
+
+    /// <summary>Where on its picture its points are (0..1).</summary>
+    static (float U0, float U1, float V0, float V1) UvBox(byte[] points)
+    {
+        float u0 = 1, u1 = 0, v0 = 1, v1 = 0;
+        for (int o = 0; o + 40 <= points.Length; o += 40)
+        {
+            float u = Math.Clamp(BitConverter.ToSingle(points, o + 20), 0, 1), v = Math.Clamp(BitConverter.ToSingle(points, o + 24), 0, 1);
+            (u0, u1, v0, v1) = (Math.Min(u0, u), Math.Max(u1, u), Math.Min(v0, v), Math.Max(v1, v));
+        }
+        return u1 > u0 && v1 > v0 ? (u0, u1, v0, v1) : (0, 1, 0, 1);
+    }
+
+    /// <summary>The colour of a part of a picture, on average (red, green, blue, 0..255).</summary>
+    static Vector3 Average(byte[] rgba, int w, int h, float u0, float u1, float v0, float v1)
+    {
+        int x0 = Math.Clamp((int)(u0 * w), 0, w - 1), x1 = Math.Clamp((int)MathF.Ceiling(u1 * w), x0 + 1, w);
+        int y0 = Math.Clamp((int)(v0 * h), 0, h - 1), y1 = Math.Clamp((int)MathF.Ceiling(v1 * h), y0 + 1, h);
+        var sum = Vector3.Zero;
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) { int o = (y * w + x) * 4; sum += new Vector3(rgba[o], rgba[o + 1], rgba[o + 2]); }
+        return sum / ((x1 - x0) * (y1 - y0));
     }
 
     /// <summary>What it is drawn with in the Inventory.</summary>

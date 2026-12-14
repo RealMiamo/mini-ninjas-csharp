@@ -35,6 +35,14 @@ public sealed record FileRow(string File, string Stamp);
 public sealed record NoteRow(string Key, string Value);
 
 /// <summary>
+/// What the Inventory asks of the logged-in account in multiplayer (accounts.db; see <c>Accounts.Owns</c>).
+/// </summary>
+/// <param name="Owns">Does it own this item (<see cref="SkinInventory.ItemOf"/>)?</param>
+/// <param name="Load">What it wears in multiplayer, part -> skin; null when nobody is logged in.</param>
+/// <param name="Keep">It wears this now.</param>
+public sealed record OnlineItems(Func<string, bool> Owns, Func<Dictionary<string, string>?> Load, Action<Dictionary<string, string>> Keep);
+
+/// <summary>
 /// The skins: the database of them, which one each ninja and weapon is wearing, and what that means
 /// for the mods that are switched on.
 /// </summary>
@@ -97,6 +105,9 @@ public sealed class SkinInventory
     /// <summary>The skins for one thing, the game's own look first.</summary>
     public List<SkinRow> For(string part)
     {
+        // ⚠ multiplayer: the game's own things only, locked until the account owns them (the author 2026-12-14: "all unlockiables are
+        // the default inventory items only ofc not showing external mods"); a preset needs its custom color
+        if (Multiplayer) return [Default(part), .. Owns(CustomItem(part)) ? Saved(part) : [], .. Items(part)];
         var worn = Worn(part).Id;
         // the same look twice is one skin: the one that is worn, else the one that says who made it
         var mine = _skins.Where(s => s.Part == part).GroupBy(s => s.Print.Length > 0 ? s.Print : s.Id)
@@ -115,6 +126,66 @@ public sealed class SkinInventory
 
     /// <summary>What other people in the game look like and carry.</summary>
     static readonly SkinRow[] Borrowed = [.. CharacterSkins.All.Select(c => c.Row), .. WeaponSkins.All.Select(w => w.Row), .. ColourSkins.All];
+
+    // ── multiplayer items ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The account that plays multiplayer: what it owns, and what it wears there (kept with the account, not here).
+    /// Null, or <see cref="OnlineItems.Load"/> giving null: nobody is logged in, and nothing is unlocked.
+    /// </summary>
+    public OnlineItems? Online { get; set; }
+
+    /// <summary>The unlockables of one thing: its custom color, then the game's own things it can borrow.</summary>
+    public List<SkinRow> Items(string part) =>
+        [.. Presets.Can(part) ? [ColourSkins.Row(Custom(part))] : Array.Empty<SkinRow>(), .. Borrowed.Where(r => r.Part == part)];
+
+    /// <summary>Every unlockable there is, ninja by ninja.</summary>
+    public List<SkinRow> Items() => [.. NinjaParts.Parts.SelectMany(p => Items(p.Key))];
+
+    /// <summary>What owning a skin means: its own id, or for a preset its part's custom color.</summary>
+    public static string ItemOf(SkinRow s) => s.Preset ? CustomItem(s.Part) : s.Id;
+
+    static string CustomItem(string part) => $"preset|{Presets.Custom}{part}|{part}";
+
+    bool Owns(string item) => Online?.Owns(item) ?? false;
+
+    /// <summary>Can it be worn on the side that is on? Everything in singleplayer; in multiplayer the game's look and what the account owns.</summary>
+    public bool Allowed(SkinRow s) => !Multiplayer || s.How == "game" || s.Borrowed && Owns(ItemOf(s));
+
+    /// <summary>Locked: multiplayer, and not owned.</summary>
+    public bool Locked(SkinRow s) => !Allowed(s);
+
+    /// <summary>The skin one thing wears in a multiplayer loadout (another player's, to look at).</summary>
+    public SkinRow WornIn(Dictionary<string, string> loadout, string part) =>
+        loadout.TryGetValue(part, out var id) && Get(id) is { } s && s.Part == part ? s : Default(part);
+
+    /// <summary>
+    /// Multiplayer: wear what the logged-in account last wore there, of what it still owns (after a login, a logout, an item
+    /// taken away). True when anything changed.
+    /// </summary>
+    public bool Refit()
+    {
+        if (!Multiplayer) return false;     // (singleplayer: not even the lock, which a Scan may be holding)
+        lock (_gate)
+        {
+            if (!Multiplayer) return false;
+            var want = (Online?.Load() ?? []).Where(w => Get(w.Value) is { } s && s.Part == w.Key && s.How != "game" && Allowed(s)).ToDictionary(w => w.Key, w => w.Value);
+            var now = _worn.All().ToDictionary(w => w.Part, w => w.Skin);
+            if (now.Count == want.Count && !now.Except(want).Any()) return false;
+            _db.Together(() =>
+            {
+                foreach (var w in now.Keys) if (!want.ContainsKey(w)) _worn.Remove(w);
+                foreach (var (part, skin) in want) _worn.Put(new(part, skin));
+            });
+            return true;
+        }
+    }
+
+    /// <summary>Multiplayer: what is worn now is the account's (the one place it is kept).</summary>
+    void KeepLoadout()
+    {
+        if (Multiplayer) Online?.Keep(_worn.All().ToDictionary(w => w.Part, w => w.Skin));
+    }
 
     /// <summary>Read the ninjas out of the game (the slow part; off the window's thread).</summary>
     public void LoadModels(string gamePath, Action<string>? say = null)
@@ -220,6 +291,7 @@ public sealed class SkinInventory
         lock (_gate)
         {
             if (Get(id) is not { } skin) return;
+            if (!Allowed(skin)) throw new InvalidOperationException(Online?.Load() is null ? "log in to wear it in multiplayer." : "it's locked in multiplayer.");
             Notice();
             var on = _enabled();
             _db.Together(() =>
@@ -240,6 +312,7 @@ public sealed class SkinInventory
             if (skin.File.Length > 0 && !on.Any(x => Same(x, skin.File))) on.Add(skin.File);
             _setEnabled(on);
             Remember(on);
+            KeepLoadout();
         }
     }
 
@@ -256,7 +329,8 @@ public sealed class SkinInventory
             if (on.SequenceEqual(before, StringComparer.OrdinalIgnoreCase)) return;
             // not looked through yet (its skins are not known): come back to it once Scan has been
             bool Known(string fn) => _files.Get(fn) is { } f && !f.Stamp.EndsWith('?');
-            _db.Together(() =>
+            // ⚠ multiplayer wears no mod skins: a tick there is for what else the mod has
+            if (!Multiplayer) _db.Together(() =>
             {
                 foreach (var fn in before.Where(b => !on.Any(o => Same(o, b))))
                     foreach (var s in _skins.Where(s => Same(s.File, fn)))
@@ -308,6 +382,7 @@ public sealed class SkinInventory
         {
             var on = _enabled();
             if (!on.Any(o => Same(o, file))) return;
+            if (!Multiplayer)
             foreach (var s in _skins.Where(s => Same(s.File, file)))
             {
                 var fight = on.Select(o => _skins.First(x => x.Part == s.Part && Same(x.File, o))).OfType<SkinRow>().ToList();
@@ -345,10 +420,12 @@ public sealed class SkinInventory
         lock (_gate)
         {
             Scan();
+            Refit();
             var outp = new List<string>();
             foreach (var path in modPaths)
             {
                 var fn = Path.GetFileName(path);
+                if (Multiplayer && _skins.Where(s => Same(s.File, fn) && s.How == "texmod").Count > 0 && OnlySkins(fn)) continue;
                 var mine = _skins.Where(s => Same(s.File, fn) && s.How != "texmod");
                 if (mine.Count == 0 || !File.Exists(path)) { outp.Add(path); continue; }
                 try
@@ -362,7 +439,11 @@ public sealed class SkinInventory
                 catch { outp.Add(path); }          // whole, rather than not at all
             }
             foreach (var c in CharacterSkins.All.Where(c => Worn(c.Part).Id == c.Id)) outp.Add(CharacterSkins.ModFile(_appDir, c));
-            foreach (var w in WeaponSkins.All.Where(w => Worn(w.Part).Id == w.Id)) outp.Add(WeaponSkins.ModFile(_appDir, w));
+            foreach (var w in WeaponSkins.All.Where(w => Worn(w.Part).Id == w.Id))
+                // one in each hand (Tora, Shun) makes their picture: it brings the one they are worn in (painted), when it is not their own
+                outp.Add(ClawSwap.For(w.Weapon) is { } hands
+                    ? ClawSkins.ModFile(_appDir, w, Worn($"{hands.Part}.body") is { How: not "game" } body ? LookOf(body).Tex.GetValueOrDefault(hands.Who) : null)
+                    : WeaponSkins.ModFile(_appDir, w));
             foreach (var k in Presets.Kinds) if (Worn(k.Part) is { How: "coloured" } s) outp.Add(ColourSkins.ModFile(_appDir, Game, s));
             ColourSkins.Tidy(_appDir, outp);
             return outp;
@@ -468,7 +549,10 @@ public sealed class SkinInventory
     /// Change over to the other set: what is worn now is put away for next time, and the mods that go with the
     /// other set are the ones switched on. Mods that are more than skins are left as they are.
     /// </summary>
-    /// <remarks>The first time, the multiplayer set starts out the same as the singleplayer one.</remarks>
+    /// <remarks>
+    /// ⚠ The multiplayer set is the logged-in ACCOUNT's (<see cref="Online"/>), of what it owns: it starts out empty, the
+    /// game's own look (the author 2026-12-14). The singleplayer one is kept here.
+    /// </remarks>
     public void Use(bool multiplayer)
     {
         lock (_gate)
@@ -476,18 +560,18 @@ public sealed class SkinInventory
             if (multiplayer == Multiplayer) return;
             Notice();
             var away = _worn.All().ToList();
-            var next = _notes.Get(Side(multiplayer))?.Value;
+            var next = multiplayer ? null : _notes.Get(Side(false))?.Value;
+            if (!multiplayer) KeepLoadout();
             _db.Together(() =>
             {
-                _notes.Put(new(Side(!multiplayer), string.Join('\n', away.Select(w => w.Part + "\t" + w.Skin))));
+                if (multiplayer) _notes.Put(new(Side(false), string.Join('\n', away.Select(w => w.Part + "\t" + w.Skin))));
                 _notes.Put(new("side", multiplayer ? "multiplayer" : "singleplayer"));
-                if (next is null) return;
                 foreach (var w in away) _worn.Remove(w.Part);
-                foreach (var line in next.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                foreach (var line in (next ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries))
                     if (line.Split('\t') is [var part, var skin] && Get(skin) is { } s && s.Part == part) _worn.Put(new(part, skin));
                 foreach (var n in _notes.Where(n => n.Key.StartsWith("under|", StringComparison.Ordinal))) _notes.Remove(n.Key);
             });
-            if (next is null) return;
+            if (multiplayer) Refit();
             var on = _enabled();
             var needed = _worn.All().Select(w => _skins.Get(w.Skin)?.File).OfType<string>().Where(f => f.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             foreach (var fn in on.ToList()) if (!needed.Any(n => Same(n, fn)) && OnlySkins(fn)) on.RemoveAll(x => Same(x, fn));
@@ -547,6 +631,7 @@ public sealed class SkinInventory
             {
                 foreach (var w in _worn.Where(w => w.Skin == skinId)) _worn.Remove(w.Part);
                 _presets.Remove(PresetOf(skinId));
+                KeepLoadout();
             });
     }
 
@@ -637,9 +722,11 @@ public sealed class SkinInventory
     /// Null until the ninjas have been read.
     /// </summary>
     /// <param name="wear">Skins to try on instead of what is worn (the preview), by part.</param>
-    public Scene? Show(string partKey, SkinRow skin)
+    /// <param name="wornBy">Whose the rest is (another player's loadout); null: what is worn here.</param>
+    public Scene? Show(string partKey, SkinRow skin, Func<string, SkinRow>? wornBy = null)
     {
         if (Models is null || NinjaParts.Part(partKey) is not { } part) return null;
+        SkinRow Worn(string p) => wornBy?.Invoke(p) ?? this.Worn(p);
         var ninja = NinjaParts.NinjaOf(partKey);
         SkinRow Of(NinjaPart p) => p.Key == partKey ? skin : Worn(p.Key);
         if (part.Kind == "weapon")
@@ -648,7 +735,7 @@ public sealed class SkinInventory
             var from = part.Slots.Length == 0 ? ninja.Parts[0] : part;
             var look = LookOf(from == part ? skin : Worn(from.Key));
             var like = part.Model.Select(i => Models.Get(i, null)).OfType<DrawMesh>().ToList();
-            if (part.Slots.Length == 0)
+            if (part.Slots.Length == 0 && skin.How != "held")
                 return new Scene(NinjaModels.Closer([.. part.Model.Select(i => Models.Get(i, look.Tex.GetValueOrDefault(Models.SlotOf(i)))).OfType<DrawMesh>()]), Upright: true, new View(0.25f, 0.12f, 0, 0.86f, false));
             var mine = Dress(part, skin);
             return new Scene(NinjaModels.LayOut(mine, skin.How == "held" ? mine : like), Upright: false, new View(0.3f, 0.2f, 0.7f, 0.94f, false));

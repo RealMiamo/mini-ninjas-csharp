@@ -101,6 +101,33 @@ internal static unsafe class Detour
         return true;
     }
 
+    /// <summary>
+    /// Like <see cref="Install"/>, but when the function is hooked already the new detour goes IN FRONT of the one
+    /// there: what it gets back to call is that detour (which calls the original in its turn).
+    /// </summary>
+    /// <remarks>
+    /// ⚠ INSTALL ALONE WOULD LEAVE THE SECOND ONE OUT. It hands back the trampoline of a function hooked already and
+    /// redirects nothing, so a second hook on DrawIndexedPrimitive (the shading sliders and the live Inventory both
+    /// want it) would simply never be called. ⚠ The jump is rewritten in place: call this from the thread that
+    /// calls the function (the device's), never while another thread may be running through it.
+    /// </remarks>
+    public static IntPtr Chain(IntPtr target, IntPtr detour)
+    {
+        if (target == IntPtr.Zero || detour == IntPtr.Zero) return IntPtr.Zero;
+        Entry? e = null;
+        foreach (var x in _installed) if (x.Target == target) e = x;
+        if (e is null) return Install(target, detour);
+        var p = (byte*)target;
+        if (p[0] != 0xE9) return IntPtr.Zero;
+        var before = (IntPtr)((nint)target + 5 + *(int*)(p + 1));
+        if (before == detour) return IntPtr.Zero;
+        if (!VirtualProtect(target, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out var old)) return IntPtr.Zero;
+        *(int*)(p + 1) = (int)((nint)detour - ((nint)target + 5));
+        VirtualProtect(target, (UIntPtr)5, old, out _);
+        FlushInstructionCache(GetCurrentProcess(), target, (UIntPtr)5);
+        return before;
+    }
+
     /// <summary>Put a function back the way it was.</summary>
     public static bool Remove(IntPtr target)
     {

@@ -23,7 +23,7 @@ public sealed class Api
 {
     // Continues the Python launcher's series (it shipped 2.1), rather than restarting at 3.0:
     // the updater compares versions numerically, and users see one continuous history.
-    public const string CurrentVersion = "2.5";
+    public const string CurrentVersion = "2.6";
 
     /// <summary>
     /// The window this backend is behind — the Edge interface or the native one.
@@ -111,7 +111,8 @@ public sealed class Api
 
     // ── the skins and the account ───────────────────────────────────────────────────────────
     Skins.SkinInventory? _skins;
-    Accounts? _accounts;
+    IAccounts? _accounts;
+    AccountsEnv? _env;
 
     /// <summary>The Inventory: the skins there are and which are worn (skins.db).</summary>
     public Skins.SkinInventory Wardrobe => _skins ??= new Skins.SkinInventory(AppDir, ModsDir, EnabledModNames,
@@ -125,10 +126,50 @@ public sealed class Api
         {
             if (_gbLinks.Count == 0) _gbLinks = LoadGbLinks();
             return _gbLinks.GetValueOrDefault(fn) is { } l ? (l.name, l.author) : null;
-        });
+        })
+    {
+        // multiplayer: what the logged-in account owns and wears (Accounts, Items.cs)
+        Online = new(item => Accounts.Me is { } a && Accounts.Owns(a.Key, item),
+                     () => Accounts.Me is { } a ? Accounts.LoadoutOf(a.Key) : null,
+                     worn => Accounts.KeepLoadout(worn)),
+    };
 
-    /// <summary>Logging in (a name and a password, kept on this PC).</summary>
-    public Accounts Accounts => _accounts ??= new Accounts();
+    /// <summary>The Inventory has been opened (or used) since the launcher started.</summary>
+    public bool WardrobeOpen => _skins is not null;
+
+    /// <summary>Which accounts are in use: a developer's pick in Settings, Live for players once it exists (<see cref="Environments"/>).</summary>
+    public AccountsEnv AccountsEnv => _env ??= Environments.Current(LoadConfig());
+
+    /// <summary>Logging in, profiles, friends, items: the accounts of <see cref="AccountsEnv"/>.</summary>
+    public IAccounts Accounts
+    {
+        get
+        {
+            if (_accounts is { } a) return a;
+            a = _accounts = Environments.Open(AccountsEnv);
+            a.Changed += OnAccountsChanged;
+            return a;
+        }
+    }
+
+    /// <summary>
+    /// The accounts changed without this launcher doing it (the online check-in: a new profile, a picture arrived, the
+    /// server logged it out). ⚠ Raised on a background thread.
+    /// </summary>
+    public event Action? AccountsChanged;
+    void OnAccountsChanged() => AccountsChanged?.Invoke();
+
+    /// <summary>Another environment was picked (and saved): its accounts are the ones used from now on.</summary>
+    public void ReopenAccounts()
+    {
+        if (_accounts is { } old)
+        {
+            old.Changed -= OnAccountsChanged;
+            (old as IDisposable)?.Dispose();
+        }
+        _env = null;
+        _accounts = null;
+    }
 
     /// <summary>The mods that are switched on, in order.</summary>
     public static List<string> EnabledModNames() =>
@@ -305,11 +346,13 @@ public sealed class Api
         if (!Directory.Exists(ModsDir)) return list;
         // read once for the whole listing, not per mod
         _gbLinks = LoadGbLinks();
+        var codeAllowed = CodeMods.Allowed(AppDir);
         foreach (var p in ModFiles())
         {
             string fn = Path.GetFileName(p), name = Path.GetFileNameWithoutExtension(p);
             string desc = "", author = "", version = "", studio = "", madeWith = "", minL = "";
-            bool hasConsole = false;
+            bool hasConsole = false, hasCode = false;
+            string codeNeeds = "";
             int levels = 0;
             string[] outdated = [];
             // ⚠ A .tpf IS NOT A ZIP. It is XOR-obfuscated, so reading it as a mod package fails and
@@ -355,6 +398,8 @@ public sealed class Api
                         author   = man.author ?? "";
                         version  = man.version ?? "";
                         hasConsole = !string.IsNullOrEmpty(man.changes?.console_script);
+                        hasCode = CodeMods.HasCode(man);
+                        codeNeeds = man.code?.needs ?? "";
                         levels   = man.changes?.levels?.Count ?? 0;
                         // a level baked on an older template/builder than this launcher's: rebake it in Mod Studio
                         outdated = [.. (man.changes?.levels ?? []).Select(MiniNinjas.Studio.IO.LevelMod.Outdated).OfType<string>()];
@@ -371,6 +416,8 @@ public sealed class Api
             {
                 path = p, filename = fn, id = fn, name, desc, author, version,
                 category = "", levels, levels_outdated = outdated, has_console = hasConsole, console_enabled = false,
+                // a mod that runs a program or DLL of its own (CodeMods): the row says so, and turning it on asks
+                has_code = hasCode, code_allowed = hasCode && codeAllowed.Contains(fn), code_needs = codeNeeds,
                 has_bake = false, studio_version = studio, made_with_launcher = madeWith,
                 // ⚠ THE PAGE KEYS THE "Texmod" BADGE OFF `format`, not off the category or the
                 // extension: `m.format === 'texmod-tpf'`. Nothing emitted this field at all, which
@@ -764,54 +811,13 @@ public sealed class Api
                 return Fail($"Mini Ninjas is already running ({running.Count} window(s)) and is holding " +
                             "the level files open. Close the game, then press Launch again.");
 
-            Say("Reading the game's levels…");
-            var inv = ArchiveInventory.Scan(gamePath!);
-            var cache = new CompileCache(CacheDir, new ModCompiler());
-            // levels shipped as Mod Studio source are built here, from this game (LevelBaker.cs)
-            ModCompiler.LevelBaker ??= new StudioLevelBaker(Path.Combine(AppDir, "cache", "level template"));
-            // and a ninja who is dressed as somebody else in the game (Inventory)
-            ModCompiler.CharacterSkins ??= (who, look, game) => Skins.CharacterSkins.Get(AppDir, game, who, look);
-            ModCompiler.WeaponSkins ??= (weapon, look, game) => Skins.WeaponSkins.Get(AppDir, game, weapon, look);
+            // what the Inventory changed while the last game ran (LiveLooks) is in the level files from now on
+            LiveLooks.Clear(ModdedGame, LaunchLog);
+            _delivered = null;
+            try { File.Delete(LaunchedPath); } catch { }
 
-            var compiled = new List<ModOverrides>();
-            var used = new List<string>();
-            int liveTextureMods = 0;
-            // each mod cut down to the skins of it that are worn (the Inventory)
-            List<string> toBuild = [.. modPaths ?? []];
-            try { Wardrobe.Game = gamePath!; toBuild = await Task.Run(() => Wardrobe.ForLaunch(toBuild)); }
-            catch (Exception e) { Say("note: the skins could not be looked up (" + e.Message + "); using the mods whole."); }
-            foreach (var mp in toBuild)
-            {
-                if (!File.Exists(mp)) continue;
-
-                // ⚠ A TEXMOD PACK NEVER GOES THROUGH THE INSTALL PIPELINE. It patches no game
-                // file at all — it is injected live into the running game by the overlay — and a
-                // bare .tpf is XOR-obfuscated rather than a zip, so ModPackage.Open THROWS on it
-                // and took the whole launch down with it. That is why enabling one .tpf alongside
-                // a zip appeared to work (that zip really is a zip) and adding a second broke
-                // launching entirely. The enabled set reaches the overlay through
-                // overlay_tpf.txt instead; see WriteTpfList.
-                if (IsTpf(mp)) { liveTextureMods++; continue; }
-
-                using var pkg = ModPackage.Open(mp);
-                Say($"Preparing {pkg.Id}…");
-                compiled.Add(await Task.Run(() => cache.Get(pkg, inv, s => Say(s.Trim()))));
-                used.Add(cache.KeyOf(pkg, inv));
-            }
-            try
-            {
-                // what is kept to make the next launch quick, less what no launch will ever want again
-                var (n, bytes) = await Task.Run(() => cache.Tidy(used, [.. Wardrobe.Tidy(), .. ModFiles().Select(Path.GetFileNameWithoutExtension).OfType<string>()], inv));
-                if (n > 0) Say($"Cleared out {n} old file(s) the launcher had no more use for ({bytes / 1048576.0:n0} MB).");
-            }
-            catch (Exception e) { LaunchLog("the old files could not be cleared out: " + e.Message); }
-            if (liveTextureMods > 0)
-                Say($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
-
-            Say("Working out what changed…");
-            var composed = Composer.Compose(compiled);
-            foreach (var c in composed.Conflicts)
-                Say($"note: {c.WinnerMod} overrides {c.LosesMod} on {c.Key}");
+            var prep = await Prepare(gamePath!, modPaths, atLaunch: true);
+            var (composed, liveTextureMods) = (prep.Composed, prep.LiveTextureMods);
 
             // ⚠ the game copy is mirrored from the install, as before, so the player's own
             // installation is never modded in place
@@ -835,6 +841,7 @@ public sealed class Api
             var plan = await Task.Run(() => deliverer.Apply(composed, state, s => Say(s)));
             state.Save(StatePath);
             Say(plan.Touches == 0 ? "Already up to date." : $"Updated {plan.Touches} file(s).");
+            await Task.Run(() => LiveStart(gamePath!, prep));
 
             // ⚠ ninja.exe GOES IN AS IT SHIPPED: a byte an older launcher changed breaks its signature,
             // and Smart App Control then refuses to start it (see Fixes). Only OUR copy is put back.
@@ -860,6 +867,14 @@ public sealed class Api
                 Switch("enable_servers_menu"));
             if (menuNote.Length > 0) Say(menuNote);
 
+            // mods with code of their own (CodeMods): unpacked now, started with the game -- only those the
+            // player said yes to
+            var allowedCode = CodeMods.Allowed(AppDir);
+            var withCode = await Task.Run(() => CodeMods.Unpack(AppDir, (modPaths ?? []).Where(File.Exists), LaunchLog));
+            _codeProblems = [.. withCode.Where(m => !allowedCode.Contains(m.File)).Select(m =>
+                $"{m.Name}: its code did not run, because it was never allowed. Turn the mod off and on again in Mods to allow it.")];
+            _code = [.. withCode.Where(m => allowedCode.Contains(m.File))];
+
             Say("Starting the game…");
             // (off the UI thread: the event-log read below can take a moment)
             var problem = await Task.Run(StartGame);
@@ -874,6 +889,184 @@ public sealed class Api
             EndLaunch();
             return Fail(why);
         }
+    }
+
+    /// <summary>
+    /// Every enabled mod compiled (from the cache when it can be), cut down to what the Inventory wears, and put
+    /// together: what the game should find. Launch and the live update (<see cref="LiveUpdate"/>) both start here.
+    /// </summary>
+    sealed record Prepared(Composed Composed, int LiveTextureMods, ArchiveInventory Inv, List<(string Key, string Id)> Used);
+
+    async Task<Prepared> Prepare(string gamePath, string[]? modPaths, bool atLaunch)
+    {
+        Say(atLaunch ? "Reading the game's levels…" : "Changing it in the game…");
+        var inv = ArchiveInventory.Scan(gamePath);
+        var cache = new CompileCache(CacheDir, new ModCompiler());
+        // levels shipped as Mod Studio source are built here, from this game (LevelBaker.cs)
+        ModCompiler.LevelBaker ??= new StudioLevelBaker(Path.Combine(AppDir, "cache", "level template"));
+        // and a ninja who is dressed as somebody else in the game (Inventory)
+        ModCompiler.CharacterSkins ??= (who, look, game) => Skins.CharacterSkins.Get(AppDir, game, who, look);
+        ModCompiler.WeaponSkins ??= (weapon, look, game) => Skins.WeaponSkins.Get(AppDir, game, weapon, look);
+        ModCompiler.ClawSkins ??= (weapon, look, game) => Skins.ClawSkins.Get(AppDir, game, weapon, look);
+
+        var compiled = new List<ModOverrides>();
+        var used = new List<string>();
+        var usedIds = new List<(string, string)>();
+        int liveTextureMods = 0;
+        // each mod cut down to the skins of it that are worn (the Inventory)
+        List<string> toBuild = [.. modPaths ?? []];
+        try { Wardrobe.Game = gamePath!; toBuild = await Task.Run(() => Wardrobe.ForLaunch(toBuild)); }
+        catch (Exception e) { Say("note: the skins could not be looked up (" + e.Message + "); using the mods whole."); }
+        foreach (var mp in toBuild)
+        {
+            if (!File.Exists(mp)) continue;
+
+            // ⚠ A TEXMOD PACK NEVER GOES THROUGH THE INSTALL PIPELINE. It patches no game
+            // file at all — it is injected live into the running game by the overlay — and a
+            // bare .tpf is XOR-obfuscated rather than a zip, so ModPackage.Open THROWS on it
+            // and took the whole launch down with it. That is why enabling one .tpf alongside
+            // a zip appeared to work (that zip really is a zip) and adding a second broke
+            // launching entirely. The enabled set reaches the overlay through
+            // overlay_tpf.txt instead; see WriteTpfList.
+            if (IsTpf(mp)) { liveTextureMods++; continue; }
+
+            using var pkg = ModPackage.Open(mp);
+            Say($"Preparing {pkg.Id}…");
+            // (kept in memory too: an Inventory change in a running game reads the same mods again, and should be quick)
+            var key = cache.KeyOf(pkg, inv);
+            if (!_compiled.TryGetValue(key, out var ovr))
+                _compiled[key] = ovr = await Task.Run(() => cache.Get(pkg, inv, s => Say(s.Trim())));
+            compiled.Add(ovr);
+            used.Add(key);
+            usedIds.Add((key, pkg.Id));
+        }
+        if (atLaunch) try
+        {
+            // what is kept to make the next launch quick, less what no launch will ever want again
+            var (n, bytes) = await Task.Run(() => cache.Tidy(used, [.. Wardrobe.Tidy(), .. ModFiles().Select(Path.GetFileNameWithoutExtension).OfType<string>()], inv));
+            if (n > 0) Say($"Cleared out {n} old file(s) the launcher had no more use for ({bytes / 1048576.0:n0} MB).");
+        }
+        catch (Exception e) { LaunchLog("the old files could not be cleared out: " + e.Message); }
+        if (atLaunch && liveTextureMods > 0)
+            Say($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
+
+        Say("Working out what changed…");
+        var composed = Composer.Compose(compiled);
+        if (atLaunch)
+            foreach (var c in composed.Conflicts)
+                Say($"note: {c.WinnerMod} overrides {c.LosesMod} on {c.Key}");
+        return new Prepared(composed, liveTextureMods, inv, usedIds);
+    }
+
+    // ── the Inventory changed while the game runs ────────────────────────────────────────────
+    // ⚠ NOTHING IS RELOADED AND NO FILE OF THE GAME CHANGES (the author 2026-12-13: "i dont want it too reload at all i just
+    // want it too change the model live"). The overlay draws the new pieces where the game draws the old ones and paints
+    // the new pictures into the ones it has (LiveLooks -> overlay_looks.bin -> overlay Tpf/LiveDraw).
+    readonly object _liveLock = new();
+    (string Game, string[] Mods)? _liveNext;
+    bool _liveBusy;
+    int _liveGen;
+    /// <summary>What the last Launch put in the level files, kept for the changes made while that game runs.</summary>
+    Composed? _delivered;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ModOverrides> _compiled = new();
+
+    /// <summary>What the last Launch put in the level files: the compiled mods, in order (their keys in the cache).</summary>
+    // (by the mark the Launch put on the models: a list from before that is of another game)
+    static string LaunchedPath => Path.Combine(AppDir, "cache", "live", $"launched.m{LiveLooks.MarkVersion}.txt");
+
+    /// <summary>The pictures the Inventory can change: the overlay holds on to these from the moment the game loads them.</summary>
+    static IEnumerable<string> LivePictures => ModCompiler.SlotTex.Values.Distinct();
+
+    /// <summary>At Launch: remember what goes into the game, and tell the overlay which pictures to hold on to.</summary>
+    void LiveStart(string gamePath, Prepared prep)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(LaunchedPath)!);
+            File.WriteAllLines(LaunchedPath, prep.Used.Select(u => u.Key + "|" + u.Id), new UTF8Encoding(false));
+            var sw = Stopwatch.StartNew();
+            var data = LiveLooks.Build(gamePath, prep.Inv.Archives, prep.Composed, prep.Composed, LivePictures,
+                                       Path.Combine(AppDir, "cache"), out _, LaunchLog);
+            data.Gen = _liveGen = 1;
+            LiveLooks.Write(ModdedGame, data);
+            _delivered = prep.Composed;
+            LaunchLog($"live: {data.Watch.Count} picture(s) to hold on to ({sw.ElapsedMilliseconds} ms)");
+            // and, while the game starts, what makes the first change quick (where every level's pieces are)
+            _ = Task.Run(() =>
+            {
+                try { LiveLooks.Warm(gamePath, prep.Inv.Archives, prep.Composed, Path.Combine(AppDir, "cache"), LaunchLog); }
+                catch (Exception e) { LaunchLog("live: reading ahead failed: " + e.Message); }
+            });
+        }
+        catch (Exception e) { LaunchLog("live: the Inventory will not change in the running game: " + e.Message); }
+    }
+
+    /// <summary>
+    /// The Inventory changed: when the game is running (from our copy), it changes there too (<see cref="LiveLooks"/>).
+    /// Changes made while one is being worked out are done together afterwards. <paramref name="said"/> gets the
+    /// outcome, or nothing when the game is not running (Launch does it then).
+    /// </summary>
+    public void LiveUpdate(string gamePath, string[] modPaths, Action<string> said)
+    {
+        lock (_liveLock) { _liveNext = (gamePath, modPaths); if (_liveBusy) return; _liveBusy = true; }
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                (string Game, string[] Mods) job;
+                lock (_liveLock)
+                {
+                    if (_liveNext is not { } next) { _liveBusy = false; return; }
+                    job = next; _liveNext = null;
+                }
+                try { if (await LiveOnce(job.Game, job.Mods) is { } text) said(text); }
+                catch (Exception e) { LaunchLog("live: " + e); said("It could not be changed in the game: " + Explain(e)); }
+            }
+        });
+    }
+
+    async Task<string?> LiveOnce(string gamePath, string[] modPaths)
+    {
+        if (!IsGame(gamePath) || !GameRunning()) return null;
+        LaunchLog("--- live: the Inventory changed while the game runs ---");
+        const string NextLaunch = "It changes in the game at the next Launch.";
+        if (!File.Exists(LaunchedPath) || !File.Exists(Path.Combine(ModdedGame, LiveLooksFile.Name)))
+        { LaunchLog("live: this game was not started by this launcher's Launch"); return NextLaunch; }
+
+        var sw = Stopwatch.StartNew();
+        // what the game has: the mods as the Launch compiled them (kept since; read back when the launcher was restarted)
+        var delivered = _delivered;
+        if (delivered is null)
+        {
+            var cache = new CompileCache(CacheDir, new ModCompiler());
+            var had = new List<ModOverrides>();
+            foreach (var line in File.ReadAllLines(LaunchedPath))
+            {
+                var bar = line.LastIndexOf('|');
+                if (bar <= 0) continue;
+                if (cache.Kept(line[..bar], line[(bar + 1)..]) is not { } o)
+                { LaunchLog($"live: what the Launch had of {line[(bar + 1)..]} is not kept any more"); return NextLaunch; }
+                had.Add(o);
+            }
+            _delivered = delivered = Composer.Compose(had);
+        }
+        var prep = await Prepare(gamePath, modPaths, atLaunch: false);
+        long prepared = sw.ElapsedMilliseconds;
+        int later = 0;
+        var data = await Task.Run(() => LiveLooks.Build(gamePath, prep.Inv.Archives, delivered, prep.Composed, LivePictures,
+                                                        Path.Combine(AppDir, "cache"), out later, LaunchLog));
+        data.Gen = ++_liveGen;
+        LiveLooks.Write(ModdedGame, data);
+        LaunchLog($"live #{data.Gen}: {data.Meshes.Count} model piece(s), {data.Pictures.Count} picture(s), {later} for the next Launch ({prepared} ms to read the mods, {sw.ElapsedMilliseconds - prepared} ms to work it out)");
+        return later == 0 ? "It is in the game." : "It is in the game -- some of it only after the next Launch.";
+    }
+
+    /// <summary>Is the game running from our copy (so that an Inventory change can go into it live)?</summary>
+    public static bool GameRunning()
+    {
+        var all = RunningFromModdedGame();
+        foreach (var p in all) p.Dispose();
+        return all.Count > 0;
     }
 
     /// <summary>
@@ -1255,6 +1448,29 @@ public sealed class Api
 
     const string WhatToDo = "\n\nPress Copy and send this text as a report, so it can be fixed in the launcher.";
 
+    /// <summary>This launch's mods with code the player allowed, and what went wrong with any of them.</summary>
+    List<CodeMods.Unpacked> _code = [];
+    List<string> _codeProblems = [];
+
+    // ── mods with code: the player's yes, and Python (Fixes) ────────────────────────────────
+    public object allow_code(string? filename, bool allow)
+    {
+        if (string.IsNullOrWhiteSpace(filename)) return Fail("no mod");
+        try { CodeMods.SetAllowed(AppDir, Path.GetFileName(filename), allow); return new { ok = true }; }
+        catch (Exception e) { return Fail(e.Message); }
+    }
+
+    public object python_status() => Python.Find() is { } f
+        ? new { ok = true, installed = true, version = f.Version.ToString(), exe = f.Exe }
+        : new { ok = true, installed = false, version = "", exe = "" };
+
+    /// <summary>The Fixes page's Install Python: minutes, so it is awaited off the window's thread.</summary>
+    public async Task<object> install_python()
+    {
+        var why = await Task.Run(() => Python.Install(AppDir, Say));
+        return why is null ? python_status() : Fail(why);
+    }
+
     /// <summary>Start the game. Null when it is on its way, else what to tell the player.</summary>
     /// <remarks>
     /// ⚠ THE ACHIEVEMENT SETTING MUST NOT DECIDE WHETHER THE OVERLAY GOES IN: popups off only means
@@ -1288,11 +1504,24 @@ public sealed class Api
                         : GameStart.PlaceProxy(proxy, ModdedGame, LaunchLog);
         if (without is not null) LaunchLog("starting without the in-game console: " + without);
 
+        // the game's connection for mods with code (overlay Console/ModApi.cs, docs/code_mods.md)
+        int apiPort = 0; string apiToken = "";
+        var env = new Dictionary<string, string>();
+        try
+        {
+            apiPort = CodeMods.FreePort();
+            apiToken = CodeMods.NewToken();
+            env["MN_API_PORT"] = apiPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            env["MN_API_TOKEN"] = apiToken;
+            if (CodeMods.DllList(_code, _codeProblems.Add) is { Length: > 0 } dlls) env["MN_MOD_DLLS"] = dlls;
+        }
+        catch (Exception e) { apiPort = 0; LaunchLog("no connection for mods this time: " + e.Message); }
+
         System.Diagnostics.Process? game;
         try
         {
             game = GameStart.Start(exe, without is null ? dll : null,
-                OverlayArgs());
+                OverlayArgs(), env);
         }
         catch (Exception e)
         {
@@ -1310,6 +1539,19 @@ public sealed class Api
         }
         if (game is null) { EndLaunch(); return "Windows did not start the game." + WhatToDo; }
         LaunchLog($"game started, process {game.Id}, {(without is null ? "with" : "WITHOUT")} the in-game console");
+        if (_code.Count > 0)
+        {
+            if (without is null && apiPort > 0)
+                CodeMods.EndWithGame(game.Id,
+                    CodeMods.Start(_code, AppDir, ModdedGame, game.Id, apiPort, apiToken, LaunchLog, _codeProblems.Add), LaunchLog);
+            else
+                _codeProblems.Add("Mods with code of their own need the in-game console, which is not in the game this time.");
+        }
+        if (_codeProblems.Count > 0)
+        {
+            foreach (var cp in _codeProblems) LaunchLog(cp);
+            Host?.Problem("A mod's code did not run", string.Join("\n\n", _codeProblems));
+        }
         if (without is not null)
             Host?.Problem("The game started without the console",
                 $"The in-game console, menus and multiplayer are not in this time, and the window may take ~40 seconds to appear.\n\nWhy: {without}."

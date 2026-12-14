@@ -253,6 +253,20 @@ public sealed class OwnItems
     }
 
     // ── Shun's bow ──────────────────────────────────────────────────────────────────────────
+    /// <summary>
+    /// Is Shun's bow a model nobody else carries in this level, so it can be changed as it is? Null: he has no bow in it
+    /// (or the level's files cannot say).
+    /// </summary>
+    public static bool? BowHisAlone(Func<string, byte[]?> file)
+    {
+        if (file(".gms") is not { } gmsFile || file(".buf") is not { } buf || file(".prm") is not { } prm) return null;
+        var things = Thing.All(Inflate(gmsFile).Body, buf);
+        var p = new Meshes(prm);
+        var his = things.Where(t => (t.Name == Bow || t.Parent == Bow) && p.IsGroup(t.Model)).Select(t => t.Model).Distinct().ToList();
+        if (his.Count == 0) return null;
+        return !his.Any(model => things.Any(t => t.Model == model && t.Name != Bow && t.Parent != Bow));
+    }
+
     /// <summary>A copy of the model that Shun's bow and the samurai's bows all are, for Shun's alone.</summary>
     void ShareOut(List<Thing> things, byte[] gms, int slack, Meshes p, Func<string, byte[]?> file)
     {

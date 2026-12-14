@@ -87,7 +87,8 @@ internal static unsafe class ShaderConstants
                 (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)&SetVsDetour);
             _origSetPs = Detour.Install(vt[VT_SET_PS],
                 (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)&SetPsDetour);
-            _origDip = Detour.Install(vt[VT_DIP],
+            // (in front of the live Inventory's, when that is there: Detour.Chain)
+            _origDip = Detour.Chain(vt[VT_DIP],
                 (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, uint, int, uint, uint, uint, uint, int>)&DipDetour);
 
             Installed = _origDip != IntPtr.Zero;

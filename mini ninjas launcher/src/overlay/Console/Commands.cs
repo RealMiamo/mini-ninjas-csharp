@@ -13,7 +13,8 @@ namespace MiniNinjas.Overlay.Console;
 /// </remarks>
 internal static unsafe class Commands
 {
-    sealed record Cmd(string Name, string Help, Action<string[]> Run);
+    /// <param name="Owner">The mod connection that added it (ModApi); null for the console's own.</param>
+    sealed record Cmd(string Name, string Help, Action<string[]> Run, object? Owner = null);
 
     /// <summary>Scene index for each chapter start. No C05; sub-areas and bosses omitted.</summary>
     internal static readonly Dictionary<string, int> Levels = new(StringComparer.OrdinalIgnoreCase)
@@ -49,6 +50,47 @@ internal static unsafe class Commands
     public static int Count => _cmds.Count;
 
     static void Add(string name, string help, Action<string[]> run) => _cmds.Add(new Cmd(name, help, run));
+
+    // ── commands mods add (ModApi) ─────────────────────────────────────────────────────────
+    //
+    // ⚠ RENDER THREAD ONLY, like everything else that touches _cmds: help, completion and the input
+    // line's colouring read it every frame. ModApi queues these through GameApi.Queue.
+
+    /// <summary>
+    /// A command a mod adds: <paramref name="run"/> gets the words typed, the name first. Null when it was
+    /// added, else why not. A mod never replaces one of the console's own commands, or another mod's.
+    /// </summary>
+    internal static string? AddFromMod(object owner, string ownerName, string name, string help, Action<string[]> run)
+    {
+        if (name.Length is 0 or > 32 || !name.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.'))
+            return "a command name is 1 to 32 letters, digits, _ - or .";
+        if (Find(name) is { } had)
+            return had.Owner is null ? $"'{name}' is one of the console's own commands"
+                 : had.Owner == owner ? $"'{name}' was already added" : $"'{name}' is already another mod's command";
+        _cmds.Add(new Cmd(name, (help.Length > 0 ? help + "   " : "") + $"[{ownerName}]", run, owner));
+        RememberModName(name);
+        return null;
+    }
+
+    /// <summary>Take away a mod's commands: one by name, or all of them (it left).</summary>
+    internal static int RemoveFromMod(object owner, string? name = null) =>
+        _cmds.RemoveAll(c => c.Owner == owner && (name is null || string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>
+    /// Has a mod ever added a command by this name? A saved key bind to one is kept, though the mod only
+    /// connects after the binds are loaded (Binds.Register).
+    /// </summary>
+    internal static bool IsModName(string name) => ModNames().Contains(name);
+
+    static HashSet<string> ModNames() =>
+        new(UserSave.Unquote(UserSave.Raw("mod_commands") ?? "\"\"").Split(' ', StringSplitOptions.RemoveEmptyEntries),
+            StringComparer.OrdinalIgnoreCase);
+
+    static void RememberModName(string name)
+    {
+        var all = ModNames();
+        if (all.Add(name)) UserSave.Set("mod_commands", UserSave.Quote(string.Join(' ', all.Order())));
+    }
 
     static Commands()
     {
@@ -821,6 +863,7 @@ internal static unsafe class Commands
         Add("tpf", "what the live texture replacement is doing", _ =>
         {
             DevConsole.Log("tpf: " + Tpf.TextureSwap.Status());
+            DevConsole.Log("inventory (live): " + Tpf.LiveDraw.Status());
             if (!Tpf.TextureSwap.Installed)
                 DevConsole.Log("  (no .tpf mods enabled, or the list was not written at launch)");
         });

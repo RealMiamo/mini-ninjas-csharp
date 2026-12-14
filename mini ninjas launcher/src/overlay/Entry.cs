@@ -102,6 +102,9 @@ public static unsafe class Entry
                     bool hooked = D3D9Hook.Install();
                     _ready.Set();   // the game may go on now: its Direct3DCreate9 import is ours
                     if (!hooked) { Win32.Log("overlay: hook failed, nothing will draw"); return; }
+                    // mods with code of their own (docs/code_mods.md): their DLLs, and the connection
+                    // their programs talk to the game through
+                    Console.ModApi.Start();
                     if (popups) AchievementWatch.Run();
                 }
                 catch (Exception e) { Win32.Log("overlay thread died: " + e); }

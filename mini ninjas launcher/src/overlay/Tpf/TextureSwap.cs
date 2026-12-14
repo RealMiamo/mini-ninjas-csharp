@@ -74,7 +74,7 @@ internal static unsafe class TextureSwap
                     foreach (var kv in TpfFile.Read(p))
                         _targets[kv.Key] = kv.Value;
             }
-            if (Targets == 0 && !CrosshairSwap.On) { Win32.Log("tpf: no replacements to apply"); return; }
+            if (Targets == 0 && !CrosshairSwap.On && !LiveDraw.On) { Win32.Log("tpf: no replacements to apply"); return; }
             if (Installed || device == IntPtr.Zero) return;
 
             var vt = *(IntPtr**)device;
@@ -178,7 +178,9 @@ internal static unsafe class TextureSwap
 
         // the crosshair (CrosshairSwap): with no texture packs on, the only picture worth looking through
         bool cross = CrosshairSwap.Could(i.W, i.H, i.Fmt);
-        if (!cross && Targets == 0) return;
+        // and the pictures the Inventory can change while the game runs (LiveDraw)
+        bool live = LiveDraw.On && (i.Fmt is Encode.DXT1 or Encode.DXT5);
+        if (!cross && Targets == 0 && !live) return;
 
         bool dxt = i.Fmt is Encode.DXT1 or Encode.DXT3 or Encode.DXT5;
         // ⚠ A COMPRESSED "ROW" IS FOUR PIXEL ROWS OF BLOCKS, so the byte count is the pitch times
@@ -188,6 +190,8 @@ internal static unsafe class TextureSwap
         long n = (long)i.Pitch * rows;
         if (n <= 0 || n > 64 * 1024 * 1024) return;
         int nbytes = (int)n;
+        live = live && LiveDraw.Could(nbytes, i.Fmt);
+        if (!cross && Targets == 0 && !live) return;
 
         if (!Mem.Readable(i.Bits, Math.Min(nbytes, 4096))) return;
         uint hash = Crc32.TexmodHash(new ReadOnlySpan<byte>((void*)i.Bits, nbytes));
@@ -198,6 +202,7 @@ internal static unsafe class TextureSwap
         if (want is not null) Replace(i, want, hash, dxt, nbytes);
         // (after a texture pack's: the pack's is what it goes back to)
         if (cross && CrosshairSwap.Is(hash)) CrosshairSwap.Found(self, i.Pool, i.Bits, i.Pitch);
+        if (live && LiveDraw.Watches(hash)) LiveDraw.Found(self, i.Pool, i.W, i.H, i.Fmt, hash);
     }
 
     static void Replace(Info i, TpfFile.Entry want, uint hash, bool dxt, int nbytes)

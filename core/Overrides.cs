@@ -226,7 +226,9 @@ public sealed class Composed
     public string ArchiveFingerprint(string archive)
     {
         var parts = Items.Where(kv => string.Equals(kv.Key.Archive, archive, StringComparison.OrdinalIgnoreCase))
-                         .Select(kv => kv.Key.Entry + ":" + kv.Value.Hash)
+                         .Select(kv => kv.Key.Entry + ":" + kv.Value.Hash
+                                       // (a model a mod changes is marked at the Launch: another mark, another file)
+                                       + (kv.Value.Chunks is { Length: > 0 } ? $":m{LiveLooks.MarkVersion}" : ""))
                          .OrderBy(s => s, StringComparer.Ordinal);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("|", parts))), 0, 10);
     }
