@@ -15,7 +15,10 @@ namespace MiniNinjas.Launcher.Skins;
 /// <param name="Variant">Which of the character's looks (0: all its meshes): one character can be several (the samurai
 /// with a helmet or a straw hat, with a flag on their back...).</param>
 /// <param name="Leave">What of it is not taken (by its material): see-through glows and the shadow under it.</param>
-public sealed record CharacterLook(string Key, string Who, string Name, string Level, string Donor, int Variant = 0, string[]? Leave = null)
+/// <param name="NoTie">The ninja's head ribbon (Hiro's, a cloth of its own) is not worn with it.</param>
+/// <param name="Mobile">Not from this game: one of <see cref="MobileOutfits"/>.</param>
+/// <param name="Paint">Only a picture for the ninja as they are: the texture slot it goes in (<see cref="MobileOutfits.Painted"/>).</param>
+public sealed record CharacterLook(string Key, string Who, string Name, string Level, string Donor, int Variant = 0, string[]? Leave = null, bool NoTie = false, bool Mobile = false, string? Paint = null)
 {
     public string Part => Who + ".body";
     public string Id => $"game|{Key}|{Part}";
@@ -31,13 +34,13 @@ public static class CharacterSkins
         new("tengu_winged", "futo", "Winged Tengu", "C01", "Characters/Ninja/Tengu2"),
         new("tengu_wanderer", "futo", "Wandering Tengu", "C02", "Characters/Ninja/Tengu_Wanderer"),
         // the ninja village's grown-ups (C02 only): a person's skeleton, Hiro's own but for his face and forearm twist
-        new("villager", "hiro", "Villager", "C02", "Characters/Ninja/Villager_01"),
+        new("villager", "hiro", "Villager", "C02", "Characters/Ninja/Villager_01", NoTie: true),
         // the samurai everybody fights (the author 2026-12-13): the small one, 48 bones all named as Hiro's. Gray is look 1 (its
         // material is "Samurai_Small_01", blue-gray), red look 5 (the same model, another material); without the shadow
         // under them and ⚠ without their glowing eyes: drawn solid they were faint rings under the helmet, and they took
         // the room on the sheet Hiro's own picture needs (his headband ribbon is drawn with it: it got samurai on it)
-        new("samurai_gray", "hiro", "Gray Samurai", "C01", "Characters/Ninja/Samurai_Small_01", 1, ["Glow", "Shadow"]),
-        new("samurai_red", "hiro", "Red Samurai", "C01", "Characters/Ninja/Samurai_Small_Red", 5, ["Glow", "Shadow"]),
+        new("samurai_gray", "hiro", "Gray Samurai", "C01", "Characters/Ninja/Samurai_Small_01", 1, ["Glow", "Shadow"], NoTie: true),
+        new("samurai_red", "hiro", "Red Samurai", "C01", "Characters/Ninja/Samurai_Small_Red", 5, ["Glow", "Shadow"], NoTie: true),
         // the Ninja Master and Ashida the samurai warlord (the author 2026-12-13): both 56 of Hiro's 57 bones by name (all but
         // "weapon attach back"); their own extra bones (his cape and beard, Ashida's lips, belt and armour wings) follow
         // their parents. The Master is in C01 only, without the straw hat he wears (Hiro keeps his own). Ashida only in
@@ -45,7 +48,9 @@ public static class CharacterSkins
         // standing pose comes from it. Looks 1 and 2 are him unhurt (the same), 3 to 6 the boss fight's damaged
         // pictures (Warlord_80 .. _20); without his glow, for the room on the sheet Hiro's ribbon needs (see the samurai)
         new("master", "hiro", "Ninja Master", "C01", "Characters/Ninja/Master", 1, ["Hat_01"]),
-        new("warlord", "hiro", "Ashida", "C07", "Characters/Ninja/Warlord", 1, ["Glow"]),
+        new("warlord", "hiro", "Ashida", "C07", "Characters/Ninja/Warlord", 1, ["Glow"], NoTie: true),
+        // his and his friends' outfits from the phone game (their level is where the ninja is read from)
+        .. MobileOutfits.Looks(),
     ];
 
     /// <summary>A ninja who can wear a look.</summary>
@@ -65,11 +70,12 @@ public static class CharacterSkins
         ["hiro"] = new("Characters/Ninja/Ninja01_All", "Characters/Ninja/MiniNinja01", "Ninja", 0.85f, 1f, 0f, ["Scroll"]),
     };
 
-    // 2: the boat stays (a Tengu Futo sat on the water); Hiro's looks
-    const string Made = "2";          // goes up when they would come out different
+    // 2: the boat stays (a Tengu Futo sat on the water); Hiro's looks. 3: Ashida's and the Master's own faces.
+    // 4: no head ribbon on the villager, the samurai and Ashida
+    const string Made = "4";          // goes up when they would come out different
 
     static string Dir(string appDir) => Path.Combine(appDir, "cache", "ninjas");
-    static string FileOf(string appDir, CharacterLook look) => Path.Combine(Dir(appDir), $"{look.Who} as {look.Key} {Made}.skin");
+    static string FileOf(string appDir, CharacterLook look) => Path.Combine(Dir(appDir), $"{look.Who} as {look.Key} {(look.Mobile ? MobileOutfits.Made + " " : "")}{Made}.skin");
     static readonly object Gate = new();
 
     public static CharacterSkin Get(string appDir, string gamePath, string who, string key)
@@ -78,7 +84,8 @@ public static class CharacterSkins
         var file = FileOf(appDir, look);
         lock (Gate)
         {
-            if (File.Exists(file)) try { return CharacterSkin.Load(file); } catch { }
+            // (one that cannot be read is made again: Build leaves those that are there)
+            if (File.Exists(file)) try { return CharacterSkin.Load(file); } catch { try { File.Delete(file); } catch { } }
             Build(appDir, gamePath, look.Level);
             return CharacterSkin.Load(file);
         }
@@ -88,8 +95,58 @@ public static class CharacterSkins
     public static DrawMesh Picture(string appDir, string gamePath, CharacterLook look)
     {
         var skin = Get(appDir, gamePath, look.Who, look.Key);
-        var file = Path.ChangeExtension(FileOf(appDir, look), ".standing");
-        var raw = File.ReadAllBytes(file);
+        return Drawn(skin, File.ReadAllBytes(Path.ChangeExtension(FileOf(appDir, look), ".standing")));
+    }
+
+    /// <summary>
+    /// A look a mod brings itself (Mod Studio, the author 2026-12-22: someone's own model as Hiro's body), drawn as the others are:
+    /// standing as the ninja stands. How it stands is kept in cache/ninjas by what it is (<paramref name="print"/>).
+    /// </summary>
+    public static DrawMesh PictureOf(string appDir, string gamePath, string who, CharacterSkin skin, string print)
+    {
+        int n = skin.Points.Length / 52;
+        var file = Path.Combine(Dir(appDir), $"{who} as mod {print} {Made}.standing");
+        byte[]? raw = File.Exists(file) ? File.ReadAllBytes(file) : null;
+        if (raw is null || raw.Length != n * 12)
+        {
+            Vector3[] standing;
+            try
+            {
+                var ninja = Ninjas[who];
+                // (the level of the Master's look: the ninja and their own animations are in it)
+                var (prm, mat, _, anm) = Read(gamePath, "C01");
+                var on = Character.Find(prm, mat, ninja.Material).First();
+                standing = on.Bones.Select(b => b.Name).SequenceEqual(skin.Bones) ? Standing(new AnmFile(anm), ninja.Animations, on, skin) : AsMade(skin);
+            }
+            catch { standing = AsMade(skin); }          // arms out, but a picture
+            raw = new byte[n * 12];
+            for (int i = 0; i < n; i++) { BitConverter.TryWriteBytes(raw.AsSpan(i * 12), standing[i].X); BitConverter.TryWriteBytes(raw.AsSpan(i * 12 + 4), standing[i].Y); BitConverter.TryWriteBytes(raw.AsSpan(i * 12 + 8), standing[i].Z); }
+            try { Directory.CreateDirectory(Dir(appDir)); File.WriteAllBytes(file, raw); } catch { }
+        }
+        return Drawn(skin, raw);
+    }
+
+    static Vector3[] AsMade(CharacterSkin skin) =>
+        [.. Enumerable.Range(0, skin.Points.Length / 52).Select(i => new Vector3(BitConverter.ToSingle(skin.Points, i * 52), BitConverter.ToSingle(skin.Points, i * 52 + 4), BitConverter.ToSingle(skin.Points, i * 52 + 8)))];
+
+    /// <summary>A level's model, materials, pictures and animations (its first zip; the untouched copy if a launch changed it).</summary>
+    static (byte[] Prm, byte[] Mat, byte[] Tex, byte[] Anm) Read(string gamePath, string level)
+    {
+        var dir = Path.Combine(gamePath, "Scenes", "Locations", level);
+        var zip = Directory.EnumerateFiles(dir, "*.zip").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).First(f => !Path.GetFileName(f).Contains("loader", StringComparison.OrdinalIgnoreCase));
+        if (File.Exists(zip + ".ORIG")) zip += ".ORIG";
+        using var z = ZipFile.OpenRead(zip);
+        byte[] Bytes(string ext)
+        {
+            using var s = z.Entries.First(e => e.FullName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)).Open();
+            using var ms = new MemoryStream(); s.CopyTo(ms); return ms.ToArray();
+        }
+        return (Bytes(".prm"), Bytes(".mat"), Bytes(".tex"), Bytes(".anm"));
+    }
+
+    /// <summary>A look's points where they stand (12 bytes each), with its picture.</summary>
+    static DrawMesh Drawn(CharacterSkin skin, byte[] raw)
+    {
         int n = skin.Points.Length / 52;
         var d = new DrawMesh { Pos = new Vector3[n], Uv = new Vector2[n], Idx = (int[])skin.Triangles.Clone(), Tex = skin.Picture };
         for (int i = 0; i < n; i++)
@@ -105,28 +162,18 @@ public static class CharacterSkins
     /// <summary>Build every look whose character is in that level.</summary>
     static void Build(string appDir, string gamePath, string level)
     {
-        var dir = Path.Combine(gamePath, "Scenes", "Locations", level);
-        var zip = Directory.EnumerateFiles(dir, "*.zip").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).First(f => !Path.GetFileName(f).Contains("loader", StringComparison.OrdinalIgnoreCase));
-        if (File.Exists(zip + ".ORIG")) zip += ".ORIG";
-        byte[] prm, mat, tex, anm;
-        using (var z = ZipFile.OpenRead(zip))
-        {
-            byte[] Bytes(string ext)
-            {
-                using var s = z.Entries.First(e => e.FullName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)).Open();
-                using var ms = new MemoryStream(); s.CopyTo(ms); return ms.ToArray();
-            }
-            (prm, mat, tex, anm) = (Bytes(".prm"), Bytes(".mat"), Bytes(".tex"), Bytes(".anm"));
-        }
+        var (prm, mat, tex, anm) = Read(gamePath, level);
         Directory.CreateDirectory(Dir(appDir));
-        foreach (var look in All.Where(l => l.Level == level))
+        var clips = new AnmFile(anm);
+        foreach (var look in All.Where(l => l.Level == level && l.Paint is null && (!l.Mobile || MobileOutfits.Here(appDir))))
         {
+            // (nothing about it has changed: a look added to this level later, or the phone game's file put here)
+            if (File.Exists(FileOf(appDir, look)) && File.Exists(Path.ChangeExtension(FileOf(appDir, look), ".standing"))) continue;
             var ninja = Ninjas[look.Who];
             var on = Character.Find(prm, mat, ninja.Material).First();
-            var donor = Character.Find(prm, mat, look.Donor).First();
-            var skin = Make(look, ninja, prm, mat, tex, donor, on);
+            var skin = look.Mobile ? Mobile(appDir, look, ninja, mat, tex, on) : Make(look, ninja, prm, mat, tex, Character.Find(prm, mat, look.Donor).First(), on);
             skin.Save(FileOf(appDir, look));
-            var standing = Standing(new AnmFile(anm), ninja.Animations, on, skin);
+            var standing = Standing(clips, ninja.Animations, on, skin);
             var raw = new byte[standing.Length * 12];
             for (int i = 0; i < standing.Length; i++) { BitConverter.TryWriteBytes(raw.AsSpan(i * 12), standing[i].X); BitConverter.TryWriteBytes(raw.AsSpan(i * 12 + 4), standing[i].Y); BitConverter.TryWriteBytes(raw.AsSpan(i * 12 + 8), standing[i].Z); }
             File.WriteAllBytes(Path.ChangeExtension(FileOf(appDir, look), ".standing"), raw);
@@ -164,16 +211,37 @@ public static class CharacterSkins
         // the ninja's own picture in the column on the right when the look leaves it free, for their other things
         // drawn with it (Hiro's headband ribbon), which then look as they did
         float[]? own = null;
-        if (spots.Count == 5 && MaterialSplit.MatDiffuseTxid(mat, on.Meshes.First(m => m.MaterialName == ninja.Material).Material) is { } mine && TexDecode.Decode(tex, (int)mine) is { } theirs)
-        {
-            var img = new Rgba(theirs.W, theirs.H);
-            theirs.Rgba.CopyTo(img.Pixels, 0);
-            img = Solid(img).Resize(W - 768, H);
-            for (int y = 0; y < H; y++) Array.Copy(img.Pixels, y * (W - 768) * 4, sheet.Pixels, (y * W + 768) * 4, (W - 768) * 4);
-            own = [768f / W, 0, (W - 768f) / W, 1];
-        }
+        if (spots.Count == 5 && OwnPicture(ninja, mat, tex, on) is { } mine) { InColumn(sheet, mine); own = Column; }
         var skin = CharacterSkin.Make(ninja.Material, prm, donor, on, pieces, sheet, ninja.Size, ninja.Head, ninja.Tilt);
-        return new CharacterSkin { Material = skin.Material, PictureName = ninja.Picture, Keep = ninja.Keep, Own = own, Bones = skin.Bones, Points = skin.Points, Triangles = skin.Triangles, Picture = skin.Picture };
+        return new CharacterSkin { Material = skin.Material, PictureName = ninja.Picture, Keep = ninja.Keep, Own = own, NoTie = look.NoTie, Bones = skin.Bones, Points = skin.Points, Triangles = skin.Triangles, Picture = skin.Picture };
+    }
+
+    /// <summary>The right quarter of the sheet, where the ninja's own picture is kept (x, y, width, height, 0..1).</summary>
+    static float[] Column => [0.75f, 0, 0.25f, 1];
+
+    static void InColumn(Rgba sheet, Rgba own)
+    {
+        int at = sheet.Width * 3 / 4, w = sheet.Width - at;
+        var img = own.Resize(w, sheet.Height);
+        for (int y = 0; y < sheet.Height; y++) Array.Copy(img.Pixels, y * w * 4, sheet.Pixels, (y * sheet.Width + at) * 4, w * 4);
+    }
+
+    /// <summary>The ninja's own picture, as the level has it.</summary>
+    static Rgba? OwnPicture(Ninja ninja, byte[] mat, byte[] tex, Character on)
+    {
+        if (MaterialSplit.MatDiffuseTxid(mat, on.Meshes.First(m => m.MaterialName == ninja.Material).Material) is not { } id || TexDecode.Decode(tex, (int)id) is not { } pic) return null;
+        var img = new Rgba(pic.W, pic.H);
+        pic.Rgba.CopyTo(img.Pixels, 0);
+        return Solid(img);
+    }
+
+    /// <summary>One of the phone game's outfits: made for this skeleton, so it is put on as it is.</summary>
+    static CharacterSkin Mobile(string appDir, CharacterLook look, Ninja ninja, byte[] mat, byte[] tex, Character on)
+    {
+        string[] bones = [.. on.Bones.Select(b => b.Name)];
+        var (points, tris, picture) = MobileOutfits.Outfit(appDir, look.Key, bones, OwnPicture(ninja, mat, tex, on) ?? throw new InvalidDataException("the ninja has no picture here"), InColumn);
+        // (Futo's head is the same as here, so his straw hat fits it)
+        return new CharacterSkin { Material = ninja.Material, PictureName = ninja.Picture, Keep = look.Who == "futo" ? [.. ninja.Keep, "/Hat"] : ninja.Keep, Own = Column, NoTie = look.NoTie, Fine = true, Bones = bones, Points = points, Triangles = tris, Picture = picture };
     }
 
     /// <summary>What is see-through in the picture takes the colour of what is not: a ninja's material has no see-through.</summary>
@@ -235,8 +303,15 @@ public static class CharacterSkins
     // ── for the launch ──────────────────────────────────────────────────────────────────────
 
     /// <summary>A mod that does nothing but put this look on its ninja, for the launch to build like any other.</summary>
-    public static string ModFile(string appDir, CharacterLook look) =>
-        ModFile(appDir, $"{look.Name} {Made}", new JsonObject { ["characters"] = new JsonObject { [look.Who] = look.Key } }, look.Name);
+    public static string ModFile(string appDir, string gamePath, CharacterLook look)
+    {
+        var stem = $"{look.Name} {(look.Mobile ? $"(mobile {MobileOutfits.Made}) " : "")}{Made}";
+        if (look.Paint is null) return ModFile(appDir, stem, new JsonObject { ["characters"] = new JsonObject { [look.Who] = look.Key } }, look.Name);
+        return Kept(appDir, stem) ?? ModFile(appDir, stem, new JsonObject { ["textures"] = new JsonArray(new JsonObject { ["slot"] = look.Paint, ["file"] = "picture.png" }) },
+                                             look.Name, ("picture.png", Png.Encode(MobileOutfits.Painted(appDir, gamePath, look))));
+    }
+
+    static string? Kept(string appDir, string stem) => Path.Combine(appDir, "cache", "skins", stem + ".zip") is var f && File.Exists(f) ? f : null;
 
     internal static string ModFile(string appDir, string stem, JsonObject changes, string name, params (string Name, byte[] Bytes)[] files)
     {

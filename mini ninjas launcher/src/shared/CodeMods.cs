@@ -113,7 +113,8 @@ public static class CodeMods
                     if (!string.Equals(old, dir, StringComparison.OrdinalIgnoreCase) &&
                         Path.GetFileName(old).Length == id.Length + 1 + pkg.ContentHash.Length)
                         try { Directory.Delete(old, true); } catch { }
-                outp.Add(new Unpacked(Path.GetFileName(mp), pkg.Manifest?.name ?? pkg.Id, dir, pkg.Manifest!.code!));
+                // (keyed by the mod's id, as the yes is: a mod in a pack is "Pack/…/x.zip", ModPacks)
+                outp.Add(new Unpacked(ModPacks.IdOf(Path.Combine(appDir, "mods"), mp), pkg.Manifest?.name ?? pkg.Id, dir, pkg.Manifest!.code!));
             }
             catch (Exception e) { log($"{Path.GetFileName(mp)}: its code could not be unpacked: {e.Message}"); }
         }

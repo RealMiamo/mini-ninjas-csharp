@@ -1,6 +1,5 @@
 using System.Numerics;
 using System.Text;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace MiniNinjas.Studio.IO;
@@ -13,12 +12,14 @@ namespace MiniNinjas.Studio.IO;
 /// <item>2132 clip NAMES ("anim:Category/Path#variant" strings, in order) and a HEADER per clip
 /// (0x50 bytes: frames u16 @+2, fps u16 @+4, dataOff u32 @+0xc; the clip data starts at the end of
 /// the header array + dataOff).</item>
-/// <item>26 COLLECTIONS ("anmcol:animationdatabase#Ninja", ...), one per skeleton: the second copy of
-/// each name is followed by a count and that many u32 whose high 16 bits are clip indices -- this
-/// is "the animations a character has".</item>
-/// <item>A clip: track count @+0x1c, tracks @+0x38 (0x14 each: rotTime, rotVal, posTime, posVal,
+/// <item>26 COLLECTIONS ("anmcol:animationdatabase#Ninja", ...), one per skeleton: what the game can ask a character to do
+/// ("/Movement/Stand/Normal") and the clips it picks from. See <see cref="ReadSets"/>.</item>
+/// <item>A clip: track count @+0x1c, tracks @+0x24 (0x14 each: rotTime, rotVal, posTime, posVal,
 /// boneId -- boneId LAST), 'IdxT' bit-packed key times, smallest-3 rotation keys (decode_rot_key,
-/// 100% vs the game), raw float positions.</item>
+/// 100% vs the game), raw float positions. ⚠ Until 2026-12-15 the tracks were read from +0x38, one late: the
+/// first one (GROUND, or the SPINE of a clip for the upper body only) was left out, and the row after the last was read as a
+/// bone. That row is zero in most clips; in some it is one of the count @+0x20 rows of 12 bytes (time, value, number) that
+/// follow: single numbers over time, for no bone (35 to 43; not used here).</item>
 /// </list>
 /// </summary>
 sealed class AnmFile
@@ -26,7 +27,21 @@ sealed class AnmFile
     public readonly byte[] B;
     public readonly List<string> Names = [];
     public readonly int Toc, DataBase;
+    /// <summary>Every clip a character has.</summary>
     public readonly Dictionary<string, List<int>> Collections = [];
+
+    /// <summary>One clip the game may pick when a character does something.</summary>
+    /// <param name="What">What they do: "/Movement/Run/Forward".</param>
+    /// <param name="When">Bits 4 to 6: 1 = only with the weapon out, 2 = only with it put away, 0 = either way, when nothing
+    /// above it in the list fits. The lowest bits: how often, against the others that fit.</param>
+    public readonly record struct Use(string What, int Clip, int When)
+    {
+        public bool Armed => (When >> 4 & 7) == 1;
+        public bool Unarmed => (When >> 4 & 7) == 2;
+    }
+
+    /// <summary>When the game plays a character's clips.</summary>
+    public readonly Dictionary<string, List<Use>> Uses = [];
 
     public AnmFile(byte[] b)
     {
@@ -35,54 +50,86 @@ sealed class AnmFile
         Toc = FindToc(b, Names.Count);
         if (Toc < 0) throw new InvalidDataException("the clip headers could not be found in this .ANM");
         DataBase = Toc + Names.Count * 0x50;
-        // the collections: the SECOND copy of each "anmcol:" name carries its clip list
-        var seen = new Dictionary<string, int>();
-        var text = Encoding.Latin1.GetString(b, 0, Math.Min(b.Length, Toc));
-        foreach (Match m in Regex.Matches(text, "anmcol:animationdatabase#([\\x20-\\x7e]{1,80})\\x00"))
-        {
-            string nm = m.Groups[1].Value;
-            seen[nm] = seen.GetValueOrDefault(nm) + 1;
-            if (seen[nm] != 2) continue;
-            int e = (m.Index + m.Length + 3) & ~3;
-            int n = (int)LE32.U(b, e);
-            if (n <= 0 || n > 4000 || e + 4 + n * 4 > b.Length) continue;
-            var clips = new List<int>();
-            for (int i = 0; i < n; i++) { int c = (int)(LE32.U(b, e + 4 + i * 4) >> 16); if (c < Names.Count && !clips.Contains(c)) clips.Add(c); }
-            Collections[nm] = clips;
-        }
+        ReadSets();
     }
 
     /// <summary>
-    /// The header array: 0x50-byte records with a sane fps (u16 @+4) and zero @+6, the first clip's
-    /// data at offset 0 and the next ones' offsets (u32 @+0xc) climbing -- and the first clip's data
-    /// (at the array's end) a plausible clip block.
+    /// What each character can do, and with which clips.
     /// </summary>
+    /// <remarks>
+    /// A block of kind 6, one per character: its name; the number of things it can do
+    /// (n); its clips (clip &lt;&lt; 16 | when), each thing's in a row, the last of them with a low byte of 0; a 0; the number of
+    /// things anybody can do (N); and N places, from n on in bytes, of where that thing's clips start (-1: not this one).
+    /// Kind 7: the names of those N (u16 where in the text after the list, u16 which).
+    /// ⚠ Until 2026-12-15 only the first n clips were read, and a third of Hiro's animations were missing.
+    /// </remarks>
+    void ReadSets()
+    {
+        var sets = new List<(string Name, int At, int End)>(); var what = new Dictionary<int, string>();
+        string Text(int at) { int e = at; while (e < B.Length && B[e] != 0) e++; return Encoding.Latin1.GetString(B, at, e - at); }
+        foreach (var (kind, o, stop) in Blocks(B))
+            if (kind == 6) { var name = Text(o + 8); sets.Add((name[(name.IndexOf('#') + 1)..], (o + 8 + name.Length + 4) & ~3, stop)); }
+            else if (kind == 7)
+            {
+                int n = (int)LE32.U(B, o + 8), text = o + 12 + n * 4;
+                for (int i = 0; i < n && o + 12 + i * 4 < B.Length; i++) what[LE32.H(B, o + 14 + i * 4)] = Text(text + LE32.H(B, o + 12 + i * 4));
+            }
+        foreach (var (name, at, end) in sets)
+        {
+            uint W(int i) => LE32.U(B, at + i * 4);
+            int words = (end - at) / 4, last = 1;
+            // the clips end at a 0 whose next number counts exactly the rest of the block
+            while (last + 1 < words && !(W(last) == 0 && W(last + 1) == words - last - 2)) last++;
+            if (last + 1 >= words) throw new InvalidDataException($"the animations of {name} could not be read");
+            var clips = new List<int>(); var uses = new List<Use>();
+            for (int i = 1; i < last; i++) { int c = (int)(W(i) >> 16); if (c < Names.Count && !clips.Contains(c)) clips.Add(c); }
+            for (int k = 0; k < words - last - 2; k++)
+                for (uint i = W(last + 2 + k) / 4; i >= 1 && i < last; i++)         // (-1 is far past the end)
+                {
+                    uint u = W((int)i);
+                    if (u >> 16 < Names.Count) uses.Add(new Use(what.GetValueOrDefault(k, ""), (int)(u >> 16), (int)(u & 0xFFFF)));
+                    if ((u & 0xFF) == 0) break;
+                }
+            Collections[name] = clips; Uses[name] = uses;
+        }
+    }
+
+    /// <summary>Where the block of a kind starts: the file is blocks (u32 kind, u32 size) from +0x10.</summary>
+    static IEnumerable<(int Kind, int At, int End)> Blocks(byte[] b)
+    {
+        for (int o = 0x10; o + 8 <= b.Length;)
+        {
+            int kind = (int)LE32.U(b, o), size = (int)(LE32.U(b, o + 4) & 0x7FFFFFFF);
+            if (size < 8 || o + (long)size > b.Length) yield break;
+            yield return (kind, o, o + size);
+            o += size;
+        }
+    }
+
+    /// <summary>The clip headers, 0x3c into the block that holds the clips (kind 4; it starts with how many there are).</summary>
+    /// <remarks>Until 2026-12-15 they were looked for by what they look like, and eight levels had none (C03, C07, C14, two bosses').</remarks>
     static int FindToc(byte[] b, int n)
     {
-        for (int off = 0x1000; off + n * 0x50 + 0x40 < b.Length && off < 0x80000; off += 4)
-        {
-            if (LE32.U(b, off + 0xc) != 0) continue;
-            bool ok = true;
-            uint prev = 0;
-            for (int i = 0; i < 32 && ok; i++)
-            {
-                int o = off + i * 0x50;
-                int fps = LE32.H(b, o + 4);
-                uint d = LE32.U(b, o + 0xc);
-                ok = fps >= 10 && fps <= 60 && (i == 0 || i > 12 || d > prev) && d < 0x2000000;
-                prev = d;
-            }
-            if (!ok) continue;
-            int db = off + n * 0x50;
-            uint tc = LE32.U(b, db + 7 * 4);
-            if (tc > 0 && tc < 512) return off;
-        }
-        return -1;
+        var (_, at, end) = Blocks(b).FirstOrDefault(x => x.Kind == 4);
+        return at > 0 && at + 0x3c + n * 0x50 < end && LE32.U(b, at + 8) == n ? at + 0x3c : -1;
     }
 
     public int Frames(int clip) => LE32.H(B, Toc + clip * 0x50 + 2);
     public int Fps(int clip) => Math.Max(1, (int)LE32.H(B, Toc + clip * 0x50 + 4));
-    int DataOff(int clip) => (int)LE32.U(B, Toc + clip * 0x50 + 0xc);
+    /// <summary>Where the clip's data starts; a few clips are listed twice with the same data.</summary>
+    public int DataOff(int clip) => (int)LE32.U(B, Toc + clip * 0x50 + 0xc);
+
+    /// <summary>What the game does at a frame of a clip: a number for what, and when (its "meta keys").</summary>
+    /// <remarks>
+    /// Up to the clip's count (u16 @+6), 8 bytes each (u32 what, u16 frame), from @+0x10 on in the clips' data.
+    /// Known: 6 the sword comes out, 7 it goes away (in the boss moves with buttons to press; of the hat: on, off);
+    /// 13 and 14 a blow starts and ends; 34 and 35 the sword's trail starts and ends.
+    /// </remarks>
+    public IEnumerable<(int What, int Frame)> Keys(int clip)
+    {
+        int n = LE32.H(B, Toc + clip * 0x50 + 6), at = DataBase + (int)LE32.U(B, Toc + clip * 0x50 + 0x10);
+        for (int i = 0; i < n && at + i * 8 + 8 <= B.Length; i++) yield return ((int)LE32.U(B, at + i * 8), LE32.H(B, at + i * 8 + 4));
+    }
 
     public sealed class Track
     {
@@ -97,7 +144,7 @@ sealed class AnmFile
     public Clip Decode(int index)
     {
         int clip = DataBase + DataOff(index);
-        if (clip < 0 || clip + 0x38 > B.Length) throw new InvalidDataException("clip data out of range");
+        if (clip < 0 || clip + 0x24 > B.Length) throw new InvalidDataException("clip data out of range");
         float dur = LE32.F(B, clip + 0x14);
         int tc = (int)LE32.U(B, clip + 7 * 4);
         if (tc < 0 || tc > 512) throw new InvalidDataException($"clip has {tc} tracks");
@@ -105,7 +152,7 @@ sealed class AnmFile
         int maxf = 1;
         for (int k = 0; k < tc; k++)
         {
-            int e = clip + 0x38 + k * 0x14;
+            int e = clip + 0x24 + k * 0x14;
             uint rT = LE32.U(B, e), rV = LE32.U(B, e + 4), pT = LE32.U(B, e + 8), pV = LE32.U(B, e + 12), bone = LE32.U(B, e + 16);
             var t = new Track { BoneId = (int)(bone & 0xFF) };
             if (rV > 0)
@@ -194,153 +241,5 @@ sealed class AnmFile
         var e = z.Entries.First(x => x.FullName.EndsWith(".anm", StringComparison.OrdinalIgnoreCase));
         using var s = e.Open(); using var ms = new MemoryStream(); s.CopyTo(ms);
         return new AnmFile(ms.ToArray());
-    }
-}
-
-/// <summary>
-/// Hiro's rig from C01's PRM + the conversion solved live against the game (2026-07-13, err 0.000):
-/// a track's bone id goes through the engine's ROUTING table to a skeleton bone; its rotation is
-/// L = A·qm(q)·B and its translation t = C·pos + d (per-bone constants, hiro_anim_calib.json);
-/// forward kinematics over the PRM hierarchy, then skin = world · inverse(bind). His mesh is drawn
-/// through two palettes ("body", "upper") whose slots map to bones (hiro_slotmaps.json). This is
-/// anm_fk_export.py, the pipeline whose output played in the Python viewer.
-/// </summary>
-sealed class HiroRig
-{
-    const int N = 57, ParentOff = 0xd3f460, BindOff = 0xd3f4a0, RestOff = 0xd3ff50;
-    readonly int[] _parent = new int[N];
-    readonly double[][] _bindR = new double[N][], _invR = new double[N][];
-    readonly double[][] _bindT = new double[N][], _invT = new double[N][];
-    readonly double[][] _blocR = new double[N][], _blocT = new double[N][];
-    readonly double[][] _rest = new double[N][];
-    readonly int[] _routing;
-    readonly Dictionary<int, (double[] A, double[] B, double[] C, double[] D, bool Fixed)> _cal = [];
-    public readonly Dictionary<string, Dictionary<int, int>> SlotMaps = [];
-
-    static JsonNode Res(string name)
-    {
-        using var s = typeof(HiroRig).Assembly.GetManifestResourceStream("anim/" + name) ?? throw new FileNotFoundException(name);
-        return JsonNode.Parse(s)!;
-    }
-
-    static double[] M3(JsonNode? n) => [.. (n as JsonArray ?? []).SelectMany(r => (r as JsonArray ?? []).Select(v => (double)v!))];
-
-    public HiroRig(byte[] prm)
-    {
-        for (int b = 0; b < N; b++) { int p = prm[ParentOff + b]; _parent[b] = p >= N ? -1 : p; }
-        if (_parent[0] != -1) throw new InvalidDataException("C01's skeleton is not where Hiro's was found");
-        for (int b = 0; b < N; b++)
-        {
-            int o = BindOff + b * 48;
-            _bindR[b] = [.. Enumerable.Range(0, 9).Select(i => (double)LE32.F(prm, o + i * 4))];
-            _bindT[b] = [LE32.F(prm, o + 36), LE32.F(prm, o + 40), LE32.F(prm, o + 44)];
-            int r = RestOff + b * 0x30 + 0x24;
-            _rest[b] = [LE32.F(prm, r), LE32.F(prm, r + 4), LE32.F(prm, r + 8)];
-        }
-        for (int b = 0; b < N; b++)
-        {
-            (_invR[b], _invT[b]) = Inv(_bindR[b], _bindT[b]);
-            int p = _parent[b];
-            if (p < 0) { _blocR[b] = _bindR[b]; _blocT[b] = _bindT[b]; }
-            else (_blocR[b], _blocT[b]) = Compose(_invR[p], _invT[p], _bindR[b], _bindT[b]);
-        }
-        _routing = [.. (Res("hiro_routing_table.json") as JsonArray)!.Select(v => (int)v!)];
-        foreach (var (k, v) in (Res("hiro_anim_calib.json")["calib"] as JsonObject)!)
-        {
-            if (v is not JsonObject c) continue;
-            bool fx = c["fixed"]?.GetValue<bool>() == true;
-            _cal[int.Parse(k)] = (M3(c["A"]), M3(c["B"]), M3(c["C"]), [.. (c["d"] as JsonArray ?? []).Select(x => (double)x!)], fx);
-        }
-        foreach (var (sig, m) in (Res("hiro_slotmaps.json") as JsonObject)!)
-            SlotMaps[sig == "700:782" ? "body" : sig == "834:981" ? "upper" : sig] = (m as JsonObject)!.ToDictionary(kv => int.Parse(kv.Key), kv => (int)kv.Value!);
-    }
-
-    // ── 3x3 (row-major) + translation helpers ──
-    static double[] Mul(double[] a, double[] b)
-    {
-        var o = new double[9];
-        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
-        return o;
-    }
-    static double[] Mv(double[] a, double[] v) => [a[0] * v[0] + a[1] * v[1] + a[2] * v[2], a[3] * v[0] + a[4] * v[1] + a[5] * v[2], a[6] * v[0] + a[7] * v[1] + a[8] * v[2]];
-    static double[] Tr(double[] a) => [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]];
-    static (double[], double[]) Inv(double[] r, double[] t) { var rt = Tr(r); var m = Mv(rt, t); return (rt, [-m[0], -m[1], -m[2]]); }
-    static (double[], double[]) Compose(double[] r1, double[] t1, double[] r2, double[] t2) { var m = Mv(r1, t2); return (Mul(r1, r2), [t1[0] + m[0], t1[1] + m[1], t1[2] + m[2]]); }
-    static double[] Qm(Quaternion q)
-    {
-        double x = q.X, y = q.Y, z = q.Z, w = q.W, n = Math.Sqrt(x * x + y * y + z * z + w * w);
-        if (n == 0) n = 1;
-        x /= n; y /= n; z /= n; w /= n;
-        return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
-                2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
-                2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
-    }
-
-    static (int Lo, int Hi, double F) Bracket(int[] times, double f)
-    {
-        if (times.Length == 1 || f <= times[0]) return (0, 0, 0);
-        for (int i = 0; i < times.Length - 1; i++)
-            if (times[i] <= f && f <= times[i + 1]) { int span = times[i + 1] - times[i]; return (i, i + 1, span > 0 ? (f - times[i]) / span : 0); }
-        return (times.Length - 1, times.Length - 1, 0);
-    }
-
-    static Quaternion Slerp(Quaternion a, Quaternion b, double t)
-    {
-        double d = Quaternion.Dot(a, b);
-        if (d < 0) { b = Quaternion.Negate(b); d = -d; }
-        if (d > 0.9995) return Quaternion.Lerp(a, b, (float)t);
-        double th = Math.Acos(Math.Clamp(d, -1, 1)), s = Math.Sin(th);
-        float wa = (float)(Math.Sin((1 - t) * th) / s), wb = (float)(Math.Sin(t * th) / s);
-        return new Quaternion(a.X * wa + b.X * wb, a.Y * wa + b.Y * wb, a.Z * wa + b.Z * wb, a.W * wa + b.W * wb);
-    }
-
-    /// <summary>The skinning matrix of every skeleton bone (3x4 row-major) at frame f of the clip; null clip = the bind pose.</summary>
-    /// <summary>Where a bone's joint is in the bind pose (world space).</summary>
-    public Vector3 BindJoint(int b) => new((float)_bindT[b][0], (float)_bindT[b][1], (float)_bindT[b][2]);
-
-    public float[][] Skin(AnmFile.Clip? clip, double f)
-    {
-        var lr = new double[N][]; var lt = new double[N][];
-        for (int b = 0; b < N; b++) { lr[b] = _blocR[b]; lt[b] = _blocT[b]; }
-        if (clip is not null)
-        {
-            foreach (var (b, c) in _cal) if (c.Fixed) { lr[b] = [1, 0, 0, 0, 1, 0, 0, 0, 1]; lt[b] = c.D; }
-            foreach (var t in clip.Tracks)
-            {
-                int bone = t.BoneId < _routing.Length ? _routing[t.BoneId] : 255;
-                if (bone >= N || !_cal.TryGetValue(bone, out var c) || c.Fixed) continue;     // uncalibrated: keep its bind local
-                if (t.Rot.Length > 0)
-                {
-                    var (lo, hi, fr) = Bracket(t.RotTimes, f);
-                    lr[bone] = Mul(Mul(c.A, Qm(Slerp(t.Rot[lo], t.Rot[hi], fr))), c.B);
-                }
-                var p = _rest[bone];
-                if (t.Pos.Length > 0)
-                {
-                    var (lo, hi, fr) = Bracket(t.PosTimes, f);
-                    var v = Vector3.Lerp(t.Pos[lo], t.Pos[hi], (float)fr);
-                    p = [v.X, v.Y, v.Z];
-                }
-                var cp = Mv(c.C, p);
-                lt[bone] = [cp[0] + c.D[0], cp[1] + c.D[1], cp[2] + c.D[2]];
-            }
-        }
-        var wr = new double[N][]; var wt = new double[N][];
-        void Solve(int b)
-        {
-            if (wr[b] is not null) return;
-            int p = _parent[b];
-            if (p < 0) { wr[b] = lr[b]; wt[b] = lt[b]; return; }
-            Solve(p);
-            (wr[b], wt[b]) = Compose(wr[p], wt[p], lr[b], lt[b]);
-        }
-        var skin = new float[N][];
-        for (int b = 0; b < N; b++)
-        {
-            Solve(b);
-            var (sr, st) = Compose(wr[b], wt[b], _invR[b], _invT[b]);
-            skin[b] = [(float)sr[0], (float)sr[1], (float)sr[2], (float)st[0], (float)sr[3], (float)sr[4], (float)sr[5], (float)st[1], (float)sr[6], (float)sr[7], (float)sr[8], (float)st[2]];
-        }
-        return skin;
     }
 }

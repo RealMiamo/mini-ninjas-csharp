@@ -43,6 +43,15 @@ public static class GameMirror
             // now looks like. If the game itself is updated or verified, the stamp no longer
             // matches, the fresh file is copied in and the archive is re-patched.
             string stamp = $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}";
+
+            // a level's sound files and PC_Def.str with NEW SOUNDS in them (SoundSwap): left alone while they are as it left
+            // them and the game's own has not changed since. ⚠ Else PC_Def.str (1.7 GB) was copied again at every launch.
+            if (state.Sounds.TryGetValue(key, out var snd) && di.Exists)
+            {
+                if (snd.Source == stamp && di.Length == snd.Length &&
+                    Math.Abs(di.LastWriteTimeUtc.Ticks - snd.Ticks) < TimeSpan.TicksPerSecond * 2) continue;
+                state.Sounds.Remove(key);                   // (the game's own is newer, or ours was changed: as any other file)
+            }
             if (state.ArchiveFingerprints.ContainsKey(key) && di.Exists)
             {
                 if (state.SourceStamps.TryGetValue(key, out var had) && had == stamp) continue;

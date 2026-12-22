@@ -29,15 +29,22 @@ static class CatalogueBuild
         public bool Character;
         public string Helper = "";                        // "" or what an invisible engine shape is for
         public readonly Dictionary<string, List<int>> Levels = [];
+        // for its title: where it is used, its materials with their folders, its skeleton, its looks
+        public readonly List<GameLevel.Use> Uses = [];
+        public string[] FullMaterials = [];
+        public MiniNinjas.Mods.Character? Skeleton;
+        public List<(int Variant, string[] Materials)> Looks = [];
+        public int SeenTris;                              // of the first look, next to it: what you see
+        public bool ModelOnly;                            // only Model Studio can show it (every piece is one Prm.PropParts cannot read)
     }
 
     public const string FileName = "catalogue.json";
-    /// <summary>Bumped whenever the catalogue gains content: an older one is rebuilt on its own (2: engine shapes, characters, the menu).</summary>
-    public const int Version = 2;
+    /// <summary>Bumped whenever the catalogue gains content: an older one is rebuilt on its own (2: engine shapes, characters, the menu; 3: real names, skeletons, looks, the panda and the fishing rods).</summary>
+    public const int Version = 3;
     public static string ThumbDir(string assetsDir) => Path.Combine(assetsDir, "thumbs_game");
 
-    /// <summary>The pictures' own version: 2 = blended passes (snow shells) drawn by their vertex alpha.</summary>
-    public const int ThumbsVersion = 2;
+    /// <summary>The pictures' own version: 2 = blended passes (snow shells) drawn by their vertex alpha; 3 = characters with their skins the right way round, one look and one distance only, materials in their own colour; 4 = an effect in its biggest frame.</summary>
+    public const int ThumbsVersion = 4;
     static string ThumbsStamp(string assetsDir) => Path.Combine(ThumbDir(assetsDir), "version.txt");
     /// <summary>Are the pictures drawn by this version's renderer?</summary>
     public static bool ThumbsCurrent(string assetsDir)
@@ -71,6 +78,7 @@ static class CatalogueBuild
             LevelFile lv;
             try { lv = LevelFile.Read(src.Zip); } catch { continue; }
             var prm = lv.Get(".prm"); var mat = lv.Get(".mat");
+            var gl = GameLevel.Of(src.Zip, lv);
             byte[] oct; try { oct = lv.Get(".oct"); } catch { oct = []; }
             // which entity names use each prim
             var namesOf = new Dictionary<int, List<string>>();
@@ -94,7 +102,23 @@ static class CatalogueBuild
                 List<PrmPart> parts;
                 try { parts = Prm.PropParts(prm, mat, pid); } catch { continue; }
                 var vis = parts.Where(p => !p.Collision).ToList();
-                if (vis.Count == 0) continue;
+                if (vis.Count == 0)
+                {
+                    // ⚠ every piece padded in a way PropParts does not know (the panda, the fishing rods): real
+                    // models, shown and exported by Model Studio. They cannot be placed, so nothing else lists them.
+                    var px = gl.Pieces(pid).Where(p => p.Frames == 1 && !ModelNames.Unseen(p.MaterialName) && p.Short != "Bad").ToList();
+                    if (px.Count == 0 || gl.Skeleton(pid) is null) continue;
+                    var xid = "m" + gl.PiecesId(px);
+                    if (!all.TryGetValue(xid, out var xa))
+                    {
+                        all[xid] = xa = new Acc { Id = xid, ModelOnly = true, Character = gl.Skeleton(pid)!.Bones.Length > 10, Materials = [.. px.Select(p => p.Short).Distinct()], Passes = px.Count, Tris = px.Sum(p => p.Tris), Size = gl.SizeOf(px) };
+                        Identify(xa, gl, pid);
+                    }
+                    if (!xa.Levels.TryGetValue(stem, out var xl)) xa.Levels[stem] = xl = [];
+                    xl.Add(pid); AddUses(xa, gl, pid);
+                    foreach (var n in namesOf.GetValueOrDefault(pid) ?? []) xa.Names[n] = xa.Names.GetValueOrDefault(n) + 1;
+                    continue;
+                }
                 // the engine's own invisible shapes are assets too (the author 2026-12-04: "there is still a
                 // bunch that you havent gotten"): collision walls/floors/stairs (WC_*), hiding spots,
                 // sight blockers, room volumes -- kept, and named for what they do
@@ -104,12 +128,13 @@ static class CatalogueBuild
                 if (all.TryGetValue(id, out var have))
                 {
                     if (!have.Levels.TryGetValue(stem, out var pl)) have.Levels[stem] = pl = [];
-                    pl.Add(pid);
+                    pl.Add(pid); AddUses(have, gl, pid);
                     foreach (var n in namesOf.GetValueOrDefault(pid) ?? []) have.Names[n] = have.Names.GetValueOrDefault(n) + 1;
                     continue;
                 }
                 var a = new Acc { Id = id, Helper = helper };
                 a.Levels[stem] = [pid];
+                Identify(a, gl, pid); AddUses(a, gl, pid);
                 foreach (var n in namesOf.GetValueOrDefault(pid) ?? []) a.Names[n] = a.Names.GetValueOrDefault(n) + 1;
                 a.Materials = [.. vis.Select(p => p.Name).Where(n => n.Length > 0).Distinct()];
                 a.Passes = vis.Count;
@@ -134,6 +159,8 @@ static class CatalogueBuild
         var rows = new JsonArray();
         foreach (var a in all.Values.OrderBy(x => BestName(x), StringComparer.OrdinalIgnoreCase))
         {
+            string title = a.Helper.Length > 0 ? "" : ModelNames.Title(a.Uses, a.FullMaterials, a.Skeleton);
+            var looks = a.Looks.Count > 1 || (a.Skeleton?.Bones.Length ?? 0) > 10 ? ModelNames.Looks(title, a.Looks) : [];
             var lvls = new JsonObject();
             foreach (var (k, v) in a.Levels) lvls[k] = new JsonArray([.. v.Select(x => (JsonNode)x)]);
             rows.Add(new JsonObject
@@ -142,9 +169,11 @@ static class CatalogueBuild
                 ["names"] = new JsonArray([.. a.Names.OrderByDescending(kv => kv.Value).Select(kv => (JsonNode)kv.Key)]),
                 ["materials"] = new JsonArray([.. a.Materials.Select(m => (JsonNode)m)]),
                 ["size"] = new JsonArray(a.Size[0], a.Size[1], a.Size[2]),
-                ["tris"] = a.Tris, ["passes"] = a.Passes,
+                ["tris"] = a.Helper.Length == 0 && a.SeenTris > 0 ? a.SeenTris : a.Tris, ["passes"] = a.Passes,
                 ["solid"] = a.Hit is "mesh" or "collision", ["hit"] = a.Hit, ["hit_tris"] = a.HitTris,
                 ["character"] = a.Character, ["helper"] = a.Helper.Length > 0 ? a.Helper : null, ["levels"] = lvls,
+                ["title"] = title.Length > 0 ? title : null, ["bones"] = a.Skeleton?.Bones.Length ?? 0, ["model_only"] = a.ModelOnly ? true : null,
+                ["looks"] = looks.Count > 0 ? new JsonArray([.. a.Looks.Select((l, i) => (JsonNode)new JsonObject { ["v"] = l.Variant, ["name"] = looks[i] })]) : null,
             });
         }
         var doc = new JsonObject
@@ -156,6 +185,25 @@ static class CatalogueBuild
         File.WriteAllText(Path.Combine(assetsDir, FileName), doc.ToJsonString());
         var hits = all.Values.GroupBy(x => x.Hit).ToDictionary(g => g.Key, g => g.Count());
         return $"{all.Count:N0} assets from {levels.Count} levels — hitbox: {hits.GetValueOrDefault("mesh")} own mesh, {hits.GetValueOrDefault("collision")} collision mesh, {hits.GetValueOrDefault("box")} box, {hits.GetValueOrDefault("none")} walk-through";
+    }
+
+    /// <summary>What names an asset that does not change from level to level: its materials, its skeleton, its looks.</summary>
+    static void Identify(Acc a, GameLevel gl, int prim)
+    {
+        try
+        {
+            a.FullMaterials = [.. gl.Pieces(prim).Select(p => p.MaterialName).Where(m => m.Length > 0).Distinct()];
+            a.Skeleton = gl.Skeleton(prim);
+            a.Looks = gl.Looks(prim);
+            a.SeenTris = gl.Seen(prim, a.Looks.Count > 0 ? a.Looks[0].Variant : 0).Sum(p => p.Tris);
+        }
+        catch { }
+    }
+
+    /// <summary>The objects this prim is drawn by here (the menu's copies and a hundred lamps alike: the first few hundred are plenty).</summary>
+    static void AddUses(Acc a, GameLevel gl, int prim)
+    {
+        if (a.Uses.Count < 300) a.Uses.AddRange(gl.Uses(prim).Take(300 - a.Uses.Count));
     }
 
     /// <summary>Every scene the game ships with props: each level (not its loader) and the menu.</summary>
@@ -184,6 +232,9 @@ static class CatalogueBuild
 
     // ── the pictures ────────────────────────────────────────────────────────────────────────
 
+    /// <summary>The picture of one look of an asset: the first look's is the asset's own.</summary>
+    public static string ThumbName(string id, int variant, int first) => variant == first || variant == 0 ? id : $"{id}v{variant}";
+
     /// <summary>
     /// A picture for every catalogue entry that has none, drawn from the level it first ships in (each
     /// level read once). Returns how many were drawn.
@@ -201,23 +252,21 @@ static class CatalogueBuild
         int done = 0, total = todo.Sum(g => g.Count());
         foreach (var g in todo)
         {
-            var src = levels[g.Key];
+            var lv = GameLevel.Open(levels[g.Key].Zip);
             var texCache = new Dictionary<int, (byte[] Rgba, int W, int H)?>();
             foreach (var (r, _) in g)
             {
                 try
                 {
-                    var all = Prm.PropParts(src.Prm, src.Mat, r.Levels[g.Key][0]).Where(p => !p.Collision).ToList();
-                    var vis = all.Where(p => !p.Helper).ToList();
                     // an invisible shape is drawn in a flat colour for what it is
-                    (byte, byte, byte)? flat = null;
-                    if (vis.Count == 0)
+                    (byte, byte, byte)? flat = r.Helper switch { "" => null, "invisible collision" => (90, 150, 220), "hiding spot" => (90, 190, 110), "sight blocker" => (200, 150, 70), "room volume" => (150, 120, 200), _ => (160, 160, 160) };
+                    int first = r.Looks?.FirstOrDefault()?.Variant ?? 0;
+                    foreach (var variant in r.Looks is { Length: > 1 } ls ? ls.Select(l => l.Variant) : [first])
                     {
-                        vis = all;
-                        flat = HelperKind(all) switch { "invisible collision" => (90, 150, 220), "hiding spot" => (90, 190, 110), "sight blocker" => (200, 150, 70), "room volume" => (150, 120, 200), _ => (160, 160, 160) };
+                        List<Shape> shapes;
+                        lock (GameModels.Busy) shapes = Shapes(lv, lv.Seen(r.Levels[g.Key][0], variant), texCache, flat is not null);
+                        if (Render(shapes, 160, flat, r.Bones > 10) is { } png) File.WriteAllBytes(Path.Combine(dir, ThumbName(r.Id, variant, first) + ".png"), png);
                     }
-                    var png = Render(vis, src.Tex, texCache, 160, flat, src.Mat);
-                    if (png is not null) File.WriteAllBytes(Path.Combine(dir, r.Id + ".png"), png);
                 }
                 catch { }
                 if (++done % 50 == 0) progress?.Invoke($"pictures {done:N0} / {total:N0}…");
@@ -227,24 +276,44 @@ static class CatalogueBuild
         return done;
     }
 
+    /// <summary>One piece to draw: its points, its picture and colour, and (a pass the game BLENDS) how much of it shows at each point.</summary>
+    public sealed record Shape(float[] Pos, float[]? Uv, int[] Idx, byte[]? Alpha, (byte[] Rgba, int W, int H)? Tex, (float R, float G, float B) Tint);
+
+    static List<Shape> Shapes(GameLevel lv, List<GamePiece> pieces, Dictionary<int, (byte[] Rgba, int W, int H)?> texCache, bool bare)
+    {
+        var l = new List<Shape>();
+        foreach (var p in pieces)
+        {
+            var pt = lv.PointsOf(p, null);
+            (byte[] Rgba, int W, int H)? t = null;
+            if (!bare && p.Txid != 0 && !texCache.TryGetValue(p.Txid, out t))
+            {
+                t = TexDecode.Decode(lv.Tex, p.Txid);
+                if (t is { } full && (full.W > 128 || full.H > 128)) t = Shrink(full.Rgba, full.W, full.H, 128);
+                texCache[p.Txid] = t;
+            }
+            l.Add(new Shape(pt.Pos, pt.Uv, lv.TrisOf(p), !bare && PlaceAsset.RstaInt(lv.Mat, p.Material, "BENA") == 1 ? pt.Alpha : null, t, PlaceAsset.Tint(lv.Mat, p.Material) ?? (1, 1, 1)));
+        }
+        return l;
+    }
+
     /// <summary>
     /// A small software render of a prop: orthographic, from above and to the side, textured (nearest
     /// texel, cut-out where the texture is see-through), lit from one side. PNG bytes, or null.
-    /// With <paramref name="mat"/>, a pass whose material BLENDS (RSTA BENA = 1) is drawn last and
-    /// mixed in by its vertex alpha × texture alpha -- a snowy pine's snow shell is opaque white
-    /// texture whose coverage is the vertex alpha, and drawn solid it hid the tree in white.
+    /// A pass whose material BLENDS (RSTA BENA = 1) is drawn last and mixed in by its vertex alpha ×
+    /// texture alpha -- a snowy pine's snow shell is opaque white texture whose coverage is the vertex
+    /// alpha, and drawn solid it hid the tree in white.
     /// </summary>
-    public static byte[]? Render(List<PrmPart> parts, byte[] tex, Dictionary<int, (byte[] Rgba, int W, int H)?> texCache, int size, (byte R, byte G, byte B)? flat = null, byte[]? mat = null)
+    public static byte[]? Render(List<Shape> parts, int size, (byte R, byte G, byte B)? flat = null, bool front = false)
     {
-        bool Blends(PrmPart p) { try { return mat is not null && flat is null && p.Stride >= 20 && PlaceAsset.RstaInt(mat, p.Material, "BENA") == 1; } catch { return false; } }
-        var blend = parts.Where(Blends).ToHashSet();
-        parts = [.. parts.Where(p => !blend.Contains(p)), .. parts.Where(blend.Contains)];
-        var pts = parts.SelectMany(p => p.Positions()).ToList();
+        parts = [.. parts.Where(p => p.Alpha is null), .. parts.Where(p => p.Alpha is not null)];
+        var pts = parts.SelectMany(p => Enumerable.Range(0, p.Pos.Length / 3).Select(i => (X: (double)p.Pos[i * 3], Y: (double)p.Pos[i * 3 + 1], Z: (double)p.Pos[i * 3 + 2]))).ToList();
         if (pts.Count < 3) return null;
         double[] lo = [pts.Min(q => q.X), pts.Min(q => q.Y), pts.Min(q => q.Z)], hi = [pts.Max(q => q.X), pts.Max(q => q.Y), pts.Max(q => q.Z)];
         double cx = (lo[0] + hi[0]) / 2, cy = (lo[1] + hi[1]) / 2, cz = (lo[2] + hi[2]) / 2;
         // camera: yaw 35°, pitch 25° (Glacier is Y-up and left-handed: Z mirrored like the editor's view)
-        double yaw = 35 * Math.PI / 180, pitch = 25 * Math.PI / 180;
+        // (a character looks along -Z: from the other side, or you see its back)
+        double yaw = (front ? 215 : 35) * Math.PI / 180, pitch = 25 * Math.PI / 180;
         (double X, double Y, double D) View(double x, double y, double z)
         {
             x -= cx; y -= cy; z = -(z - cz);
@@ -263,26 +332,14 @@ static class CatalogueBuild
         double lx = -0.4, ly = 0.8, lz = -0.45, ll = Math.Sqrt(lx * lx + ly * ly + lz * lz); lx /= ll; ly /= ll; lz /= ll;
         foreach (var p in parts)
         {
-            bool mix = blend.Contains(p);
-            (byte[] Rgba, int W, int H)? t = null;
-            if (flat is null && p.Txid is { } tx && tx != 0)
+            bool mix = p.Alpha is not null;
+            var t = p.Tex;
+            for (int k = 0; k + 2 < p.Idx.Length; k += 3)
             {
-                if (!texCache.TryGetValue(tx, out t))
-                {
-                    t = TexDecode.Decode(tex, tx);
-                    if (t is { } full && (full.W > 128 || full.H > 128)) t = Shrink(full.Rgba, full.W, full.H, 128);
-                    texCache[tx] = t;
-                }
-            }
-            bool uv = p.Stride >= 28;
-            int count = p.Idx.Length >= 4 ? LE32.H(p.Idx, 2) : 0;
-            for (int k = 0; k + 2 < count && 4 + (k + 2) * 2 + 2 <= p.Idx.Length; k += 3)
-            {
-                int i0 = LE32.H(p.Idx, 4 + k * 2), i1 = LE32.H(p.Idx, 6 + k * 2), i2 = LE32.H(p.Idx, 8 + k * 2);
-                if (i0 >= p.VCount || i1 >= p.VCount || i2 >= p.VCount) continue;
-                (double X, double Y, double Z) P(int i) => (LE32.F(p.Verts, i * p.Stride), LE32.F(p.Verts, i * p.Stride + 4), LE32.F(p.Verts, i * p.Stride + 8));
-                (double U, double V) T(int i) => uv ? (LE32.F(p.Verts, i * p.Stride + 20), LE32.F(p.Verts, i * p.Stride + 24)) : (0, 0);
-                double A(int i) => mix ? p.Verts[i * p.Stride + 19] / 255.0 : 1;
+                int i0 = p.Idx[k], i1 = p.Idx[k + 1], i2 = p.Idx[k + 2];
+                (double X, double Y, double Z) P(int i) => (p.Pos[i * 3], p.Pos[i * 3 + 1], p.Pos[i * 3 + 2]);
+                (double U, double V) T(int i) => p.Uv is { } uv ? (uv[i * 2], uv[i * 2 + 1]) : (0, 0);
+                double A(int i) => p.Alpha is { } al ? al[i] / 255.0 : 1;
                 var (va0, va1, va2) = (A(i0), A(i1), A(i2));
                 var (a, b, c) = (P(i0), P(i1), P(i2));
                 double ux = b.X - a.X, uy = b.Y - a.Y, uz = b.Z - a.Z, wx = c.X - a.X, wy = c.Y - a.Y, wz = c.Z - a.Z;
@@ -316,6 +373,7 @@ static class CatalogueBuild
                             int ti = (ty2 * tt.W + tx2) * 4;
                             r = tt.Rgba[ti]; gg = tt.Rgba[ti + 1]; bb = tt.Rgba[ti + 2]; al = tt.Rgba[ti + 3];
                             if (!mix && al < 100) continue;               // cut-out: leaves, fences, cloth edges
+                            r = (byte)Math.Min(255, r * p.Tint.R); gg = (byte)Math.Min(255, gg * p.Tint.G); bb = (byte)Math.Min(255, bb * p.Tint.B);
                         }
                         if (mix)
                         {

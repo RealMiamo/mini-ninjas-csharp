@@ -34,7 +34,7 @@ static class TexDecode
                     if (nu + 5 + ls0 > tex.Length) continue;
                     var px = tex.AsSpan(nu + 5, ls0).ToArray();
                     int w = sh, h = sw;                                   // transposed
-                    return (Entry(px, w, h, fc, punch), w, h);
+                    return (Unpack(px, w, h, fc, punch), w, h);
                 }
                 catch { continue; }
             }
@@ -42,8 +42,41 @@ static class TexDecode
         return null;
     }
 
+    /// <summary>One texture of a .TEX: where its pixels are, how big it is, what the game calls it.</summary>
+    public sealed record Entry(int Txid, string Format, int W, int H, string Name, int At, int Length);
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], Dictionary<int, Entry>> Indexes = [];
+
+    /// <summary>Every texture of a .TEX by its number, found once per file (<see cref="Decode"/> walks the whole file per picture).</summary>
+    public static Dictionary<int, Entry> Index(byte[] tex) => Indexes.GetValue(tex, static t =>
+    {
+        var d = new Dictionary<int, Entry>();
+        foreach (var (magic, fc) in Magics)                                   // the same order as Decode: the first that fits wins
+        {
+            var mag = Encoding.ASCII.GetBytes(magic);
+            for (int pos = 0; ;)
+            {
+                int i = t.AsSpan(pos).IndexOf(mag);
+                if (i < 0) break;
+                i += pos; pos = i + 8;
+                if (i + 33 > t.Length) continue;
+                uint wh = LE32.U(t, i + 12);
+                int sw = (int)(wh & 0xffff), sh = (int)(wh >> 16), nu = Array.IndexOf(t, (byte)0, i + 32);
+                if (nu < 0 || nu - i > 300 || nu + 5 > t.Length || sw is 0 or > 8192 || sh is 0 or > 8192) continue;
+                int len = (int)LE32.U(t, nu + 1);
+                if (len < 0 || (long)nu + 5 + len > t.Length) continue;
+                int txid = (int)LE32.U(t, i + 8);
+                d.TryAdd(txid, new Entry(txid, fc, sh, sw, Encoding.Latin1.GetString(t, i + 32, nu - i - 32), nu + 5, len));   // stored transposed
+            }
+        }
+        return d;
+    });
+
+    /// <summary>An indexed texture's pixels (RGBA).</summary>
+    public static byte[] Pixels(byte[] tex, Entry e, bool? punch = null) => Unpack(tex.AsSpan(e.At, e.Length).ToArray(), e.W, e.H, e.Format, punch);
+
     /// <summary><paramref name="punch"/>: null asks the 10% heuristic; a caller that KNOWS (the material is transparent) says so -- the tent canvas is 5.4% punch-through and decoded opaque (black) by the heuristic.</summary>
-    static byte[] Entry(byte[] px, int w, int h, string fc, bool? punch = null) => fc switch
+    static byte[] Unpack(byte[] px, int w, int h, string fc, bool? punch = null) => fc switch
     {
         "DXT1" => Dxt(px, w, h, 1, punch ?? PunchFraction(px, w, h) >= 0.10),
         "DXT3" => Dxt(px, w, h, 3, false),

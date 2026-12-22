@@ -92,7 +92,7 @@ public partial class StudioWindow
         "KunoichiSpearHandle" => "Spear handle", "KunoichiSpear" => "Spear blade",
         "ShunBow" => "Bow", "ShunBow2" => "Bow string", "Hammer2" => "Weapon",
         _ when g.StartsWith("part") && int.TryParse(g[4..], out int n) => $"Part {n + 1}",
-        _ => g,
+        _ => g.Replace('_', ' '),                     // (a button takes the underscore for a keyboard shortcut)
     };
 
     /// <summary>The target panel under a picked model: Everything + one chip per group, and the target's texture.</summary>

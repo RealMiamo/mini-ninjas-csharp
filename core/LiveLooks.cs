@@ -352,6 +352,24 @@ public static class LiveLooks
             int wc = BinaryPrimitives.ReadUInt16LittleEndian(wi.AsSpan(2));
             if (wi.Length < 4 + wc * 2) continue;
             var nv = wv.AsSpan(0, nw * stride);
+            // a cloth (Hiro's head ribbon): its points are the game's, moved every frame; its triangles come and go.
+            // ⚠ As many points as shipped: a mod's weapon with two sides could look like one (shipped, only the ribbon
+            // and the backpack's rope do, in all 22 levels)
+            if (nw == n && n == r.N && CharacterSwap.IsCloth(nv, nw))
+            {
+                var shown = new List<ushort>();
+                for (int k = 0; k + 2 < wc; k += 3)
+                {
+                    ushort T(int j) => BinaryPrimitives.ReadUInt16LittleEndian(wi.AsSpan(4 + (k + j) * 2));
+                    if (T(0) != T(1) && T(1) != T(2) && T(2) != T(0)) { shown.Add(T(0)); shown.Add(T(1)); shown.Add(T(2)); }
+                }
+                if (shown.Count > 0 && Get(dEd, vcD) is { } had0 && !had0.AsSpan(12).SequenceEqual(wv.AsSpan(12)))
+                    later($"  {a}: where a cloth finds its picture -- the next Launch changes it");
+                if (ik == LiveLooksFile.IndexKey(wi.AsSpan(4), wc)) continue;
+                outp[(0, ik, n, dc)] = new LiveLooksFile.Mesh(0, ik, n, dc, stride, [], [.. shown]);
+                made++;
+                continue;
+            }
             bool hidden = nw == 0 || !nv.ContainsAnyExcept((byte)0);
             var idx = new ushort[hidden ? 0 : wc];
             for (int k = 0; k < idx.Length; k++) idx[k] = BinaryPrimitives.ReadUInt16LittleEndian(wi.AsSpan(4 + k * 2));

@@ -314,7 +314,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         return best;
     }
 
-    static double SegDist(Point p, Point a, Point b)
+    internal static double SegDist(Point p, Point a, Point b)
     {
         double vx = b.X - a.X, vy = b.Y - a.Y, l2 = vx * vx + vy * vy;
         double t = l2 < 1e-9 ? 0 : Math.Clamp(((p.X - a.X) * vx + (p.Y - a.Y) * vy) / l2, 0, 1);
@@ -354,6 +354,25 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         gl.Enable(GL_DEPTH_TEST);
     }
 
+    // ── a skeleton over the model (SkeletonView fills it) ──
+
+    /// <summary>The mesh the bones are.</summary>
+    public const string BonesKey = "__bones";
+    /// <summary>Draw the bones: after everything else and in front of it, sorted only among themselves.</summary>
+    public bool ShowBones;
+    /// <summary>The models faint, as everything outside a target is.</summary>
+    public bool SeeThrough;
+
+    void DrawBones(GlInterface gl)
+    {
+        if (!ShowBones || !_gpu.TryGetValue(BonesKey, out var parts)) return;
+        gl.Clear(GL_DEPTH_BUFFER_BIT);
+        var mvp = _viewProj;
+        gl.UniformMatrix4fv(_uMvp, 1, false, &mvp);
+        gl.Uniform1f(_uMode, 0f); gl.Uniform1f(_uTexOn, 0f); gl.Uniform1f(_uFade, 0f); gl.Uniform1f(_uCut, 0f);
+        foreach (var g in parts) { gl.BindVertexArray(g.Vao); gl.DrawElements(GL_TRIANGLES, g.Count, GL_UNSIGNED_INT, IntPtr.Zero); }
+    }
+
     /// <summary>World ↔ editor space (the same mirror both ways).</summary>
     Vector3 Ed(Vector3 v) => MirrorZ ? new Vector3(v.X, v.Y, -v.Z) : v;
     // orbit
@@ -376,6 +395,11 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     public event Action<Point>? SceneDragged;
     public event Action<Point>? SceneReleased;
     public event Action<Point>? SceneHover;
+    /// <summary>Orbit camera: a left click that did not turn the view.</summary>
+    public event Action<Point>? OrbitClicked;
+    /// <summary>A frame was drawn (the camera may have moved): what lies over the view follows.</summary>
+    public event Action? Drawn;
+    Point _downAt;
 
     public SceneView()
     {
@@ -395,6 +419,13 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
 
     public bool HasMesh(string key) { lock (_gate) return _data.ContainsKey(key); }
     public MeshInfo? Info(string key) { lock (_gate) return _info.GetValueOrDefault(key); }
+
+    readonly HashSet<string> _gone = [];
+    /// <summary>Let go of a mesh that is not on show (its memory, and the graphics card's on the next frame).</summary>
+    public void Forget(string key)
+    {
+        lock (_gate) { if (!_data.Remove(key)) return; _info.Remove(key); _dirty.Remove(key); _posDirty.Remove(key); _gone.Add(key); }
+    }
 
     static bool Sane(float v) => float.IsFinite(v) && MathF.Abs(v) < 1e6f;
 
@@ -478,11 +509,16 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     /// <summary>Test hook: turn the orbit camera (radians).</summary>
     public void SetOrbit(float yaw, float pitch) { _yaw = yaw; _pitch = pitch; Refresh(); }
 
+    /// <summary>The angle a model is framed from. Characters look the other way than props do: <see cref="Face"/> sees their front.</summary>
+    /// <remarks>(Angles of the mirrored space, <see cref="MirrorZ"/>: seen from there, a character's front is on the near side.)</remarks>
+    float _homeYaw = 0.7f, _homePitch = 0.45f;
+    public void Face(bool character) { _homeYaw = character ? 0.55f : MathF.PI - 0.7f; _homePitch = character ? 0.22f : 0.45f; }
+
     public void FrameBounds(Vector3 min, Vector3 max)
     {
         _target = Ed((min + max) * 0.5f);
         _radius = Math.Clamp((max - min).Length() * 0.5f, 1f, 200000f);
-        _dist = _radius * 2.6f; _yaw = 0.7f; _pitch = 0.45f;
+        _dist = _radius * 2.6f; _yaw = _homeYaw; _pitch = _homePitch;
         if (Mode == CameraMode.Fly)
         {
             _flyYaw = MathF.PI * 0.75f; _flyPitch = -0.4f;
@@ -926,6 +962,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     {
         try { Render(gl); }
         catch (Exception e) { _glError = e.Message; }
+        if (Drawn is { } d) Dispatcher.UIThread.Post(d);
     }
 
     void Render(GlInterface gl)
@@ -934,6 +971,8 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         List<Placed> items; Placed? sel; HashSet<Placed> also;
         lock (_gate)
         {
+            foreach (var k in _gone) if (!_data.ContainsKey(k) && _gpu.Remove(k, out var old)) foreach (var g in old) FreePart(gl, g);
+            _gone.Clear();
             foreach (var k in _dirty) if (_data.TryGetValue(k, out var d)) up.Add((k, d));
             foreach (var k in _posDirty) if (!_dirty.Contains(k) && _data.TryGetValue(k, out var d)) moved.Add((k, d));
             _dirty.Clear(); _posDirty.Clear();
@@ -997,6 +1036,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
             if (_blendFunc != null) gl.Disable(GL_BLEND);
         }
         DrawGizmo(gl);
+        DrawBones(gl);
         gl.BindVertexArray(0);
         gl.BindTexture(GL_TEXTURE_2D, 0);
         if (animating) RequestNextFrameRendering();
@@ -1010,7 +1050,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         if (!_gpu.TryGetValue(it.Key, out var parts)) return;
         foreach (var g in parts)
         {
-            if (faded is not null && FocusGroup is { } fg && g.Group != fg) { faded.Add((it, g)); continue; }
+            if (faded is not null && (SeeThrough || FocusGroup is { } fg && g.Group != fg)) { faded.Add((it, g)); continue; }
             if (faded is not null && (g.Blend || g.OnTop)) { _late.Add((it, g, g.Unlit ? 10f : mode)); continue; }
             DrawPart(gl, it, g, g.Unlit ? 10f : mode, fade: false);
         }
@@ -1081,14 +1121,14 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     {
         base.OnPointerPressed(e);
         var pp = e.GetCurrentPoint(this).Properties;
-        _last = e.GetPosition(this);
+        _last = _downAt = e.GetPosition(this);
         Focus();
         e.Pointer.Capture(this);
         if (Mode == CameraMode.Orbit)
         {
             _drag = pp.IsLeftButtonPressed;
             _pan = pp.IsRightButtonPressed || pp.IsMiddleButtonPressed;
-            if (e.ClickCount == 2) { _dist = _radius * 2.6f; _yaw = 0.7f; _pitch = 0.45f; Refresh(); }
+            if (e.ClickCount == 2) { _dist = _radius * 2.6f; _yaw = _homeYaw; _pitch = _homePitch; Refresh(); }
             return;
         }
         // fly: right (M2) looks, middle pans, left belongs to the editor
@@ -1102,6 +1142,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
     {
         base.OnPointerReleased(e);
         if (_drag && Mode == CameraMode.Fly && !_orbiting) SceneReleased?.Invoke(e.GetPosition(this));
+        if (_drag && Mode == CameraMode.Orbit && e.GetPosition(this) is var up && Math.Abs(up.X - _downAt.X) + Math.Abs(up.Y - _downAt.Y) < 4) OrbitClicked?.Invoke(up);
         _drag = _pan = _look = _orbiting = false;
         e.Pointer.Capture(null);
     }
@@ -1116,6 +1157,7 @@ public sealed unsafe class SceneView : OpenGlControlBase, Avalonia.Rendering.ICu
         {
             if (_drag) { _yaw -= dx * 0.01f; _pitch = Math.Clamp(_pitch + dy * 0.01f, -1.5f, 1.5f); Refresh(); }
             else if (_pan) { PanBy(dx, dy, _dist); Refresh(); }
+            else SceneHover?.Invoke(p);
             return;
         }
         if (_orbiting) { OrbitBy(dx, dy); Refresh(); return; }

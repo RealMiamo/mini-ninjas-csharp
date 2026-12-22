@@ -1,0 +1,16 @@
+<Project>
+  <!-- The C++ part of the in-game console: built when one of its files has changed, and linked INTO the dll (no file of its
+       own beside the game). Imported by Overlay.csproj; a test program can import it too. -->
+  <PropertyGroup>
+    <MnNativeDir>$(MSBuildThisFileDirectory)</MnNativeDir>
+    <MnNativeLib>$(MnNativeDir)bin\mn_native.lib</MnNativeLib>
+  </PropertyGroup>
+  <ItemGroup>
+    <MnNativeSource Include="$(MnNativeDir)*.cpp;$(MnNativeDir)*.h;$(MnNativeDir)*.hlsl;$(MnNativeDir)build.cmd" />
+    <DirectPInvoke Include="mn_native" />
+    <NativeLibrary Include="$(MnNativeLib)" />
+  </ItemGroup>
+  <Target Name="BuildMnNative" BeforeTargets="BeforeBuild;PrepareForILLink;IlcCompile;LinkNative" Inputs="@(MnNativeSource)" Outputs="$(MnNativeLib)">
+    <Exec Command="&quot;$(MnNativeDir)build.cmd&quot;" />
+  </Target>
+</Project>

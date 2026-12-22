@@ -1,6 +1,6 @@
 namespace MiniNinjas.Launcher.Skins;
 
-/// <summary>One thing of a ninja's that can wear a skin: the ninja, the weapon, the hat, the pack.</summary>
+/// <summary>One thing of a ninja's that can wear a skin: the ninja, the weapon, its holster, the hat, the pack.</summary>
 /// <param name="Key">"hiro.body", "hiro.weapon"... -- what the database stores, so it never changes.</param>
 /// <param name="Model">Which parts of the ninjas' model (subjects.json, by index) it is.</param>
 /// <param name="Slots">The texture slots a mod can paint for it (ModCompiler.SlotTex's names).</param>
@@ -19,9 +19,11 @@ public static class NinjaParts
     [
         new("hiro", "Hiro", "The young hero", [
             new("hiro.body", "Hiro", "ninja", [0, 1, 2, 3, 8], ["Hiro"]),
-            new("hiro.weapon", "Sword", "weapon", [15], ["Sword", "Holster"], "sword"),
+            new("hiro.weapon", "Sword", "weapon", [15], ["Sword"], "sword"),
+            // (a pick of its own since 2026-12-16: until then a skin for the sword took its holster's along)
+            new("hiro.holster", "Holster", "gear", [34], ["Holster"]),
             new("hiro.hat", "Hat", "gear", [10, 11], ["Hat"]),
-            new("hiro.pack", "Backpack", "gear", [4], ["Pack"], "pack"),
+            new("hiro.pack", "Backpack", "gear", [4, 7], ["Pack"], "pack"),
         ]),
         new("futo", "Futo", "The strong one", [
             new("futo.body", "Futo", "ninja", [17], ["Futo"]),

@@ -34,7 +34,12 @@ internal static class ServersMenuPage
 {
     const string MenuXml = "menu/frontend.xml";
 
-    static readonly PageKeeper Local = new(ServersPage.Local, () => [.. Servers.Scan().Where(e => e.Answered)]);
+    /// <summary>This computer's sessions, then the online ones this player may join.</summary>
+    static readonly PageKeeper Local = new(ServersPage.Local, () =>
+    {
+        OnlineServers.Refresh();
+        return [.. Servers.Scan().Where(e => e.Answered)];
+    });
     static readonly PageKeeper Lan = new(ServersPage.Lan, Servers.ScanLan);
     static readonly PageKeeper[] All = [Local, Lan];
 
@@ -46,6 +51,9 @@ internal static class ServersMenuPage
     static long _levelAskedAt = -100_000;
     static long _toldIgnored;
     static int _round;
+
+    /// <summary>The page was written again by itself once in this game (see <see cref="PageKeeper.Pass"/>).</summary>
+    static bool _filledOnce;
 
     /// <summary>The timer's pass and a Refresh must not both decide to write the page.</summary>
     static readonly object _passLock = new();
@@ -125,6 +133,7 @@ internal static class ServersMenuPage
         _atMenu = true;
         _round = 0;
         _searchDue = Environment.TickCount64 + 2000;        // let it finish parsing first
+        OnlineServers.AskSoon();
         foreach (var k in All) k.Forget();
     }
 
@@ -155,6 +164,7 @@ internal static class ServersMenuPage
     /// <summary>Refresh, pressed on the Servers page (<paramref name="lan"/> false) or the LAN page.</summary>
     public static void RefreshNow(bool lan)
     {
+        if (!lan) OnlineServers.AskSoon();
         new Thread(() =>
         {
             try { Pass(lan ? Lan : Local); } catch (Exception e) { Win32.Log("servers page: " + Where(e)); }
@@ -301,6 +311,7 @@ internal static class ServersMenuPage
         List<IntPtr> _noteAddr = [];
         string? _noteWas;
         int _noteRoom;
+        bool _saidProblem;
 
         /// <summary>A row that could not be found in memory is not searched for again before this.</summary>
         long _findDue;
@@ -322,11 +333,15 @@ internal static class ServersMenuPage
             _findDue = 0;
         }
 
-        string Label(ServerEntry e) => ServersPage.Label(new ServerRow
+        string Label(ServerEntry e) => ServersPage.Label(RowOf(e));
+
+        // ⚠ AN ONLINE ROW SAYS SO, for the reader and for MenuText: it finds a row by its whole text, so it must never
+        // read the same as a row of this computer's
+        ServerRow RowOf(ServerEntry e) => new()
         {
             Id = e.Id, Name = e.Name, Level = e.Level, Players = e.Players, Max = e.Max,
-            Host = Kind.ShowsHost ? e.Host : "",
-        });
+            Host = Kind.ShowsHost ? e.Host : e.Online ? "online" : "",
+        };
 
         /// <summary>The menu XML with this page written again from the last scan.</summary>
         public string WithPage(string xml)
@@ -338,11 +353,7 @@ internal static class ServersMenuPage
             end += "</Window>".Length;
             while (end < xml.Length && (xml[end] == '\r' || xml[end] == '\n')) end++;
 
-            var rows = _found.Take(ServersPage.MaxRows).Select(e => new ServerRow
-            {
-                Id = e.Id, Name = e.Name, Level = e.Level, Players = e.Players, Max = e.Max,
-                Host = Kind.ShowsHost ? e.Host : "",
-            }).ToList();
+            var rows = _found.Take(ServersPage.MaxRows).Select(RowOf).ToList();
             return xml[..start].TrimEnd(' ', '\t') + ServersPage.Build(rows, Kind).TrimStart('\n') + xml[end..];
         }
 
@@ -389,6 +400,18 @@ internal static class ServersMenuPage
                 if (!forced && page.Count == 0 && want > 0)
                 {
                     Win32.Log($"{Name}: the page has no rows and {want} session(s) are up — writing it");
+                    return true;
+                }
+
+                // ⚠ AND ONCE FOR THE ONLINE ONES. The launcher writes this computer's sessions on the page and knows no
+                // online ones, so with one of each up the page came up without the online row and said nothing about
+                // it (a page with rows has no note line). The first look after the menu comes up puts it right: the
+                // same blink as above, once in a game, never later under somebody's hands.
+                if (!forced && !_filledOnce && _round == 1
+                    && found.Exists(e => e.Online && !page.Exists(r => string.Equals(ServersPage.IdIn(r.Scene), e.Id, StringComparison.OrdinalIgnoreCase))))
+                {
+                    _filledOnce = true;
+                    Win32.Log($"{Name}: online servers are up that the page doesn't have — writing it");
                     return true;
                 }
 
@@ -450,6 +473,13 @@ internal static class ServersMenuPage
                     if (StillMenu(gen) && MenuText.Holds(a, was)) MenuText.Write(a, label, room);
                 _written[i] = label.Length > room - 1 ? label[..(room - 1)] : label;
                 done++;
+            }
+
+            // an empty page that should have had online servers says why
+            if (Kind == ServersPage.Local && page.Count == 0 && (OnlineServers.Problem.Length > 0 || _saidProblem))
+            {
+                _saidProblem = OnlineServers.Problem.Length > 0;
+                Note(gen, xml, _saidProblem ? OnlineServers.Problem : Kind.EmptyNote);
             }
 
             if (forced || done > 0)

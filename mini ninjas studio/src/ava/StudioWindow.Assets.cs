@@ -53,6 +53,7 @@ public partial class StudioWindow
         _palText = rows;
         if (lit >= 0 && lit < _palShown.Count) _pickedCode = _palShown[lit];
         _pickedTile = null;
+        _tiles.Clear(); _palMulti.Clear();
         if (_assetGrid is not null)
             _assetGrid.ItemsSource = Enumerable.Range(0, (_palShown.Count + AssetCols - 1) / AssetCols).ToList();
     }
@@ -124,17 +125,78 @@ public partial class StudioWindow
         };
         if (pick == _pickedCode) _pickedTile = tile;
         ToolTip.SetTip(tile, tip);
-        tile.PointerEntered += (_, _) => { if (tile != _pickedTile) tile.Background = TileHover; };
-        tile.PointerExited += (_, _) => { if (tile != _pickedTile) tile.Background = Brushes.Transparent; };
+        _tiles[pos] = tile;
+        if (_palMulti.Contains(pos)) tile.Background = TilePicked;
+        tile.PointerEntered += (_, _) => { if (tile != _pickedTile && !_palMulti.Contains(pos)) tile.Background = TileHover; };
+        tile.PointerExited += (_, _) => { if (tile != _pickedTile && !_palMulti.Contains(pos)) tile.Background = Brushes.Transparent; };
         int at = pos;
-        tile.PointerPressed += async (_, _) =>
+        ExportOnRightClick(tile, () => PaletteItems(at));
+        tile.PointerPressed += async (_, e) =>
         {
+            // ⚠ only the left button places a prop: the right one is for its menu
+            if (!e.GetCurrentPoint(tile).Properties.IsLeftButtonPressed) return;
+            bool ctrl = e.KeyModifiers.HasFlag(Avalonia.Input.KeyModifiers.Control), shift = e.KeyModifiers.HasFlag(Avalonia.Input.KeyModifiers.Shift);
+            if (ctrl || shift) { PickTiles(at, shift); return; }
+            ClearMulti();
+            _palAnchor = at;
             ClearPicked();
             _pickedTile = tile; _pickedCode = pick; tile.Background = TilePicked;
             _pickOverride = at;
             await StartPlacingSafe();
         };
         return tile;
+    }
+
+    // ── several tiles at once, to export them ───────────────────────────────────────────────
+
+    readonly Dictionary<int, Border> _tiles = [];
+    readonly HashSet<int> _palMulti = [];
+    int _palAnchor = -1;
+
+    void ClearMulti()
+    {
+        foreach (var p in _palMulti) if (_tiles.TryGetValue(p, out var t)) t.Background = Brushes.Transparent;
+        if (_palMulti.Count > 0) SetHint(_palState, "", "");
+        _palMulti.Clear();
+    }
+
+    /// <summary>Ctrl puts a tile in or takes it out, Shift takes everything from the last one to here.</summary>
+    void PickTiles(int at, bool range)
+    {
+        if (_ghost is not null) StopPlacing();
+        if (_palMulti.Count == 0 && _palAnchor >= 0 && AssetIdAt(_palAnchor) is not null) _palMulti.Add(_palAnchor);
+        ClearPicked();
+        if (range && _palAnchor >= 0) for (int p = Math.Min(at, _palAnchor); p <= Math.Max(at, _palAnchor); p++) { if (AssetIdAt(p) is not null) _palMulti.Add(p); }
+        else if (AssetIdAt(at) is not null && !_palMulti.Remove(at)) _palMulti.Add(at);
+        if (!range) _palAnchor = at;
+        foreach (var (p, t) in _tiles) t.Background = _palMulti.Contains(p) ? TilePicked : Brushes.Transparent;
+        SetHint(_palState, _palMulti.Count == 0 ? "" : $"{_palMulti.Count:N0} selected · right-click one to export them as FBX", "ok");
+    }
+
+    /// <summary>The asset a tile stands for, or null (the spawn point, the terrain).</summary>
+    (string Id, string Name)? AssetIdAt(int pos)
+    {
+        if (pos < 0 || pos >= _palShown.Count) return null;
+        int pick = _palShown[pos];
+        if (pick >= 0) return pick < _palNamed.Count ? (Str(_palNamed[pick], "id"), Str(_palNamed[pick], "name")) : null;
+        if (pick <= EnemyBase && EnemyBase - pick < Enemies.Kinds.Length) return EnemyBody(Enemies.Kinds[EnemyBase - pick].Key) is { } b ? (b, Enemies.Kinds[EnemyBase - pick].Label) : null;
+        if (pick <= BrkBase && _brkKinds is { } k && BrkBase - pick < k.Count) return k[BrkBase - pick].Asset is { } a ? (a, k[BrkBase - pick].Label) : null;
+        return null;
+    }
+
+    /// <summary>What a right click on a tile exports: every picked tile when it is one of them, else itself.</summary>
+    List<ExportItem> PaletteItems(int at)
+    {
+        var l = new List<ExportItem>();
+        var rows = _api.CatalogueRows(); var levels = ModelLevels();
+        foreach (var p in _palMulti.Contains(at) ? _palMulti.Order().ToList() : [at])
+        {
+            if (AssetIdAt(p) is not { } a) continue;
+            var (id, name) = a;
+            if (rows.FirstOrDefault(r => r.Id == id) is { } e) l.Add(new ExportItem(name, GameModels.LevelOf(levels, e), () => GameModels.Asset(levels, e, 0, name)));
+            else l.Add(new ExportItem(name, "", () => _api.EntityParts(id) is { } ep ? GameModels.FromParts(name, ep) : null));
+        }
+        return l;
     }
 
     static (string Text, string Colour) HitLabel(string hit) => hit switch
@@ -159,15 +221,17 @@ public partial class StudioWindow
     void StartCatalogueBuild(bool picturesOnly = false)
     {
         if (_catalogueBuilding is not null) return;
-        var game = _api.GamePath();
+        var game = _api.CleanGame();
         var assets = Path.Combine(Api.AppDir, "game assets");
         if (string.IsNullOrEmpty(game) || !Directory.Exists(Path.Combine(game, "Scenes", "Locations")))
         {
             SetHint(_palState, "Set the game folder in Settings first — the asset catalogue is read from the game's levels.", "warn");
+            if (!ArchiveMode) SetHint(_mState, "Set the game folder in Settings first — everything here is read from the game.", "warn");
             return;
         }
-        SetHint(_palState, picturesOnly ? "Redrawing the asset pictures (about half a minute, only once)…" : "Building the asset catalogue from the game (about a minute, only once)…", "ok");
-        void Say(string s) => Avalonia.Threading.Dispatcher.UIThread.Post(() => SetHint(_palState, s, "ok"));
+        void Both(string t, string kind) { SetHint(_palState, t, kind); if (!ArchiveMode) SetHint(_mState, t, kind); }
+        Both(picturesOnly ? "Redrawing the asset pictures (about half a minute, only once)…" : "Building the asset catalogue from the game (about a minute, only once)…", "ok");
+        void Say(string s) => Avalonia.Threading.Dispatcher.UIThread.Post(() => Both(s, "ok"));
         _catalogueBuilding = Task.Run(() =>
         {
             try
@@ -179,14 +243,15 @@ public partial class StudioWindow
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
                     lock (_thumbCache) _thumbCache.Clear();
-                    _palNamed = NamedProps(); FilterPalette();
+                    if (_levelView is not null) { _palNamed = NamedProps(); FilterPalette(); }
+                    NamedRefresh();
                     Toast(picturesOnly ? $"Asset pictures redrawn ({drawn:N0})" : "Asset catalogue built: " + line);
                 });
             }
             catch (Exception e)
             {
                 App.Log("catalogue build", e);
-                Avalonia.Threading.Dispatcher.UIThread.Post(() => SetHint(_palState, "The asset catalogue could not be built: " + e.Message, "warn"));
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => Both("The asset catalogue could not be built: " + e.Message, "warn"));
             }
             finally { _catalogueBuilding = null; }
         });

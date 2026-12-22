@@ -4,17 +4,6 @@ using MiniNinjas.Overlay.Mp;
 
 namespace MiniNinjas.Overlay.Console;
 
-/// <summary>One session, as the local registry lists it.</summary>
-internal sealed class ServerEntry
-{
-    public string Id = "", Name = "", Host = "127.0.0.1", Level = "", Mod = "";
-    public int Port, Players, Max;
-    public double Beat;
-    public bool Answered;
-
-    public IPEndPoint End => new(IPAddress.TryParse(Host, out var ip) ? ip : IPAddress.Loopback, Port);
-}
-
 /// <summary>
 /// Finding sessions to join, from inside the game.
 /// </summary>
@@ -86,14 +75,18 @@ internal static class Servers
         }
     }
 
-    /// <summary>Read the registry and ask every session what it is. -> what was found.</summary>
+    /// <summary>
+    /// Read the registry and ask every session what it is; the online servers as last heard come after them.
+    /// -> what was found.
+    /// </summary>
+    /// <remarks>⚠ The online ones are only ASKED FOR by the page's thread (<see cref="OnlineServers.Refresh"/>): this
+    /// runs on the game's own thread too, when a row is pressed.</remarks>
     public static List<ServerEntry> Scan()
     {
         var found = new List<ServerEntry>();
         try
         {
-            if (!Directory.Exists(Dir)) { _list = found; return found; }
-            foreach (var f in Directory.GetFiles(Dir, "*.json"))
+            foreach (var f in Directory.Exists(Dir) ? Directory.GetFiles(Dir, "*.json") : [])
             {
                 string text;
                 try { text = File.ReadAllText(f); }
@@ -130,6 +123,7 @@ internal static class Servers
         found.Sort((a, b) => a.Answered == b.Answered
             ? string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase)
             : (a.Answered ? -1 : 1));
+        found.AddRange(OnlineServers.Last);
         _list = found;
         return found;
     }
@@ -137,8 +131,11 @@ internal static class Servers
     /// <summary>`servers` — list what is out there.</summary>
     public static void List()
     {
+        OnlineServers.AskSoon();
+        OnlineServers.Refresh();
         var found = Scan();
         var lan = ScanLan();
+        if (OnlineServers.Problem.Length > 0) DevConsole.Log(OnlineServers.Problem);
         if (lan.Count > 0)
         {
             DevConsole.Log($"{lan.Count} session(s) on other computers:");
@@ -158,7 +155,7 @@ internal static class Servers
         {
             var e = found[i];
             DevConsole.Log($"  {i + 1}. {e.Name}  {e.Host}:{e.Port}  {e.Players}/{e.Max}" +
-                           (e.Level.Length > 0 ? $"  level {e.Level}" : "") +
+                           (e.Level.Length > 0 ? $"  level {e.Level}" : "") + (e.Online ? "  online" : "") +
                            (e.Answered ? "" : "   (no answer — probably gone)"));
         }
         DevConsole.Log("`join <number>` to join one.");
@@ -213,9 +210,13 @@ internal static class Servers
             Win32.Log("servers: join asked for a session that is no longer listed: " + id);
             return;
         }
-        MpClient.Start($"{e.Host}:{e.Port}",
-                       Options.PlayerName.Length > 0 ? Options.PlayerName : "player", DevConsole.Log);
+        Enter(e, Options.PlayerName.Length > 0 ? Options.PlayerName : "player");
     }
+
+    /// <summary>Into this session: an online one with a ticket, got when the session's own thread gets to it.</summary>
+    static void Enter(ServerEntry e, string name) =>
+        MpClient.Start($"{e.Host}:{e.Port}", name, DevConsole.Log,
+                       e.Online ? (out string why) => OnlineServers.Ticket(e.Id, out why) : null);
 
     public static void JoinById(string id, string levelFromPage)
     {
@@ -233,8 +234,7 @@ internal static class Servers
             return;
         }
 
-        MpClient.Start($"{e.Host}:{e.Port}", Options.PlayerName.Length > 0 ? Options.PlayerName : "player",
-                       DevConsole.Log);
+        Enter(e, Options.PlayerName.Length > 0 ? Options.PlayerName : "player");
 
         var level = (e.Answered && e.Level.Length > 0 ? e.Level : levelFromPage).Trim();
         if (level.Length == 0)
@@ -278,7 +278,7 @@ internal static class Servers
                 return;
             }
             var e = _list[n - 1];
-            MpClient.Start($"{e.Host}:{e.Port}", name, DevConsole.Log);
+            Enter(e, name);
             return;
         }
         MpClient.Start(what, name, DevConsole.Log);

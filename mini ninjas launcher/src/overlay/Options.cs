@@ -69,6 +69,51 @@ internal static class Options
     /// </summary>
     public static Dictionary<string, string> Looks { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The launcher's built-in "Snowballs" mod: <c>MN_SNOWBALLS=0</c> when it is off (and in Vanilla). A game started any
+    /// other way (the session server, an older launcher) keeps them.
+    /// </summary>
+    public static bool SnowballsOn => Environment.GetEnvironmentVariable("MN_SNOWBALLS") != "0";
+
+    /// <summary>
+    /// The launcher's built-in Vanilla Enhanced mod (<c>MN_ENHANCED=1</c>): in the game, each potion is drunk from its own
+    /// model (<see cref="Console.PotionInHand"/>). Off in a game started any other way.
+    /// </summary>
+    public static bool EnhancedOn => Environment.GetEnvironmentVariable("MN_ENHANCED") == "1";
+
+    /// <summary>
+    /// Items still being tested (the author 2026-12-23): the Flask of Strength, Flask of Ki, Flask of Iron Skin and Shadow Step are not in a
+    /// release overlay (<c>-p:ShipBuild=true</c>) -- never on, and their names and commands unknown. The Flask of Speed stays.
+    /// </summary>
+#if SHIP_BUILD
+    public static readonly bool TestItems = false;
+#else
+    public static readonly bool TestItems = true;
+#endif
+
+    /// <summary>The launcher's built-in Flask of Strength mod (<c>MN_FLASK_STRENGTH=1</c>, Console/FlaskItems.cs). Off in a game started any other way.</summary>
+    public static bool FlaskStrengthOn => TestItems && Environment.GetEnvironmentVariable("MN_FLASK_STRENGTH") == "1";
+
+    /// <summary>The launcher's built-in Flask of Speed mod (<c>MN_FLASK_SPEED=1</c>). Off in a game started any other way.</summary>
+    public static bool FlaskSpeedOn => Environment.GetEnvironmentVariable("MN_FLASK_SPEED") == "1";
+
+    /// <summary>The launcher's built-in Flask of Ki mod (<c>MN_FLASK_KI=1</c>). Off in a game started any other way.</summary>
+    public static bool FlaskKiOn => TestItems && Environment.GetEnvironmentVariable("MN_FLASK_KI") == "1";
+
+    /// <summary>The launcher's built-in Flask of Iron Skin mod (<c>MN_FLASK_IRON=1</c>). Off in a game started any other way.</summary>
+    public static bool FlaskIronOn => TestItems && Environment.GetEnvironmentVariable("MN_FLASK_IRON") == "1";
+
+    /// <summary>The launcher's built-in Shadow Step mod (<c>MN_SHADOW_STEP=1</c>). Off in a game started any other way.</summary>
+    public static bool ShadowStepOn => TestItems && Environment.GetEnvironmentVariable("MN_SHADOW_STEP") == "1";
+
+    public const string SnowballsOffText = "there are no snowballs this time: the Snowballs mod is off in the launcher";
+
+    /// <summary>
+    /// Console commands the launcher wants run at the start (<c>MN_START_COMMANDS</c>, <c>;</c> between them): the
+    /// settings of its Vanilla++ way of playing. Not saved anywhere: the next start without them is as before.
+    /// </summary>
+    public static string StartCommands => Environment.GetEnvironmentVariable("MN_START_COMMANDS") ?? "";
+
     /// <summary>The string as it arrived, for the log.</summary>
     public static string Raw { get; private set; } = "";
 

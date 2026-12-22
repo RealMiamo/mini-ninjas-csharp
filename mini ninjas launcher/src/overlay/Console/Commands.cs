@@ -49,7 +49,17 @@ internal static unsafe class Commands
     static readonly List<Cmd> _cmds = [];
     public static int Count => _cmds.Count;
 
-    static void Add(string name, string help, Action<string[]> run) => _cmds.Add(new Cmd(name, help, run));
+    static void Add(string name, string help, Action<string[]> run) { if (!NotShipped.Contains(name)) _cmds.Add(new Cmd(name, help, run)); }
+
+    /// <summary>
+    /// The commands of the items still being tested (the author 2026-12-23): not in a release overlay (<see cref="Options.TestItems"/>) -- not
+    /// added, not in show/reset or their usage, not completed.
+    /// </summary>
+    static readonly HashSet<string> NotShipped = Options.TestItems ? [] :
+        new(StringComparer.OrdinalIgnoreCase) { "flaskofstrengthdamage", "flaskofstrengthdammage", "flaskofkirefill", "flaskofironskinarmor", "shadowstepdistance" };
+
+    /// <summary>A usage line without what is not in this build.</summary>
+    static string Shipped(string usage) => NotShipped.Count == 0 ? usage : string.Join(" | ", usage.Split(" | ").Where(w => !NotShipped.Contains(w)));
 
     // ── commands mods add (ModApi) ─────────────────────────────────────────────────────────
     //
@@ -239,8 +249,15 @@ internal static unsafe class Commands
             int? want = null;
             if (tgt != "all")
             {
+                // the Flask of Strength and the Flask of Speed (two built-in mods): their kind is chosen in each level
+                if (FlaskItems.Which(tgt) is var flask && flask >= 0) { FlaskItems.Set(flask, val); return; }
                 want = Inventory.Resolve(tgt);
                 if (want is null) { DevConsole.Log($"unknown item: {tgt}  (type `set ` + Tab for the list)"); return; }
+                if (want == SnowballItem.Type)
+                {
+                    if (!Options.SnowballsOn) { DevConsole.Log(Options.SnowballsOffText); return; }
+                    Tpf.WorldDraw.Want(); SnowballItem.Set(val); return;      // (made when first wanted)
+                }
             }
             int n = Inventory.StackCount(inv), changed = 0;
             for (int i = 0; i < n; i++)
@@ -248,11 +265,16 @@ internal static unsafe class Commands
                 var st = Inventory.Stack(inv, i);
                 if ((nint)st <= 0x1000000) continue;
                 var (_, mx, ty) = Inventory.Read(st);
-                bool hit = tgt == "all" ? mx > 0 : ty == want;   // `all` fills every real slot
+                // `all` fills every real slot. ⚠ NOT OURS (the author 12-21: "when you are out of them you get an invisible item with the
+                // same supply as the snowball had on the set all command"): snowballs go through SnowballItem.Set below
+                bool hit = tgt == "all" ? mx > 0 && ty != SnowballItem.Type && !FlaskItems.IsFlask(ty) : ty == want;
                 if (!hit) continue;
                 Inventory.Arm(inv, player, st, ty, val, mx);
                 changed++;
             }
+            // ours are only in the bag once there were some. ("all" is all: the author 2026-12-20)
+            if (tgt == "all" && Options.SnowballsOn && (val > 0 || Inventory.Holds(inv, SnowballItem.Type))) { Tpf.WorldDraw.Want(); SnowballItem.Set(Math.Min(val, 99)); }
+            if (tgt == "all" && FlaskItems.On && (val > 0 || FlaskItems.Any)) FlaskItems.SetAll(Math.Min(val, 99));
             DevConsole.Log(changed == 0
                 ? $"set {tgt} = {val}: no matching slot (you may need to have picked it up once)"
                 : $"set {tgt} = {val}  ({changed} stack{(changed == 1 ? "" : "s")} set)");
@@ -289,7 +311,10 @@ internal static unsafe class Commands
         Add("samurai", "`samurai dump` - write every samurai's AI state (start, goals, tasks, patrol path) to samurai_dump.txt",
             a => { if (a.Length > 1 && a[1].ToLowerInvariant() == "dump") Mp.SamuraiDump.Run(); else DevConsole.Log("usage: samurai dump"); });
         Add("samurais", "`samurais` - the shared samurai health status (how many seen, dead, synced)",
-            a => { DevConsole.Log(Mp.EnemyHp.Status()); DevConsole.Log(Mp.SamuraiOrders.Status()); });
+            a => { DevConsole.Log(Mp.EnemyHp.Status()); DevConsole.Log(Mp.EnemyHits.Status()); DevConsole.Log(Mp.SamuraiOrders.Status()); });
+
+        Add("snowpile", "`snowpile` - a snow pile in front of you; Space beside it takes a snowball (3 in each): an item of its own, thrown like a cherry bomb; `clear`, `bright <percent>`, `look <game|own>` (the level's shaders or its own), `show`; `list` (where each one is), `save` (the ones you put down stay in the level, with the Snowballs mod on), `unsave` (takes the saved one nearest to you out)",
+            a => SnowPile.Run(a));
 
         Add("costume", "`costume master|tengu|tengu_winged|tengu_wanderer|villager|<model id>|off` - what the OTHER players see you as (multiplayer)",
             a => Mp.Costume.Run(a));
@@ -398,6 +423,16 @@ internal static unsafe class Commands
             CherryBombDamage.Override = damage;
             DevConsole.Log($"Cherry Bomb base damage = {CherryBombDamage.Status}");
         });
+
+        Add("snowballdammage", "`snowballdammage <damage>` - how much a snowball takes (normal: 20; an ordinary samurai has 50); show/reset supported", SnowballThrow.RunDamage);
+        Add("snowballdamage", "the same as `snowballdammage`", SnowballThrow.RunDamage);
+        Add("flaskofstrengthdamage", "`flaskofstrengthdamage <percent>` - how much more damage the Flask of Strength gives, blows and shots (normal: 10); show/reset supported", FlaskItems.RunStrength);
+        Add("flaskofstrengthdammage", "the same as `flaskofstrengthdamage`", FlaskItems.RunStrength);
+        Add("flaskofspeedboost", "`flaskofspeedboost <percent>` - how much faster the Flask of Speed makes you run, attack and aim (normal: 10); show/reset supported", FlaskItems.RunSpeed);
+        Add("flaskofkirefill", "`flaskofkirefill <percent>` - how much of the Ki meter the Flask of Ki fills each second while it works (normal: 10); show/reset supported", a => FlaskItems.Run(FlaskItems.Ki, a));
+        Add("flaskofironskinarmor", "`flaskofironskinarmor <percent>` - how much less damage you take while the Flask of Iron Skin works (normal: 50); show/reset supported", a => FlaskItems.Run(FlaskItems.Iron, a));
+        Add("shadowstepdistance", "`shadowstepdistance <meters>` - how far Shadow Step takes you (normal: 6); show/reset supported", a => FlaskItems.Run(FlaskItems.Step, a));
+        Add("snowballstunduration", "`snowballstunduration <seconds>` - how long a snowball makes them dizzy (0 = not at all); show/reset supported", SnowballThrow.RunStun);
 
         Add("caltropsdamage", "`caltropsdamage <damage>` - set Caltrops packet damage; show/reset supported", a =>
         {
@@ -610,12 +645,20 @@ internal static unsafe class Commands
         Add("show", "`show <thing|all>` - the current values", a =>
         {
             var w = a.Length > 1 ? a[1].ToLowerInvariant() : "";
+            if (NotShipped.Contains(w)) w = "?";
             switch (w)
             {
                 case "stamina": ShowStamina(); return;
                 case "damagetakenmultiplier" or "dtm": ShowDtm(); return;
                 case "cherrybombdamage": DevConsole.Log($"Cherry Bomb damage = {CherryBombDamage.Status}"); return;
                 case "caltropsdamage": CaltropsDamage.LogStatus(); return;
+                case "snowballdammage" or "snowballdamage": DevConsole.Log(SnowballThrow.DamageText); return;
+                case "snowballstunduration": DevConsole.Log(SnowballThrow.StunText); return;
+                case "flaskofstrengthdamage" or "flaskofstrengthdammage": DevConsole.Log(FlaskItems.StrengthText); return;
+                case "flaskofspeedboost": DevConsole.Log(FlaskItems.SpeedText); return;
+                case "flaskofkirefill": DevConsole.Log(FlaskItems.TextOf(FlaskItems.Ki)); return;
+                case "flaskofironskinarmor": DevConsole.Log(FlaskItems.TextOf(FlaskItems.Iron)); return;
+                case "shadowstepdistance": DevConsole.Log(FlaskItems.TextOf(FlaskItems.Step)); return;
                 case "timebombdamage": DevConsole.Log(CherryBombDamage.TimeBombTrace); return;
                 case "health" or "maxhealth": ShowHealth(); return;
                 case "hardcoremode" or "hardcore":
@@ -636,13 +679,21 @@ internal static unsafe class Commands
                     DevConsole.Log($"Cherry Bomb damage = {CherryBombDamage.Status}");
                     CaltropsDamage.LogStatus();
                     DevConsole.Log(CherryBombDamage.TimeBombTrace);
+                    DevConsole.Log(SnowballThrow.DamageText); DevConsole.Log(SnowballThrow.StunText);
+                    if (NotShipped.Count == 0) DevConsole.Log(FlaskItems.StrengthText);
+                    DevConsole.Log(FlaskItems.SpeedText);
+                    if (NotShipped.Count == 0)
+                    {
+                        DevConsole.Log(FlaskItems.TextOf(FlaskItems.Ki)); DevConsole.Log(FlaskItems.TextOf(FlaskItems.Iron));
+                        DevConsole.Log(FlaskItems.TextOf(FlaskItems.Step));
+                    }
                     DevConsole.Log($"hardcore mode = {(Tuning.Hardcore ? "ON" : "off")}");
                     DevConsole.Log($"max_fps = {FpsText()}");
                     ShurikenSpeed.Show();
                     Binds.List();
                     return;
                 default:
-                    DevConsole.Log("usage: show fov | pov | camera | stamina | damagetakenmultiplier | cherrybombdamage | caltropsdamage | timebombdamage | maxhealth | hardcoremode | max_fps | shurikenspeed | slowdown | binds | all");
+                    DevConsole.Log(Shipped("usage: show fov | pov | camera | stamina | damagetakenmultiplier | cherrybombdamage | caltropsdamage | timebombdamage | snowballdammage | snowballstunduration | flaskofstrengthdamage | flaskofspeedboost | flaskofkirefill | flaskofironskinarmor | shadowstepdistance | maxhealth | hardcoremode | max_fps | shurikenspeed | slowdown | binds | all"));
                     return;
             }
         });
@@ -660,6 +711,15 @@ internal static unsafe class Commands
                 ["cherrybombdamage"] = CherryBombDamage.Reset,
                 ["caltropsdamage"] = CaltropsDamage.Reset,
                 ["timebombdamage"] = CherryBombDamage.ResetTimeBomb,
+                ["snowballdammage"] = SnowballThrow.ResetDamage,
+                ["snowballdamage"] = SnowballThrow.ResetDamage,
+                ["snowballstunduration"] = SnowballThrow.ResetStun,
+                ["flaskofstrengthdamage"] = FlaskItems.ResetStrength,
+                ["flaskofstrengthdammage"] = FlaskItems.ResetStrength,
+                ["flaskofspeedboost"] = FlaskItems.ResetSpeed,
+                ["flaskofkirefill"] = () => FlaskItems.Reset(FlaskItems.Ki),
+                ["flaskofironskinarmor"] = () => FlaskItems.Reset(FlaskItems.Iron),
+                ["shadowstepdistance"] = () => FlaskItems.Reset(FlaskItems.Step),
                 ["maxhealth"] = () => Tuning.SetMax(null),
                 ["hardcoremode"] = () => { Tuning.Hardcore = false; Tuning.SetMax(null); },
                 ["fov"] = Camera.ResetFov,
@@ -673,13 +733,14 @@ internal static unsafe class Commands
                 ["bodyshot"] = ArrowDamage.Reset,
                 ["dartdamage"] = ArrowDamage.ResetDart,
             };
+            foreach (var k in NotShipped) R.Remove(k);
             if (w == "all")
             {
                 foreach (var f in R.Values) f();
-                DevConsole.Log("all settings reset (fov, pov, camera, max_fps, stamina, damage-taken, bomb damage, max health, hardcore mode, binds, shuriken speed probe)"); return;
+                DevConsole.Log("all settings reset (fov, pov, camera, max_fps, stamina, damage-taken, bomb damage, snowballs, flasks, max health, hardcore mode, binds, shuriken speed probe)"); return;
             }
             if (R.TryGetValue(w, out var act)) { act(); DevConsole.Log($"{w} reset to default"); return; }
-            DevConsole.Log("usage: reset fov | pov | camera | max_fps | stamina | damagetakenmultiplier | cherrybombdamage | caltropsdamage | timebombdamage | maxhealth | hardcoremode | binds | shurikenspeed | slowdown | all");
+            DevConsole.Log(Shipped("usage: reset fov | pov | camera | max_fps | stamina | damagetakenmultiplier | cherrybombdamage | caltropsdamage | timebombdamage | snowballdammage | snowballstunduration | flaskofstrengthdamage | flaskofspeedboost | flaskofkirefill | flaskofironskinarmor | shadowstepdistance | maxhealth | hardcoremode | binds | shurikenspeed | slowdown | all"));
         });
 
         Add("shurikenspeed","`<m/s>|start|show|stop|reset` - set or measure shuriken flight speed", a =>
@@ -772,6 +833,12 @@ internal static unsafe class Commands
             }
             var (ok, msg) = Binds.Register(a[1], string.Join(" ", a[2..]));
             DevConsole.Log(msg);
+        });
+
+        Add("screenshot", "`screenshot` - a picture of the game in the launcher's screenshots folder (without the console); `bind f12 screenshot` takes one with a key", a =>
+        {
+            if (a.Length > 1) { DevConsole.Log("usage: screenshot   (and bind <key> screenshot to take them with a key, e.g. bind f12 screenshot)"); return; }
+            Screenshot.Want();
         });
 
         Add("unbind", "`unbind <key>` or `unbind all`", a =>
@@ -957,19 +1024,28 @@ internal static unsafe class Commands
         ["show"] = ["fov", "pov", "camera", "all"],
         ["achievement"] = [],
         ["load"] = [.. Levels.Keys.OrderBy(k => k)],
-        ["set"] = ["all", .. Inventory.Items.Keys.OrderBy(k => k), .. Levels.Keys.Where(k => k.StartsWith('c')).OrderBy(k => k)],
+        ["set"] = ["all", .. Inventory.Items.Keys.Concat(FlaskItems.Names).OrderBy(k => k), .. Levels.Keys.Where(k => k.StartsWith('c')).OrderBy(k => k)],
         ["cap"] = ["all", .. Inventory.Items.Keys.OrderBy(k => k)],
         ["stamina"] = ["drain", "recover", "delay", "show", "off"],
         ["damagetakenmultiplier"] = ["show", "off"],
         ["cherrybombdamage"] = ["show", "reset"],
         ["caltropsdamage"] = ["show", "reset"],
         ["timebombdamage"] = ["show", "reset"],
+        ["snowballdammage"] = ["show", "reset"],
+        ["snowballdamage"] = ["show", "reset"],
+        ["snowballstunduration"] = ["show", "reset"],
+        ["flaskofstrengthdamage"] = ["show", "reset"],
+        ["flaskofstrengthdammage"] = ["show", "reset"],
+        ["flaskofspeedboost"] = ["show", "reset"],
+        ["flaskofkirefill"] = ["show", "reset"],
+        ["flaskofironskinarmor"] = ["show", "reset"],
+        ["shadowstepdistance"] = ["show", "reset"],
         ["hardcoremode"] = ["enable", "disable"],
         ["max_fps"] = ["reset"],
-        ["show"] = ["all", "fov", "pov", "camera", "stamina", "damagetakenmultiplier", "cherrybombdamage", "caltropsdamage", "timebombdamage", "maxhealth",
-                    "hardcoremode", "max_fps", "shurikenspeed", "slowdown", "mp", "binds"],
+        ["show"] = ["all", "fov", "pov", "camera", "stamina", "damagetakenmultiplier", "cherrybombdamage", "caltropsdamage", "timebombdamage", "snowballdammage", "snowballstunduration", "flaskofstrengthdamage", "flaskofspeedboost", "flaskofkirefill",
+                    "flaskofironskinarmor", "shadowstepdistance", "maxhealth", "hardcoremode", "max_fps", "shurikenspeed", "slowdown", "mp", "binds"],
         ["reset"] = ["all", "fov", "pov", "camera", "max_fps", "stamina", "damagetakenmultiplier", "cherrybombdamage", "caltropsdamage",
-                     "timebombdamage", "maxhealth", "hardcoremode", "binds", "shurikenspeed", "slowdown"],
+                     "timebombdamage", "snowballdammage", "snowballstunduration", "flaskofstrengthdamage", "flaskofspeedboost", "flaskofkirefill", "flaskofironskinarmor", "shadowstepdistance", "maxhealth", "hardcoremode", "binds", "shurikenspeed", "slowdown"],
         ["shurikenspeed"] = ["start", "show", "stop", "reset"],
         ["slowdown"] = ["off", "on", "show"],
         ["join"] = [],
@@ -993,6 +1069,7 @@ internal static unsafe class Commands
         ["dartdamage"] = ["show", "reset", "50", "200"],
         ["display"] = ["speedrun"],
         ["respawn"] = ["samurais"],
+        ["snowpile"] = ["list", "save", "unsave", "clear", "bright", "look", "show"],
         ["costume"] = Mp.Costume.Names,
         ["p2"] = ["swap", "mirror", "yaw", "park", "nodust", "noitems", "nocloth", "noswitchfx", "nofx", "wallfx", "grouppos", "movenotice", "underplayer"],
         ["samurai"] = ["dump"],
@@ -1022,7 +1099,7 @@ internal static unsafe class Commands
         // complete suggestion in game but it did load")
         if (string.Equals(cmd, "load", StringComparison.OrdinalIgnoreCase)) return [.. CustomLevelNames(), .. _subs["load"]];
         if (cmd.ToLowerInvariant() is "tp" or "teleport") return Position.MarkNames;
-        return _subs.TryGetValue(cmd, out var v) ? v : [];
+        return _subs.TryGetValue(cmd, out var v) ? NotShipped.Count == 0 ? v : [.. v.Where(s => !NotShipped.Contains(s))] : [];
     }
 
     static string[] _customLevels = [];

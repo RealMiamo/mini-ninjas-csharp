@@ -168,6 +168,7 @@ internal static unsafe class Renderer
         // so a server level change was queued (`load c07_night_castle`) and NEVER ran. Same for any
         // command a server rule or a wait queued.
         Console.DevConsole.RunDeferred();
+        Console.Screenshot.Expire();
 
         if (!DeviceReady(device)) return;
         // ⚠ THE FONT AND THE TARGET CHECK COME FIRST. They used to sit behind "is anything
@@ -175,6 +176,9 @@ internal static unsafe class Renderer
         // popup — and made "nothing is queued" indistinguishable from "the draw is invisible".
         if (!EnsureFont(device)) return;
         if (!IsPresentTarget(device)) return;
+        // ⚠ BEFORE ANYTHING OF OURS IS DRAWN: the frame target holds the game's world and HUD now, and none of the
+        // overlay. A screenshot taken here has no console in it without the console ever being hidden.
+        try { Console.Screenshot.Take(device); } catch { }
 
         // A fixed marker, on every frame, while OVERLAY_MARKER exists beside the game. This is
         // the one thing that separates "drawing does not show" from "the popup is mispositioned".
@@ -191,9 +195,13 @@ internal static unsafe class Renderer
         Console.DevConsole.Tick();
         Console.Speedrun.Tick();
         Console.Speedrun.Draw();        // under the console, so an open console covers it
-        if (Console.DevConsole.Open) Console.ConsoleView.Draw();
+        Console.SnowPile.Draw();
+        Console.InventoryPages.Draw();  // "Items: page 1 of 2" while the inventory shows a scroll with pages
+        if (Console.Screenshot.Note is { } shot) Text(shot, 20, _h - 48, 0xFFE6E6E6);
+        bool console = Console.DevConsole.Open;
+        if (console) Console.ConsoleView.Draw();
         // the panel belongs to the console: it is reachable only while the console has the input
-        if (Console.DevConsole.Open) Shading.ShadingPanel.Draw();
+        if (console) Shading.ShadingPanel.Draw();
 
         List<Item> live;
         lock (_gate)
@@ -463,6 +471,21 @@ internal static unsafe class Renderer
             rect[0] = x; rect[1] = y; rect[2] = x + 4000; rect[3] = y + 200;
             call(font, IntPtr.Zero, p, -1, rect, DT_NOCLIP, colour);
         }
+    }
+
+    /// <summary>A line in the middle of the screen's width, in the popup's big face.</summary>
+    public static void Centered(string s, int y, uint colour)
+    {
+        if (_drawText == IntPtr.Zero) return;
+        var rect = stackalloc int[4];
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, char*, int, int*, uint, uint, int>)_drawText;
+        fixed (char* p = s)
+            for (int k = 0; k < 2; k++)                     // a shadow, then the line
+            {
+                int d = k == 0 ? 2 : 0;
+                rect[0] = d; rect[1] = y + d; rect[2] = _w + d; rect[3] = y + 200;
+                fn(_font, IntPtr.Zero, p, -1, rect, DT_NOCLIP | 1 /* DT_CENTER */, k == 0 ? 0xD0000000 : colour);
+            }
     }
 
     static void Text(string s, int x, int y, uint colour)

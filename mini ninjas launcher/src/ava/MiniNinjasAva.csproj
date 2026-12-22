@@ -54,4 +54,9 @@
     <PackageReference Include="Avalonia.Diagnostics" Version="11.3.*" Condition="'$(Configuration)'=='Debug'" />
   </ItemGroup>
 
+  <!-- a RELEASE build: `dotnet publish -c Release -p:ShipBuild=true` leaves out what is still a test (SHIP_BUILD) -->
+  <PropertyGroup Condition="'$(ShipBuild)'=='true'">
+    <DefineConstants>$(DefineConstants);SHIP_BUILD</DefineConstants>
+  </PropertyGroup>
+
 </Project>

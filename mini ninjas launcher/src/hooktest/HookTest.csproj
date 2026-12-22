@@ -18,8 +18,17 @@
     <Compile Include="SamuraiTrackTests.cs" />
     <Compile Include="Stubs.cs" />
     <Compile Include="../overlay/Mp/SamuraiTrack.cs" />
+    <Compile Include="../overlay/Mp/SendClock.cs" />
     <Compile Include="../overlay/Options.cs" />
     <Compile Include="../overlay/Mp/Json.cs" />
+    <Compile Include="OnlineTests.cs" />
+    <Compile Include="DrawTests.cs" />
+    <Compile Include="../overlay/Tpf/LiveDraw.cs" />
+    <Compile Include="../../../core/LiveLooksFile.cs" />
+    <Compile Include="../overlay/Web.cs" />
+    <Compile Include="../overlay/Console/OnlineServers.cs" />
+    <Compile Include="../shared/GamePass.cs" />
+    <Compile Include="../shared/ServersPage.cs" />
     <Compile Include="../overlay/Hooking/Ldasm.cs" />
     <Compile Include="../overlay/Hooking/Detour.cs" />
     <Compile Include="../overlay/Hooking/Mem.cs" />

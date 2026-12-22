@@ -13,12 +13,14 @@ namespace MiniNinjas.Launcher.Skins;
 /// <summary>One skin: what one mod does to one thing of one ninja's. A mod that repaints four things is four skins.</summary>
 /// <param name="Id">"evil_hero_mod.zip|hiro.weapon"; the game's own look is "default|hiro.weapon".</param>
 /// <param name="Part">What it goes on (<see cref="NinjaPart.Key"/>).</param>
-/// <param name="How">"game", "paint" (a picture), "model" (another shape, maybe with its picture), "texmod" (a texture pack), "character" (somebody else in the game: no mod, see <see cref="CharacterSkins"/>), "held" (somebody else's weapon: no mod either, <see cref="WeaponSkins"/>), "coloured" (the ninja's own in other colours, <see cref="ColourSkins"/>).</param>
+/// <param name="How">"game", "paint" (a picture), "model" (another shape, maybe with its picture), "texmod" (a texture pack), "character" (somebody else in the game: no mod, see <see cref="CharacterSkins"/>), "held" (somebody else's weapon: no mod either, <see cref="WeaponSkins"/>), "coloured" (the ninja's own in other colours, <see cref="ColourSkins"/>), "body" (a mod's body for the ninja: its own model from Mod Studio, or a look of the game's it names).</param>
 /// <param name="Print">A fingerprint of the look itself, so the same skin kept twice (a pack and a zip of it) shows once.</param>
 public sealed record SkinRow(string Id, string Part, string Name, string Author, string File, string How, DateTime Added, string Print = "")
 {
     /// <summary>Is it somebody else's in the game: not the ninja's own, and not out of a mod?</summary>
     public bool Borrowed => How is "character" or "held" or "coloured";
+    /// <summary>Is it from the phone game (<see cref="MobileOutfits"/>)?</summary>
+    public bool Mobile => Id.StartsWith("game|mobile_", StringComparison.Ordinal);
     /// <summary>Is it one somebody made here (<see cref="PresetRow"/>)?</summary>
     public bool Preset => Id.StartsWith("preset|", StringComparison.Ordinal);
     /// <summary>Is it the one to try colours on (<see cref="Presets.Custom"/>)?</summary>
@@ -103,16 +105,22 @@ public sealed class SkinInventory
     // ── what there is ───────────────────────────────────────────────────────────────────────
 
     /// <summary>The skins for one thing, the game's own look first.</summary>
+    /// <remarks>
+    /// ⚠ The "Custom ..." tile (make your own color) is ALWAYS RIGHT AFTER DEFAULT, before the presets made from it, whatever
+    /// they are called (the author 2026-12-21: "i want the make custom suit too be sitting on the right of default independent of
+    /// name just allways on the right next too default").
+    /// </remarks>
     public List<SkinRow> For(string part)
     {
+        SkinRow[] custom = Presets.Can(part) ? [ColourSkins.Row(Custom(part))] : [];
         // ⚠ multiplayer: the game's own things only, locked until the account owns them (the author 2026-12-14: "all unlockiables are
         // the default inventory items only ofc not showing external mods"); a preset needs its custom color
-        if (Multiplayer) return [Default(part), .. Owns(CustomItem(part)) ? Saved(part) : [], .. Items(part)];
+        if (Multiplayer) return [Default(part), .. custom, .. Owns(CustomItem(part)) ? Saved(part) : [], .. Items(part).Skip(custom.Length)];
         var worn = Worn(part).Id;
         // the same look twice is one skin: the one that is worn, else the one that says who made it
         var mine = _skins.Where(s => s.Part == part).GroupBy(s => s.Print.Length > 0 ? s.Print : s.Id)
                          .Select(g => g.OrderByDescending(s => s.Id == worn).ThenByDescending(s => s.Author.Length > 0).ThenBy(s => s.File, StringComparer.OrdinalIgnoreCase).First());
-        return [Default(part), .. Saved(part), .. Presets.Can(part) ? [ColourSkins.Row(Custom(part))] : Array.Empty<SkinRow>(), .. Borrowed.Where(r => r.Part == part), .. mine.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ThenBy(s => s.File, StringComparer.OrdinalIgnoreCase)];
+        return [Default(part), .. custom, .. Saved(part), .. Borrowed.Where(r => r.Part == part), .. mine.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ThenBy(s => s.File, StringComparer.OrdinalIgnoreCase)];
     }
 
     /// <summary>The skin one thing is wearing.</summary>
@@ -124,8 +132,10 @@ public sealed class SkinInventory
         id.StartsWith("game|", StringComparison.Ordinal) ? Borrowed.FirstOrDefault(r => r.Id == id) :
         id.StartsWith("preset|", StringComparison.Ordinal) ? (Preset(id) is { } p ? ColourSkins.Row(p) : null) : _skins.Get(id);
 
-    /// <summary>What other people in the game look like and carry.</summary>
-    static readonly SkinRow[] Borrowed = [.. CharacterSkins.All.Select(c => c.Row), .. WeaponSkins.All.Select(w => w.Row), .. ColourSkins.All];
+    /// <summary>What other people in the game look like and carry, and the phone game's when its file is here.</summary>
+    SkinRow[] Borrowed => MobileOutfits.Here(_appDir) ? Everything : OfThisGame;
+    static readonly SkinRow[] Everything = [.. CharacterSkins.All.Select(c => c.Row), .. WeaponSkins.All.Select(w => w.Row), .. ColourSkins.All];
+    static readonly SkinRow[] OfThisGame = [.. Everything.Where(r => !r.Mobile)];
 
     // ── multiplayer items ───────────────────────────────────────────────────────────────────
 
@@ -135,9 +145,13 @@ public sealed class SkinInventory
     /// </summary>
     public OnlineItems? Online { get; set; }
 
-    /// <summary>The unlockables of one thing: its custom color, then the game's own things it can borrow.</summary>
+    /// <summary>
+    /// The unlockables of one thing: its custom color, then the game's own things it can borrow. ⚠ Nothing from outside this
+    /// game (the author 2026-12-14: "all unlockiables are the default inventory items only"): not the phone game's outfits either, and
+    /// so no holsters.
+    /// </summary>
     public List<SkinRow> Items(string part) =>
-        [.. Presets.Can(part) ? [ColourSkins.Row(Custom(part))] : Array.Empty<SkinRow>(), .. Borrowed.Where(r => r.Part == part)];
+        [.. Presets.Can(part) ? [ColourSkins.Row(Custom(part))] : Array.Empty<SkinRow>(), .. OfThisGame.Where(r => r.Part == part && part != "hiro.holster")];
 
     /// <summary>Every unlockable there is, ninja by ninja.</summary>
     public List<SkinRow> Items() => [.. NinjaParts.Parts.SelectMany(p => Items(p.Key))];
@@ -194,8 +208,8 @@ public sealed class SkinInventory
         // ⚠ not under the lock: it takes seconds, and the window waits on that lock when a mod is ticked
         var models = NinjaModels.Load(gamePath, Path.Combine(_appDir, "cache", "ninjas"), say);
         // the Tengus and whoever else (a game without them still has the ninjas)
-        foreach (var l in CharacterSkins.All) try { CharacterSkins.Get(_appDir, gamePath, l.Who, l.Key); } catch { }
-        foreach (var l in WeaponSkins.All) try { WeaponSkins.Get(_appDir, gamePath, l.Weapon, l.Key); } catch { }
+        foreach (var l in CharacterSkins.All.Where(l => l.Paint is null && (!l.Mobile || MobileOutfits.Here(_appDir)))) try { CharacterSkins.Get(_appDir, gamePath, l.Who, l.Key); } catch { }
+        foreach (var l in WeaponSkins.All.Where(l => !l.Mobile)) try { WeaponSkins.Get(_appDir, gamePath, l.Weapon, l.Key); } catch { }
         lock (_gate)
         {
             Models = models; Game = gamePath;
@@ -210,19 +224,19 @@ public sealed class SkinInventory
     {
         lock (_gate)
         {
-            var here = Directory.Exists(_modsDir)
-                ? Directory.EnumerateFiles(_modsDir).Where(f => f.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase)).ToList()
-                : [];
-            var names = here.Select(f => Path.GetFileName(f)!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // (the mods in the packs too, by their ids: "Pack/…/x.zip", ModPacks)
+            var here = ModPacks.AllMods(_modsDir).ToList();
+            var names = here.Select(f => ModPacks.IdOf(_modsDir, f)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var gone in _files.Where(f => !names.Contains(f.File))) Drop(gone.File);
 
             foreach (var path in here)
             {
-                var fn = Path.GetFileName(path);
+                var fn = ModPacks.IdOf(_modsDir, path);
                 var fi = new FileInfo(path);
                 bool pack = Api.IsTpf(path);
                 // "?": a texture pack seen before the game was read, so what it repaints is not known yet
-                var stamp = $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}" + (pack && Models is null ? "?" : "");
+                // (2: the holster is a thing of its own, so every mod is looked through once more. 3: a mod's own body is a skin)
+                var stamp = $"3:{fi.Length}:{fi.LastWriteTimeUtc.Ticks}" + (pack && Models is null ? "?" : "");
                 if (_files.Get(fn)?.Stamp is { } had && (had == stamp || had == stamp.TrimEnd('?'))) continue;
                 List<SkinRow> rows;
                 try { rows = pack ? FromPack(path, fn) : FromMod(path, fn); }
@@ -235,9 +249,29 @@ public sealed class SkinInventory
                     _files.Put(new(fn, stamp));
                 });
             }
+            Holsters();
             foreach (var w in _worn.Where(w => Get(w.Skin) is null)) _worn.Remove(w.Part);
         }
         Notice();
+    }
+
+    /// <summary>
+    /// Once: whoever wears a mod's sword keeps that mod's holster on. They were one skin until 2026-12-16; now the holster is a
+    /// pick of its own, and it would have gone back to the game's.
+    /// </summary>
+    void Holsters()
+    {
+        const string sword = "hiro.weapon", holster = "hiro.holster", done = "holsters";
+        if (_notes.Get(done) is not null) return;
+        string? With(string? skin) => skin is not null && _skins.Get(skin) is { } s && _skins.Get($"{s.File}|{holster}") is { } h ? h.Id : null;
+        _db.Together(() =>
+        {
+            if (_worn.Get(holster) is null && With(_worn.Get(sword)?.Skin) is { } now) _worn.Put(new(holster, now));
+            // the singleplayer set, put away while the multiplayer one is on
+            if (_notes.Get(Side(false)) is { } away && away.Value.Split('\n').Select(l => l.Split('\t')).FirstOrDefault(l => l[0] == sword) is [_, var skin] && !away.Value.Contains(holster + "\t") && With(skin) is { } then)
+                _notes.Put(away with { Value = away.Value + "\n" + holster + "\t" + then });
+            _notes.Put(new(done, "1"));
+        });
     }
 
     void Drop(string file) => _db.Together(() =>
@@ -258,6 +292,10 @@ public sealed class SkinInventory
         var how = new Dictionary<string, string>();
         foreach (var t in ch.textures ?? []) if (NinjaParts.BySlot(t.slot) is { } p) how[p.Key] = "paint";
         foreach (var k in (ch.meshes ?? []).Keys) if (NinjaParts.ByMesh(k) is { } p) how[p.Key] = "model";
+        // a body of the mod's own (Mod Studio, the author 2026-12-22: "not seeing the custom model in my inventory")
+        foreach (var who in (ch.characters ?? []).Keys) if (NinjaParts.Part(who + ".body") is { } p) how[p.Key] = "body";
+        // a ninja with a side of their picture each (Unmirror), with the game's own colours or the mod's
+        foreach (var who in ch.unmirror ?? []) if (Unmirror.Slots.TryGetValue(who, out var sl) && NinjaParts.BySlot(sl) is { } p) how.TryAdd(p.Key, "paint");
         var name = string.IsNullOrWhiteSpace(m.Manifest.name) ? Path.GetFileNameWithoutExtension(fn) : m.Manifest.name.Trim();
         string Print(NinjaPart p)
         {
@@ -266,6 +304,10 @@ public sealed class SkinInventory
             if (p.Mesh is { } mk && ch.meshes?.TryGetValue(mk, out var me) == true && me.ValueKind == JsonValueKind.Object)
                 foreach (var k in new[] { "obj", "layer_tex" })
                     if (me.TryGetProperty(k, out var f) && f.GetString() is { Length: > 0 } arc) sha.AppendData(m.Read(arc));
+            foreach (var (who, look) in ch.characters ?? [])
+                if (p.Key == who + ".body") sha.AppendData(look.StartsWith("file:", StringComparison.Ordinal) ? m.Read(look[5..]) : Encoding.UTF8.GetBytes(look));
+            foreach (var who in ch.unmirror ?? [])
+                if (Unmirror.Slots.TryGetValue(who, out var sl) && p.Slots.Contains(sl)) sha.AppendData(Encoding.UTF8.GetBytes("two-sided " + sl));
             return Convert.ToHexString(sha.GetHashAndReset(), 0, 8);
         }
         return [.. how.Select(h => new SkinRow($"{fn}|{h.Key}", h.Key, name, m.Manifest.author ?? "", fn, h.Value, DateTime.UtcNow, Print(NinjaParts.Part(h.Key)!)))];
@@ -394,6 +436,43 @@ public sealed class SkinInventory
 
     void Remember(List<string> on) => _notes.Put(new("on", string.Join('\n', on)));
 
+    /// <summary>
+    /// Mods that moved (a loose mod that turned out to be one of a pack's, ModPacks): old id -> new id. Their skins, what
+    /// is worn of them and everything noted about them follow, so the ninjas look the same after as before.
+    /// </summary>
+    public void Rekey(IReadOnlyDictionary<string, string> moved)
+    {
+        if (moved.Count == 0) return;
+        // a mod id ("Bow.zip"), or a skin of one ("Bow.zip|shun.weapon")
+        string Map(string v)
+        {
+            if (moved.TryGetValue(v, out var to)) return to;
+            var bar = v.IndexOf('|');
+            return bar > 0 && moved.TryGetValue(v[..bar], out var fileTo) ? fileTo + v[bar..] : v;
+        }
+        lock (_gate) _db.Together(() =>
+        {
+            foreach (var s in _skins.Where(s => moved.ContainsKey(s.File)))
+            {
+                _skins.Remove(s.Id);
+                _skins.Put(s with { Id = Map(s.Id), File = Map(s.File) });
+            }
+            foreach (var w in _worn.All()) if (Map(w.Skin) is var ws && ws != w.Skin) _worn.Put(w with { Skin = ws });
+            foreach (var f in _files.Where(f => moved.ContainsKey(f.File)))
+            {
+                _files.Remove(f.File);
+                _files.Put(f with { File = Map(f.File) });
+            }
+            // "on" (mod ids), "under|part" (skin ids), "worn|singleplayer" ("part<tab>skin"): every field of every line
+            foreach (var n in _notes.All())
+            {
+                var v = string.Join('\n', n.Value.Split('\n').Select(l => string.Join('\t', l.Split('\t').Select(Map))));
+                if (v != n.Value) _notes.Put(n with { Value = v });
+            }
+        });
+        lock (_looks) foreach (var k in _looks.Keys.Where(k => Map(k) != k).ToList()) _looks.Remove(k);
+    }
+
     /// <summary>Is the mod nothing but skins? (A mod with levels in it stays on whatever is worn.)</summary>
     bool OnlySkins(string fn)
     {
@@ -409,13 +488,20 @@ public sealed class SkinInventory
     }
 
     static bool HasMore(ModPackage m) =>
-        m.Manifest?.changes is not { } ch || ch.levels is { Count: > 0 } || !string.IsNullOrEmpty(ch.console_script) || m.LevelFiles.Any() ||
-        (ch.textures ?? []).Any(t => NinjaParts.BySlot(t.slot) is null) || (ch.meshes ?? []).Keys.Any(k => NinjaParts.ByMesh(k) is null);
+        m.Manifest?.changes is not { } ch || ch.levels is { Count: > 0 } || ch.sounds is { Count: > 0 } || !string.IsNullOrEmpty(ch.console_script) || m.LevelFiles.Any() ||
+        (ch.textures ?? []).Any(t => NinjaParts.BySlot(t.slot) is null) || (ch.meshes ?? []).Keys.Any(k => NinjaParts.ByMesh(k) is null) ||
+        (ch.characters ?? []).Keys.Any(k => NinjaParts.Part(k + ".body") is null) ||
+        (ch.unmirror ?? []).Any(w => !Unmirror.Slots.TryGetValue(w, out var sl) || NinjaParts.BySlot(sl) is null);
 
     /// <summary>
     /// The mods to launch with: the ones that are on, each cut down to the pieces that are worn.
     /// </summary>
-    public List<string> ForLaunch(IEnumerable<string> modPaths)
+    /// <param name="skinsOnly">
+    /// Vanilla++ (the author 2026-12-21: "for vannila++ i want too keep inventory on"): what the Inventory wears and nothing
+    /// else. A mod that is no skin stays out, and one that is more than skins comes in as its worn pieces only (no
+    /// levels, sounds, console script or code). Texture packs are <see cref="WornPack"/>'s.
+    /// </param>
+    public List<string> ForLaunch(IEnumerable<string> modPaths, bool skinsOnly = false)
     {
         lock (_gate)
         {
@@ -424,41 +510,63 @@ public sealed class SkinInventory
             var outp = new List<string>();
             foreach (var path in modPaths)
             {
-                var fn = Path.GetFileName(path);
+                var fn = ModPacks.IdOf(_modsDir, path);
+                if (skinsOnly && Api.IsTpf(path)) continue;
                 if (Multiplayer && _skins.Where(s => Same(s.File, fn) && s.How == "texmod").Count > 0 && OnlySkins(fn)) continue;
                 var mine = _skins.Where(s => Same(s.File, fn) && s.How != "texmod");
-                if (mine.Count == 0 || !File.Exists(path)) { outp.Add(path); continue; }
+                if (mine.Count == 0 || !File.Exists(path)) { if (!skinsOnly) outp.Add(path); continue; }
                 try
                 {
                     var keep = mine.Where(s => _worn.Get(s.Part)?.Skin == s.Id).Select(s => s.Part).ToHashSet();
                     bool more;
                     using (var m = ModPackage.Open(path)) more = HasMore(m);
-                    if (keep.Count == 0 && !more) continue;
-                    outp.Add(Cut(path, keep));
+                    if (keep.Count == 0 && (!more || skinsOnly)) continue;
+                    outp.Add(Cut(path, keep, only: skinsOnly && more));
                 }
-                catch { outp.Add(path); }          // whole, rather than not at all
+                catch { if (!skinsOnly) outp.Add(path); }          // whole, rather than not at all (Vanilla++: not at all)
             }
-            foreach (var c in CharacterSkins.All.Where(c => Worn(c.Part).Id == c.Id)) outp.Add(CharacterSkins.ModFile(_appDir, c));
+            foreach (var c in CharacterSkins.All.Where(c => Worn(c.Part).Id == c.Id)) outp.Add(CharacterSkins.ModFile(_appDir, Game, c));
             foreach (var w in WeaponSkins.All.Where(w => Worn(w.Part).Id == w.Id))
                 // one in each hand (Tora, Shun) makes their picture: it brings the one they are worn in (painted), when it is not their own
                 outp.Add(ClawSwap.For(w.Weapon) is { } hands
                     ? ClawSkins.ModFile(_appDir, w, Worn($"{hands.Part}.body") is { How: not "game" } body ? LookOf(body).Tex.GetValueOrDefault(hands.Who) : null)
                     : WeaponSkins.ModFile(_appDir, w));
             foreach (var k in Presets.Kinds) if (Worn(k.Part) is { How: "coloured" } s) outp.Add(ColourSkins.ModFile(_appDir, Game, s));
+            if (!Multiplayer && MobileOutfits.Here(_appDir))
+                foreach (var slot in new[] { "Sword", "Holster", "Hammer" })
+                    try { if (!outp.Any(p => Paints(p, slot))) outp.Add(MobileOutfits.OwnPicture(_appDir, Game, slot)); }
+                    catch { }                       // (then it has its own from the first Launch with one on)
             ColourSkins.Tidy(_appDir, outp);
             return outp;
         }
     }
 
     /// <summary>
+    /// Vanilla++: is this texture pack worn in the Inventory, and nothing but skins? Then the game gets it, like the
+    /// Inventory's other skins (it is handed the file itself: a pack cannot be cut).
+    /// </summary>
+    public bool WornPack(string fn)
+    {
+        lock (_gate)
+            return !Multiplayer && OnlySkins(fn) && _worn.All().Any(w => _skins.Get(w.Skin) is { How: "texmod" } s && Same(s.File, fn));
+    }
+
+    static bool Paints(string path, string slot)
+    {
+        try { using var m = ModPackage.Open(path); return m.Manifest?.changes?.textures?.Any(t => t.slot == slot) == true; }
+        catch { return false; }                     // (a texture pack: it paints nothing in the files)
+    }
+
+    /// <summary>
     /// The mod with only these pieces in it (in cache/skins), or the mod itself when that is all of them.
+    /// <paramref name="only"/>: and nothing that is no skin (Vanilla++), so no levels, sounds, console script or code.
     /// </summary>
     /// <remarks>
     /// ⚠ A model's own picture comes along. An older mod names it only as the mesh's <c>layer_tex</c>, which the
     /// compiler does not look at, so the new sword wore the old sword's picture; a weapon wears what the
     /// Inventory shows it in (the Python launcher painted it the same way).
     /// </remarks>
-    string Cut(string path, HashSet<string> keep)
+    string Cut(string path, HashSet<string> keep, bool only = false)
     {
         JsonObject man;
         using (var z = ZipFile.OpenRead(path))
@@ -471,7 +579,7 @@ public sealed class SkinInventory
         foreach (var t in ch["textures"] as JsonArray ?? [])
         {
             var slot = t?["slot"]?.ToString() ?? ""; var file = t?["file"]?.ToString() ?? "";
-            if (NinjaParts.BySlot(slot) is { } p && !keep.Contains(p.Key)) { changed = true; drop.Add(file); continue; }
+            if (NinjaParts.BySlot(slot) is { } p ? !keep.Contains(p.Key) : only) { changed = true; drop.Add(file); continue; }
             textures.Add(t!.DeepClone()); slots.Add(slot);
         }
         var meshes = new JsonObject();
@@ -483,27 +591,64 @@ public sealed class SkinInventory
                 if (v?["layer_tex"]?.ToString() is { Length: > 0 } tex && p.Slots.Length > 0 && !slots.Contains(p.Slots[0]))
                 { textures.Add(new JsonObject { ["slot"] = p.Slots[0], ["file"] = tex }); slots.Add(p.Slots[0]); changed = true; }
             }
+            else if (only) { changed = true; if (v?["obj"]?.ToString() is { } o) drop.Add(o); if (v?["layer_tex"]?.ToString() is { } l) drop.Add(l); continue; }
             meshes[k] = v?.DeepClone();
         }
+        // a body (its own model in the mod, "file:...", or one of the game's looks)
+        var characters = new JsonObject();
+        foreach (var (who, v) in ch["characters"] as JsonObject ?? [])
+        {
+            var look = v?.ToString() ?? "";
+            if (NinjaParts.Part(who + ".body") is { } p ? !keep.Contains(p.Key) : only)
+            {
+                changed = true;
+                if (look.StartsWith("file:", StringComparison.Ordinal)) drop.Add(look[5..]);
+                continue;
+            }
+            characters[who] = v?.DeepClone();
+        }
+        // a ninja with a side of their picture each (Unmirror) stays so while their body is worn: their picture is laid out for it
+        var sides = new JsonArray();
+        foreach (var w in ch["unmirror"] as JsonArray ?? [])
+        {
+            var who = w?.ToString() ?? "";
+            if (Unmirror.Slots.TryGetValue(who, out var sl) && (NinjaParts.BySlot(sl) is { } p ? keep.Contains(p.Key) : !only)) sides.Add(who);
+            else changed = true;
+        }
+        // (Vanilla++: what is no skin goes, files and all)
+        bool Gone(string entry) => only && (entry.StartsWith("levels/", StringComparison.OrdinalIgnoreCase) || entry.StartsWith("code/", StringComparison.OrdinalIgnoreCase));
+        if (only)
+        {
+            foreach (var s in ch["sounds"] as JsonArray ?? []) if (s?["file"]?.ToString() is { } f) drop.Add(f);
+            foreach (var k in new[] { "sounds", "levels", "console_script" }) changed |= ch.Remove(k);
+            changed |= man.Remove("code");
+            using var z = ZipFile.OpenRead(path);
+            changed |= z.Entries.Any(e => Gone(e.FullName));
+        }
         if (!changed) return path;
-        ch["textures"] = textures; ch["meshes"] = meshes;
+        ch["textures"] = textures; ch["meshes"] = meshes; ch["characters"] = characters.Count > 0 ? characters : null;
+        ch["unmirror"] = sides.Count > 0 ? sides : null;
         foreach (var t in textures) drop.Remove(t?["file"]?.ToString() ?? "");
 
         var text = man.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         var fi = new FileInfo(path);
         var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}:{text}")), 0, 5).ToLowerInvariant();
+        // (Vanilla++'s, skins only, start with "s", never a hex digit: one of each is kept, so going between Modded and Vanilla++
+        // makes and compiles neither again)
+        if (only) id = "s" + id[1..];
         var dir = Path.Combine(_appDir, "cache", "skins");
         var stem = Path.GetFileNameWithoutExtension(path);
         var outp = Path.Combine(dir, $"{stem} ({id}).zip");
         if (File.Exists(outp)) return outp;
         Directory.CreateDirectory(dir);
-        foreach (var old in Directory.EnumerateFiles(dir, "*.zip").Where(f => Path.GetFileName(f).StartsWith(stem + " (", StringComparison.OrdinalIgnoreCase))) try { File.Delete(old); } catch { }
+        foreach (var old in Directory.EnumerateFiles(dir, "*.zip").Where(f => Path.GetFileName(f).StartsWith(stem + " (", StringComparison.OrdinalIgnoreCase)
+                                                                             && Path.GetFileName(f).StartsWith(stem + " (s", StringComparison.OrdinalIgnoreCase) == only)) try { File.Delete(old); } catch { }
         var tmp = outp + ".part";
         using (var src = ZipFile.OpenRead(path))
         using (var dst = new ZipArchive(File.Create(tmp), ZipArchiveMode.Create))
             foreach (var e in src.Entries)
             {
-                if (drop.Contains(e.FullName) || e.FullName.EndsWith('/')) continue;
+                if (drop.Contains(e.FullName) || Gone(e.FullName) || e.FullName.EndsWith('/')) continue;
                 using var o = dst.CreateEntry(e.FullName, CompressionLevel.Fastest).Open();
                 if (e.FullName == "mod.json") { o.Write(Encoding.UTF8.GetBytes(text)); continue; }
                 using var i = e.Open(); i.CopyTo(o);
@@ -525,7 +670,9 @@ public sealed class SkinInventory
         {
             var all = Directory.GetFiles(dir, "*.zip").ToList();
             // "Evil Hero (903384cfa8)" is made out of "Evil Hero" (see Cut)
-            var gone = all.Where(f => Path.GetFileNameWithoutExtension(f) is [.., ' ', '(', _, _, _, _, _, _, _, _, _, _, ')'] name && !File.Exists(Path.Combine(_modsDir, name[..^13] + ".zip"))).ToList();
+            // (a mod in a pack too: by its name wherever it is, ModPacks)
+            var mods = ModPacks.AllMods(_modsDir).Select(Path.GetFileNameWithoutExtension).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var gone = all.Where(f => Path.GetFileNameWithoutExtension(f) is [.., ' ', '(', _, _, _, _, _, _, _, _, _, _, ')'] name && !mods.Contains(name[..^13])).ToList();
             // "Samurai Sword 1" was what "Samurai Sword 2" is now (the "Made" of the kind of skin it is)
             gone.AddRange(all.Except(gone)
                 .Select(f => (File: f, Name: Path.GetFileNameWithoutExtension(f)))
@@ -657,7 +804,7 @@ public sealed class SkinInventory
 
     // ── pictures ────────────────────────────────────────────────────────────────────────────
 
-    sealed class Look { public readonly Dictionary<string, Rgba> Tex = []; public string? Obj; public Rgba? ObjTex; public DrawMesh? Body; }
+    sealed class Look { public readonly Dictionary<string, Rgba> Tex = []; public readonly HashSet<string> Sides = []; public string? Obj; public Rgba? ObjTex; public DrawMesh? Body; public CharacterSkin? Skin; }
     readonly Dictionary<string, (string Stamp, Look Look)> _looks = [];
 
     /// <summary>What a skin looks like: its pictures and its model, out of its mod.</summary>
@@ -672,9 +819,29 @@ public sealed class SkinInventory
         try
         {
             var part = NinjaParts.Part(s.Part)!;
-            if (s.How == "character") look.Body = CharacterSkins.Picture(_appDir, Game, CharacterSkins.All.First(c => c.Id == s.Id));
+            if (s.How == "character" && CharacterSkins.All.First(c => c.Id == s.Id) is { Paint: { } slotOf } painted) look.Tex[slotOf] = MobileOutfits.Painted(_appDir, Game, painted);
+            else if (s.How == "character") look.Body = CharacterSkins.Picture(_appDir, Game, CharacterSkins.All.First(c => c.Id == s.Id));
             else if (s.How == "coloured") look.Tex[Presets.Of(s.Part)!.Slot] = ColourSkins.Picture(_appDir, Game, s);
             else if (s.How == "held") look.Body = WeaponSkins.Picture(_appDir, Game, WeaponSkins.All.First(w => w.Id == s.Id));
+            else if (s.How == "body")
+            {
+                // a body the mod brings itself, or one of the game's looks it names
+                using var m = ModPackage.Open(path);
+                var who = s.Part[..s.Part.IndexOf('.')];
+                if (m.Manifest?.changes?.characters?.GetValueOrDefault(who) is { } named)
+                {
+                    if (named.StartsWith("file:", StringComparison.Ordinal))
+                    {
+                        look.Skin = CharacterSkin.Load(m.Read(named[5..]));
+                        look.Body = CharacterSkins.PictureOf(_appDir, Game, who, look.Skin, s.Print);
+                    }
+                    else if (CharacterSkins.All.FirstOrDefault(c => c.Who == who && c.Key == named && c.Paint is null) is { } game)
+                    {
+                        look.Skin = CharacterSkins.Get(_appDir, Game, who, named);
+                        look.Body = CharacterSkins.Picture(_appDir, Game, game);
+                    }
+                }
+            }
             else if (s.How == "texmod")
             {
                 foreach (var (h, e) in TpfFile.Read(path))
@@ -685,6 +852,7 @@ public sealed class SkinInventory
                 using var m = ModPackage.Open(path);
                 var ch = m.Manifest!.changes!;
                 foreach (var t in ch.textures ?? []) if (part.Slots.Contains(t.slot)) look.Tex[t.slot] = Small(Png.Decode(m.Read(t.file)));
+                foreach (var who in ch.unmirror ?? []) if (Unmirror.Slots.TryGetValue(who, out var sl) && part.Slots.Contains(sl)) look.Sides.Add(sl);
                 if (part.Mesh is { } mk && ch.meshes?.TryGetValue(mk, out var me) == true && me.ValueKind == JsonValueKind.Object)
                 {
                     if (me.TryGetProperty("obj", out var o) && o.GetString() is { } arc) look.Obj = Encoding.UTF8.GetString(m.Read(arc));
@@ -708,13 +876,16 @@ public sealed class SkinInventory
         return max <= 1024 ? img : img.Resize(Math.Max(1, img.Width * 1024 / max), Math.Max(1, img.Height * 1024 / max));
     }
 
+    /// <summary>Which of the ninjas' parts Hiro's head ribbon is.</summary>
+    const int RibbonPart = 8;
+
     List<DrawMesh> Dress(NinjaPart part, SkinRow skin)
     {
         var look = LookOf(skin);
         if (look.Body is { } body) return [body];
         if (look.Obj is { } obj)
             return [NinjaModels.FromObj(obj, part.Slots.Select(s => look.Tex.GetValueOrDefault(s)).FirstOrDefault(t => t is not null) ?? look.ObjTex)];
-        return [.. part.Model.Select(i => Models!.Get(i, look.Tex.GetValueOrDefault(Models.SlotOf(i)))).OfType<DrawMesh>()];
+        return [.. part.Model.Select(i => Models!.Get(i, look.Tex.GetValueOrDefault(Models.SlotOf(i)), look.Sides.Contains(Models.SlotOf(i)))).OfType<DrawMesh>()];
     }
 
     /// <summary>
@@ -736,27 +907,34 @@ public sealed class SkinInventory
             var look = LookOf(from == part ? skin : Worn(from.Key));
             var like = part.Model.Select(i => Models.Get(i, null)).OfType<DrawMesh>().ToList();
             if (part.Slots.Length == 0 && skin.How != "held")
-                return new Scene(NinjaModels.Closer([.. part.Model.Select(i => Models.Get(i, look.Tex.GetValueOrDefault(Models.SlotOf(i)))).OfType<DrawMesh>()]), Upright: true, new View(0.25f, 0.12f, 0, 0.86f, false));
+                return new Scene(NinjaModels.Closer([.. part.Model.Select(i => Models.Get(i, look.Tex.GetValueOrDefault(Models.SlotOf(i)), look.Sides.Contains(Models.SlotOf(i)))).OfType<DrawMesh>()]), Upright: true, new View(0.25f, 0.12f, 0, 0.86f, false));
             var mine = Dress(part, skin);
             return new Scene(NinjaModels.LayOut(mine, skin.How == "held" ? mine : like), Upright: false, new View(0.3f, 0.2f, 0.7f, 0.94f, false));
+        }
+        if (partKey == "hiro.holster")
+        {
+            var mine = Dress(part, skin);
+            return new Scene(NinjaModels.LayOut(mine, skin.How == "held" ? mine : [.. part.Model.Select(i => Models.Get(i, null)).OfType<DrawMesh>()]), Upright: false, new View(0.3f, 0.2f, 0.7f, 0.94f, false));
         }
         if (partKey == "hiro.hat") return new Scene(Dress(part, skin), Upright: true, new View(0.4f, 0.25f, 0, 0.92f, false));
         if (partKey == "hiro.pack") return new Scene(Dress(part, skin), Upright: true, new View(0.4f, 0.2f, 0, 0.92f, false));
 
         var all = Dress(part, skin);
+        // a body of a mod's own may leave his backpack off, and his ribbon (see under)
+        var own = skin.How == "body" && partKey == "hiro.body" ? LookOf(skin).Skin : null;
         if (ninja.Key == "hiro")
         {
-            all.AddRange(Dress(NinjaParts.Part("hiro.pack")!, Of(NinjaParts.Part("hiro.pack")!)));
-            var worn = Worn("hiro.weapon");
-            var sword = LookOf(worn);
-            // the handle sticking up behind his shoulder (not when the sword is another shape altogether)
-            if (sword.Obj is null && Models.Get(6, sword.Tex.GetValueOrDefault("Sword")) is { } hilt)
+            if (own is null || own.Keep.Contains("Scroll")) all.AddRange(Dress(NinjaParts.Part("hiro.pack")!, Of(NinjaParts.Part("hiro.pack")!)));
+            // the sword and the holster on his back
+            foreach (var key in new[] { "hiro.weapon", "hiro.holster" })
             {
-                // its fittings are the second quarter of the picture, what is wound round it the last
-                if (WeaponSkins.All.FirstOrDefault(w => w.Id == worn.Id)?.Fittings is { } c)
-                    hilt.Tint = [.. hilt.Uv.Select(u => u.X - MathF.Floor(u.X) < 0.74f ? new Vector3(c >> 16 & 255, c >> 8 & 255, c & 255) / 255 : Vector3.One)];
-                all.Add(hilt);
+                var worn = Worn(key);
+                foreach (var m in Dress(NinjaParts.Part(key)!, worn)) if (Models.OnBack(m, raw: worn.How == "held") is { } there) all.Add(there);
             }
+            // his head ribbon, when the look has one
+            var tied = own ?? (skin.How == "character" && CharacterSkins.All.FirstOrDefault(c => c.Id == skin.Id) is { NoTie: false } look ? CharacterSkins.Get(_appDir, Game, look.Who, look.Key) : null);
+            if (tied is { NoTie: false, Own: [var x, var y, var w, var h] } && Models.Get(RibbonPart, null) is { } ribbon)
+                all.Add(new DrawMesh { Pos = ribbon.Pos, Nrm = ribbon.Nrm, Idx = ribbon.Idx, Tex = tied.Picture, Uv = [.. ribbon.Uv.Select(u => new Vector2(x + u.X * w, y + u.Y * h))] });
         }
         return new Scene(all, Upright: true, new View(0.35f));
     }

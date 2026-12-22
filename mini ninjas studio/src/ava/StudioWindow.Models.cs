@@ -8,12 +8,13 @@ using Avalonia.Threading;
 namespace MiniNinjas.Studio.Ava;
 
 /// <summary>
-/// Model Studio mode: the game's meshes by archive, and the viewport to look at one.
+/// Model Studio mode: its columns and viewport. What is listed is StudioWindow.Browse.cs, exporting is
+/// StudioWindow.Export.cs.
 /// </summary>
 /// <remarks>
-/// Lists come from the backend's AssetLibrary (scan_assets / archives / archive_meshes, the same
-/// calls the Edge page would make); geometry from Api.MeshGeometry, the typed twin of <c>mesh</c>.
-/// The library scan is SHARED with the Level Editor (<see cref="EnsureLibrary"/>).
+/// The first half is the Level Editor's: the AssetLibrary scan of imported archives (scan_assets /
+/// archives / archive_meshes) its raw scene pieces are read from. Model Studio's own lists read the
+/// game's levels directly (IO.GameModels).
 /// </remarks>
 public partial class StudioWindow
 {
@@ -81,12 +82,12 @@ public partial class StudioWindow
     // ── Model Studio ────────────────────────────────────────────────────────────────────────
 
     readonly ComboBox _mArchive = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    readonly ListBox _meshList = new();
+    readonly ListBox _meshList = new() { Focusable = true };
     readonly TextBlock _mState = Hint("—");
     readonly SceneView _mView = new();
+    SkeletonView? _mBones;
     readonly TextBlock _sVerts = Num(), _sTris = Num(), _sSize = Num(), _sArchive = Num();
     readonly StackPanel _mDetails = new();
-    List<JsonObject> _meshes = [];
     int _meshLoad;
 
     static TextBlock Num() { var t = new TextBlock { Text = "—", FontSize = 13, FontWeight = FontWeight.SemiBold }; t.Classes.Add("mono"); return t; }
@@ -94,14 +95,14 @@ public partial class StudioWindow
     Control BuildModels()
     {
         _mArchive.Classes.Add("inp");
-        _mArchive.SelectionChanged += (_, _) => PickArchive();
-        _meshList.SelectionChanged += async (_, _) => { if (_mBrowse.SelectedIndex == 1) await PickMeshSafe(); else await PickNamedSafe(); };
+        _mArchive.SelectionChanged += (_, _) => _ = PickArchiveSafe();
+        SetUpList();
         _mBrowse.Classes.Add("inp");
-        _mBrowse.ItemsSource = new[] { "Ninjas & props", "Game archives" };
+        _mBrowse.ItemsSource = new[] { "Everything", "Game archives" };
         _mBrowse.SelectedIndex = 0;
         _mBrowse.SelectionChanged += (_, _) => BrowseChanged();
-        _mSearch.TextChanged += (_, _) => { if (_mBrowse.SelectedIndex == 0) FillNamed(); };
-        _archiveBox.Children.Add(Lab("Archive", 10));
+        _mSearch.TextChanged += (_, _) => { if (ArchiveMode) _ = PickArchiveSafe(); else FillNamed(); };
+        _archiveBox.Children.Add(Lab("Level", 10));
         _archiveBox.Children.Add(_mArchive);
         _archiveBox.IsVisible = false;
 
@@ -115,6 +116,9 @@ public partial class StudioWindow
         targets.Bind(IsVisibleProperty, _targetBox.GetObservable(IsVisibleProperty));
         DockPanel.SetDock(targets, Dock.Bottom);
         left.Children.Add(targets);
+        var export = BuildExportBox();
+        DockPanel.SetDock(export, Dock.Bottom);
+        left.Children.Add(export);
         left.Children.Add(_meshList);
 
         // the viewport, with the Python studio's floating stats card along the bottom
@@ -133,11 +137,16 @@ public partial class StudioWindow
             IsHitTestVisible = false,
         };
         hint.Classes.Add("float");
-        var centre = new Grid { Children = { _mView, hint, stats } };
+        // ⚠ the game's world is left-handed (as the Level Editor and the list's little pictures): unmirrored, everyone's left
+        // hand was on their right
+        _mView.MirrorZ = true;
+        _mBones = new SkeletonView(_mView);
+        var centre = new Grid { Children = { _mView, _mBones, hint, _mBones.Bar, stats } };
 
         _mDetails.Margin = new Thickness(16);
-        _mDetails.Children.Add(Lab("Mesh"));
-        _mDetails.Children.Add(Hint("Pick a mesh on the left to look at it. Every mesh comes straight out of the game's level archives."));
+        _mDetails.Children.Add(Lab("Model"));
+        _mDetails.Children.Add(Hint("Pick something on the left to look at it. Everything comes straight out of the game's levels."));
+        _mDetails.Children.Add(WithTop(Hint("Right-click to export it as FBX, with its textures and its skeleton. Hold Ctrl or Shift to pick several."), 8));
 
         return Columns(Side(left, true), centre, Side(new ScrollViewer { Content = _mDetails }, false));
     }
@@ -148,106 +157,47 @@ public partial class StudioWindow
         ProjectActions();
         Status(viewer: "ready", selected: "—", right: "orbit camera");
         if (Program.BrowseAll && _mBrowse.SelectedIndex != 1) { _mBrowse.SelectedIndex = 1; return; }
-        if (_mBrowse.SelectedIndex == 1) EnsureLibrary(FillArchives, s => SetHint(_mState, s, ""));
-        else FillNamed();
+        FillList();
     }
 
-    /// <summary>After Settings closes: an import may have added archives.</summary>
+    /// <summary>After Settings closes: the game folder may be another one, an import may have added archives.</summary>
     void ModelsRefresh()
     {
+        _modelLevels = null; _rowsFor = null;
+        if (_modelView is not null) FillList();
         if (!_libReady) return;
         _libReady = false;
-        EnsureLibrary(() => { FillArchives(); LevelLibraryChanged(); }, s => SetHint(_mState, s, ""));
+        EnsureLibrary(LevelLibraryChanged);
     }
 
-    void FillArchives()
+    /// <summary>The --browse-all stress test: every mesh of every level, one after another, then quit.</summary>
+    async void StartBrowseAll()
     {
-        if (_mBrowse.SelectedIndex != 1) return;
-        _mArchive.ItemsSource = Archives.Select(a => $"{a.Scene} / {a.Archive}   ·   {a.Meshes} meshes").ToList();
-        if (Archives.Count == 0) { SetHint(_mState, "No meshes yet — import the game's assets in Settings.", "warn"); return; }
-        SetHint(_mState, $"{Archives.Sum(a => a.Meshes):N0} meshes in {Archives.Count} archive(s)", "ok");
-        if (_mArchive.SelectedIndex < 0) _mArchive.SelectedIndex = 0;
-        if (Program.BrowseAll) StartBrowseAll();
-    }
-
-    void PickArchive()
-    {
-        int i = _mArchive.SelectedIndex;
-        if (i < 0 || i >= Archives.Count) return;
-        var (scene, archive, _) = Archives[i];
-        _meshes = MeshesOf(scene, archive);
-        int n = 0;
-        // ⚠ NUMBERED, NOT NAMED: one level .prm holds every mesh of the level, so the file name is the
-        // same on every row. Real prop names need the GMS<->PRP pairing (a later step).
-        _meshList.ItemsSource = _meshes.Select(o => $"mesh {++n}   ·   {o["tris"]?.GetValue<int>() ?? 0:N0} tris").ToList();
-        Status(level: scene);
-        if (Program.StartModels && _meshes.Count > 0) _meshList.SelectedIndex = 0;
-    }
-
-    async Task PickMeshSafe()
-    {
-        // ⚠ an exception out of an async UI handler ends the process: everything in here is caught
-        try { await PickMesh(); }
-        catch (Exception e) { Toast("could not show that mesh: " + e.Message); App.Log("PickMesh", e); }
-    }
-
-    async Task PickMesh()
-    {
-        int i = _meshList.SelectedIndex, a = _mArchive.SelectedIndex;
-        if (i < 0 || i >= _meshes.Count || a < 0 || a >= Archives.Count) return;
-        var (scene, archive, _) = Archives[a];
-        var m = _meshes[i];
-        int ticket = ++_meshLoad;
-        Status(viewer: "loading…");
-        var info = await LoadMesh(_mView, scene, archive, m);
-        if (ticket != _meshLoad) return;                     // a newer pick has come in since
-        Status(viewer: "ready", selected: $"mesh {i + 1}");
-        if (info is null) { Toast("that mesh could not be read"); _mView.SetItems([], null); return; }
-        _mView.FocusGroup = null;
-        _subject = null; _targetBox.IsVisible = false;
-        _mView.ShowSingle(MeshKey(scene, archive, m));
-        var size = info.Max - info.Min;
-        _sVerts.Text = $"{m["verts"]?.GetValue<int>() ?? 0:N0}";
-        _sTris.Text = $"{info.Tris:N0}";
-        _sSize.Text = $"{size.X / 100:0.0} × {size.Y / 100:0.0} × {size.Z / 100:0.0} m";
-        _sArchive.Text = scene;
-        _mDetails.Children.Clear();
-        _mDetails.Children.Add(Lab("Mesh"));
-        _mDetails.Children.Add(new TextBlock { Text = $"mesh {i + 1}", FontSize = 14, FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 0, 0, 10) });
-        void Row(string k, string v)
+        Program.BrowseAll = false;
+        // (--browse-each 100: only that many of every level)
+        int shown = 0, bad = 0, each = int.TryParse(Program.Arg("--browse-each"), out int be) ? be : int.MaxValue;
+        var log = new List<string>();
+        try
         {
-            var val = new TextBlock { Text = v, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
-            DockPanel.SetDock(val, Dock.Right);
-            _mDetails.Children.Add(new DockPanel { Margin = new Thickness(0, 0, 0, 6), Children = { val, new TextBlock { Text = k, FontSize = 12, Foreground = Brush.Parse("#9C8C74") } } });
-        }
-        Row("Scene", scene);
-        Row("Archive", archive);
-        Row("File", Str(m, "file").Replace('\\', '/').Split('/').Last());
-        Row("Vertex chunk", Str(m, "vertex"));
-        Row("Index chunk", Str(m, "index"));
-        Row("Size", _sSize.Text);
-        _mDetails.Children.Add(WithTop(Hint("Size is in metres (the game measures in centimetres)."), 8));
-    }
-
-    /// <summary>The --browse-all stress test: every mesh of every archive, one per tick, then quit.</summary>
-    void StartBrowseAll()
-    {
-        int arch = 0, mesh = 0, shown = 0;
-        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
-        t.Tick += (_, _) =>
-        {
-            if (arch >= Archives.Count)
+            for (int arch = 0; arch < _archiveStems.Count; arch++)
             {
-                t.Stop();
-                App.Log("browse-all", new Exception($"DONE: {shown} meshes shown in {Archives.Count} archives, GL error: {_mView.GlError ?? "none"}"));
-                Close();
-                return;
+                _mArchive.SelectedIndex = arch;
+                for (int w = 0; w < 600 && (_rows.Count == 0 || !_rows[^1].Key.StartsWith(_archiveStems[arch] + ":")); w++) await Task.Delay(50);
+                for (int i = 0, n = 0; i < _rows.Count && n < each; i++)
+                {
+                    if (_rows[i].Kind == "header") continue;
+                    n++;
+                    _meshList.Selection.Clear();
+                    await PickRowSafe(_rows[i]);
+                    shown++; if (_mView.Info("mesh:" + _rows[i].Key) is null) { bad++; log.Add("not shown: " + _rows[i].Key + " " + _rows[i].Text); }
+                    await Task.Delay(1);
+                }
+                long before = Environment.WorkingSet >> 20;
+                App.Log("browse-all", new Exception($"{_archiveStems[arch]}: {_rows.Count} rows, {before} MB in use, {GC.GetTotalMemory(true) >> 20} MB of it needed"));
             }
-            if (_mArchive.SelectedIndex != arch) { _mArchive.SelectedIndex = arch; mesh = 0; return; }
-            if (mesh >= _meshes.Count) { arch++; return; }
-            _meshList.SelectedIndex = mesh++;
-            shown++;
-        };
-        t.Start();
+        }
+        catch (Exception e) { App.Log("browse-all", e); }
+        App.Log("browse-all", new Exception($"DONE: {shown} meshes shown in {_archiveStems.Count} levels, {bad} could not be, GL error: {_mView.GlError ?? "none"}" + Environment.NewLine + "  " + string.Join(Environment.NewLine + "  ", log)));
+        Close();
     }
 }

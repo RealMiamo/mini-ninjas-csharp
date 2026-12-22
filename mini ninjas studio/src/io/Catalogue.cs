@@ -22,7 +22,15 @@ namespace MiniNinjas.Studio.IO;
 static class Catalogue
 {
     public sealed record Entry(string Id, string Name, string[] Materials, double[] Size, int Tris, bool Solid, Dictionary<string, int[]> Levels,
-                               string Hit = "", bool Character = false, string[]? Names = null, string Helper = "");
+                               string Hit = "", bool Character = false, string[]? Names = null, string Helper = "",
+                               string Title = "", int Bones = 0, Look[]? Looks = null, bool ModelOnly = false)
+    {
+        /// <summary>What to call it: the name of the thing, else the name its mesh has.</summary>
+        public string Label => Title.Length > 0 ? Title : Name;
+    }
+
+    /// <summary>One look of an asset that has several (a rabbit is white, grey or brown): the game's number for it, and its name.</summary>
+    public sealed record Look(int Variant, string Name);
 
     static (string Path, DateTime When, List<Entry> Rows)? _cache;
 
@@ -59,7 +67,11 @@ static class Catalogue
                         e.TryGetProperty("hit", out var ht) ? ht.GetString() ?? "" : "",
                         e.TryGetProperty("character", out var ch) && ch.ValueKind == JsonValueKind.True,
                         e.TryGetProperty("names", out var nms) && nms.ValueKind == JsonValueKind.Array ? [.. nms.EnumerateArray().Select(x => x.GetString() ?? "")] : null,
-                        e.TryGetProperty("helper", out var hp) && hp.ValueKind == JsonValueKind.String ? hp.GetString() ?? "" : ""));
+                        e.TryGetProperty("helper", out var hp) && hp.ValueKind == JsonValueKind.String ? hp.GetString() ?? "" : "",
+                        e.TryGetProperty("title", out var ti) && ti.ValueKind == JsonValueKind.String ? ti.GetString() ?? "" : "",
+                        e.TryGetProperty("bones", out var bo) && bo.ValueKind == JsonValueKind.Number ? bo.GetInt32() : 0,
+                        e.TryGetProperty("looks", out var lo) && lo.ValueKind == JsonValueKind.Array ? [.. lo.EnumerateArray().Select(x => new Look(x.GetProperty("v").GetInt32(), x.GetProperty("name").GetString() ?? ""))] : null,
+                        e.TryGetProperty("model_only", out var mo) && mo.ValueKind == JsonValueKind.True));
                 }
                 catch { }
             }
@@ -239,7 +251,7 @@ static class Catalogue
     }
 
     /// <summary>mat_transparent: blended or alpha-tested (BENA / ATST / BMOD 'TRANS' in its render state).</summary>
-    static bool Transparent(byte[] mat, int idx)
+    internal static bool Transparent(byte[] mat, int idx)
     {
         try
         {
@@ -300,7 +312,8 @@ static class Catalogue
             sb.Append("g part").Append(n).Append('\n');
             foreach (var (x, y, z) in p.Positions()) sb.Append(ci, $"v {x:0.0000} {y:0.0000} {z:0.0000}\n");
             bool uv = p.Stride >= 28;
-            if (uv) for (int i = 0; i < p.VCount; i++) sb.Append(ci, $"vt {LE32.F(p.Verts, i * p.Stride + 20):0.00000} {LE32.F(p.Verts, i * p.Stride + 24):0.00000}\n");
+            int uo = p.Stride == 52 ? 36 : 20;                                       // ⚠ a skinned vertex has its weights and bones first
+            if (uv) for (int i = 0; i < p.VCount; i++) sb.Append(ci, $"vt {LE32.F(p.Verts, i * p.Stride + uo):0.00000} {LE32.F(p.Verts, i * p.Stride + uo + 4):0.00000}\n");
             foreach (var (a, b, c) in Triangles(p))
             {
                 if (Math.Max(a, Math.Max(b, c)) >= p.VCount) continue;

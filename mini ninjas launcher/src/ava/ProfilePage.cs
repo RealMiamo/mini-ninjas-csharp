@@ -76,7 +76,7 @@ internal static class ProfilePage
         w.HoldWallpaper(p.Banner is { Length: > 0 } hb && LoadBanner(hb) is { } held ? held : v.Picture, LetterColours(p.Display));
 
         var column = new StackPanel { MaxWidth = Column, Margin = new Thickness(24, v.Mine ? 110 : 72, 24, 28) };
-        if (!v.Mine) column.Children.Add(BackLink(w));
+        if (!v.Mine || AdminPage.Opened == me.Key) column.Children.Add(BackLink(w));
         column.Children.Add(Header(w, v, achv));
         column.Children.Add(Body(w, v, achv));
 
@@ -93,6 +93,8 @@ internal static class ProfilePage
     /// <summary>Open a player's profile on the PROFILE tab (your own, when it is you).</summary>
     internal static void Show(MainWindow w, string key)
     {
+        // (from the admins' list, and back again from this player's inventory: the way back is the list)
+        if (AdminPage.Opened != key) AdminPage.Opened = null;
         _preview = null;
         _viewing = w.Api.Accounts.Me?.Key == key ? null : key;
         _askedAt = DateTime.UtcNow;
@@ -141,9 +143,10 @@ internal static class ProfilePage
 
     static Control BackLink(MainWindow w)
     {
+        bool admin = AdminPage.Opened is { } o && o == (_viewing ?? w.Api.Accounts.Me?.Key) && w.Api.Accounts.AmAdmin;
         var b = new Button
         {
-            Content = "←  Back to my profile",
+            Content = admin ? "←  Back to the player list" : "←  Back to my profile",
             FontSize = 13,
             Foreground = Brush.Parse("#E6FFFFFF"),
             Background = Brush.Parse("#B3101317"),
@@ -155,7 +158,7 @@ internal static class ProfilePage
             HorizontalAlignment = HorizontalAlignment.Left,
             Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
         };
-        b.Click += (_, _) => { Mine(); w.RefreshTab(); };
+        b.Click += (_, _) => { if (admin) AdminPage.Back(w); else { Mine(); w.RefreshTab(); } };
         return b;
     }
 

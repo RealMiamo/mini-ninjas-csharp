@@ -234,6 +234,7 @@ public static class Program
 
         var statePath = Path.Combine(Directory.GetCurrentDirectory(), "cache", "applied.json");
         var state = DeliveryState.Load(statePath);
+        SoundSwap.Recover(targetDir, state, Console.WriteLine);
         var (copied, invalidated) = GameMirror.Sync(gameDir, targetDir, state);
         Console.WriteLine($"mirror: {copied} file(s) copied, {invalidated} re-queued for patching");
         var del = new FileDeliverer(gameDir, targetDir);
@@ -242,6 +243,9 @@ public static class Program
         try
         {
             del.Apply(composed, state, Console.WriteLine);
+            state.Save(statePath);
+            foreach (var n in SoundSwap.Apply(gameDir, targetDir, composed, state, () => state.Save(statePath), Console.WriteLine))
+                Console.WriteLine("note: " + n);
             state.Save(statePath);
             Console.WriteLine("applied cleanly");
         }

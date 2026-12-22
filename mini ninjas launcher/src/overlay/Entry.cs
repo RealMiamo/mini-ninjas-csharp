@@ -39,6 +39,24 @@ public static unsafe class Entry
             Win32.Log("options: " + Options.Describe());
             if (Options.Sound is not null) Sound.Configure(Options.Sound);
 
+            // ⚠ BEFORE ANYTHING IS CHANGED IN THE GAME: every hook below goes to a fixed address, and in another build of
+            // ninja.exe that is the middle of something else (GameExe). Such a game is left alone and runs plain.
+            var exe = MiniNinjas.Launcher.GameExe.Look((va, n) =>
+            {
+                var at = Hooking.Mem.Va(va);
+                if (!Hooking.Mem.Readable(at, n)) return null;
+                var b = new byte[n];
+                Marshal.Copy(at, b, 0, n);
+                return b;
+            });
+            Win32.Log("ninja.exe: " + exe.What);
+            if (!exe.Ours)
+            {
+                Win32.Log("NOTHING IS PUT IN: the game runs without the console");
+                _ready.Set();
+                return 0;
+            }
+
             // ⚠ THE NAMED-OBJECT RENAME HAS TO BE IN BEFORE THE GAME TAKES ITS LOCK, which it
             // does within the first instructions of its own startup. We are called by the dinput8
             // proxy on the game's main thread before any of the game's code has run, so this is
@@ -70,6 +88,12 @@ public static unsafe class Entry
                     // page's rows are kept up to date in place while the menu is up
                     // every slow-down and time stop in the game goes through one setter
                     Console.TimeScale.Install();
+                    // Vanilla Enhanced: a potion is drunk from its own model, not the Healing Potion's
+                    Console.PotionInHand.Install();
+                    // the built-in item mods (the flasks, Shadow Step): they can be used
+                    Console.FlaskItems.Install();
+                    // with them the item scroll has more than its 24 cells: pages
+                    Console.InventoryPages.Install();
                     Console.MenuHook.Install();
                     Console.ServersMenuPage.Start();
                     // the second player: a ZLNKOBJ body we build, placed and animated from the
@@ -86,6 +110,9 @@ public static unsafe class Entry
                     Console.Binds.LoadSaved();
                     Console.ShurikenSpeed.LoadSaved();
                     Console.Slowdown.LoadSaved();
+                    // the launcher's Vanilla++: its settings, run once the console runs (on the first frames)
+                    if (Options.StartCommands is { Length: > 0 } startCmds) Console.DevConsole.Queue(startCmds, "Vanilla++, from the launcher");
+                    Win32.Log("snowballs: " + (Options.SnowballsOn ? "on" : "off (the launcher's Snowballs mod is off)"));
                     // asked for by the launcher or the server, as opposed to by the person: a
                     // copy in a session must not stop when another window is clicked.
                     if (Options.BackgroundPlay)

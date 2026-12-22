@@ -37,7 +37,14 @@ internal static unsafe class EnemyHp
     const int GEOM = 0x4, GEOM_BACKLINK = 0x60, GEOM_PRIM = 0x68;
     const int MAX_ACTORS = 512;
 
-    sealed class Act { public uint Id, Prim; public float LastHp = float.NaN; public bool Said, Hidden; }
+    sealed class Act
+    {
+        public uint Id, Prim; public float LastHp = float.NaN; public bool Said, Hidden;
+        /// <summary>First seen, or last back at full health (a checkpoint was loaded): the session's table is simply its state.</summary>
+        public long Born = Environment.TickCount64;
+        /// <summary>Since when the server has it lower / higher than it is here (0 = it does not).</summary>
+        public long LowAt, HighAt;
+    }
 
     // game thread only
     static readonly Dictionary<IntPtr, Act> _acts = [];
@@ -78,6 +85,53 @@ internal static unsafe class EnemyHp
     internal static bool LivePublic(IntPtr a) => Live(a);
     internal static bool IsDeadPublic(IntPtr a) { try { return IsDead(a); } catch { return true; } }
     internal static IntPtr ScriptOfPublic(IntPtr a) => ScriptOf(a);
+
+    // ── for EnemyHits (the hits themselves) ────────────────────────────────────────────────────
+    internal static bool Replaying { set => _replaying = value; }
+    internal static float HpPublic(IntPtr a) => GetHp(a);
+    /// <summary>Its health now; the drop up to here is the hits' to tell (not "ehp"'s).</summary>
+    internal static float TakeHit(IntPtr a)
+    {
+        float hp = GetHp(a);
+        if (_acts.TryGetValue(a, out var act) && float.IsFinite(hp)) act.LastHp = hp;
+        return hp;
+    }
+    /// <summary>The server has this samurai at this health.</summary>
+    internal static void ServerSaid(uint id, uint prim, float hp)
+    {
+        if (hp < 0f) return;
+        lock (_gate) if (!_server.TryGetValue(id, out var had) || hp < had.Hp) _server[id] = (prim, hp);
+    }
+    /// <summary>Flash and health only, as a copy that just shows it plays a hit.</summary>
+    internal static void HitHere(IntPtr a, float dmg, int type)
+    {
+        if (Replay(a, dmg, flash: true, type: type) || !(dmg > 0f)) return;
+        // no soldier script (a boss): the flash only, its health is set by Settle
+        foreach (int o in (int[])[0x740, 0x748, 0x74c])
+        {
+            if (!Mem.Readable(a + o, 4)) continue;
+            var s = (IntPtr)(*(uint*)(a + o));
+            if (Plausible(s)) { Flash(a, s); return; }
+        }
+    }
+    /// <summary>After another player's hit: exactly the server's health (the engine may take more or less). Its health now.</summary>
+    internal static float Settle(IntPtr a, float target)
+    {
+        float after = GetHp(a);
+        if (after > target + 0.01f)
+        {
+            if (target > 0f || !Replay(a, after, flash: false)) SetHp(a, target);       // dead there: dead here
+        }
+        else if (after < target - 0.01f && after > 0f && !IsDead(a)) SetHp(a, target);
+        return TakeHit(a);
+    }
+    static (uint, uint) Ident(IntPtr a) =>
+        Live(a) && _acts.TryGetValue(a, out var act) && Identify(a, act) ? (act.Id, act.Prim) : (0u, 0u);
+    static IntPtr Find(uint id, uint prim)
+    {
+        foreach (var (a, act) in _acts) if (act.Id == id) return act.Prim == prim && Live(a) ? a : IntPtr.Zero;
+        return IntPtr.Zero;
+    }
     internal static int LevelPublic => _lvl;
     internal static long LevelAt => _levelAt;
     internal static bool HiddenPublic(IntPtr a) => _acts.TryGetValue(a, out var act) && act.Hidden;
@@ -168,6 +222,8 @@ internal static unsafe class EnemyHp
     public static void Tick()
     {
         long now = Environment.TickCount64;
+        // ⚠ THE HITS EVERY FRAME: one waiting for the 100 ms round is a flash and a flinch that come late
+        if (_lvl == Level()) try { EnemyHits.Tick(_lvl, _ep, Ident, Find); } catch { }
         if (now < _nextTick) return;
         _nextTick = now + (_gotTable ? 100 : 0);     // every frame until the table is here
         try
@@ -178,6 +234,7 @@ internal static unsafe class EnemyHp
                 // a new level: new actors, new ids
                 _acts.Clear();
                 _unhide.Clear();
+                EnemyHits.Reset();
                 _lvl = lvl;
                 lock (_gate) { _server.Clear(); _serverLvl = lvl; _ep = 0; _wantEp = -1; _adopt = true; _gotTable = false; }
                 _levelAt = Environment.TickCount64;
@@ -248,7 +305,9 @@ internal static unsafe class EnemyHp
                 if (!float.IsFinite(hp)) continue;
                 if (float.IsNaN(act.LastHp)) act.LastHp = hp;
                 if (hp < act.LastHp - 0.01f) report.Add((act.Id, act.Prim, MathF.Max(0f, hp)));
+                else if (hp > act.LastHp + 1f) act.Born = now;                  // healed: a checkpoint was loaded
                 act.LastHp = hp;
+                bool fresh = now - act.Born < 3000 || now - _levelAt < 6000;
 
                 // ⚠ NEVER ON ONE ALREADY DEAD HERE: a defeated samurai's health can come back up
                 // while the engine finishes with it (it frees an animal), and "killing" it again
@@ -264,10 +323,21 @@ internal static unsafe class EnemyHp
                         }
                         continue;
                     }
+                    // ⚠ THE HIT ITSELF IS ON ITS WAY ("ehits", a moment before or after the table): it is
+                    // played as the hit it was. Only one that never came is made up for here.
+                    if (EnemyHits.On && !fresh)
+                    {
+                        if (act.LowAt == 0) act.LowAt = now;
+                        if (now - act.LowAt < 300) continue;
+                    }
+                    // just joined / just loaded: that is simply its health, nobody is hitting it now
+                    if (fresh && s.Hp > 0f) { SetHp(a, s.Hp); act.LastHp = GetHp(a); _applied++; continue; }
                     // ⚠ DEAD BEFORE WE EVER SAW IT HURT (it died before this player joined): it must
-                    // not be seen dying -- hidden while the engine kills it and frees the animal
+                    // not be seen dying -- hidden while the engine kills it and frees the animal.
+                    // ⚠ ONLY THEN: one blow that kills it from full health looks the same in the numbers,
+                    // and the samurai the other player cut down just vanished here (2026-12-16 15:26:12)
                     float maxHp = GetMax(a);
-                    if (s.Hp <= 0f && float.IsFinite(maxHp) && hp >= maxHp - 0.01f)
+                    if (fresh && s.Hp <= 0f && float.IsFinite(maxHp) && hp >= maxHp - 0.01f)
                     {
                         if (!act.Hidden) SetVisible(a, false);
                         act.Hidden = true;
@@ -279,7 +349,7 @@ internal static unsafe class EnemyHp
                     }
                     // the engine's own damage first: the hit reaction, and at zero the real death
                     bool skipDeath = s.Hp <= 0f && act.Hidden;
-                    bool replayed = Replay(a, hp - s.Hp);
+                    bool replayed = Replay(a, hp - s.Hp, flash: !skipDeath);
                     if (skipDeath) Rush(a);
                     float after = GetHp(a);
                     if (after > s.Hp + 0.01f)
@@ -298,8 +368,18 @@ internal static unsafe class EnemyHp
                         Win32.Log($"enemy hp: actor {act.Id} hit by the other player: {hp:0.#} -> {s.Hp:0.#}"
                                   + (replayed ? $" (as a real hit, engine took it to {after:0.#})" : " (no hit captured yet: health set, no reaction)"));
                     act.LastHp = GetHp(a);
+                    act.LowAt = 0;
                     _applied++;
+                    continue;
                 }
+                act.LowAt = 0;
+                // ⚠ LOWER HERE THAN ON THE SERVER (our hit never got there): told as plain health, as before
+                if (EnemyHits.On && srv.TryGetValue(act.Id, out var sh) && sh.Prim == act.Prim && hp < sh.Hp - 0.01f && !EnemyHits.Waiting(act.Id))
+                {
+                    if (act.HighAt == 0) act.HighAt = now;
+                    else if (now - act.HighAt > 1000) { act.HighAt = 0; report.Add((act.Id, act.Prim, MathF.Max(0f, hp))); }
+                }
+                else act.HighAt = 0;
             }
 
             if (report.Count > 0 && MpClient.InSession)
@@ -326,11 +406,19 @@ internal static unsafe class EnemyHp
     // the animal. A ref is an object's geom pool id (GetRef 0x4f8f40), so a hit is built with OUR
     // player as the attacker when none has been captured yet.
     const int SCRIPT_OF_ACTOR = 0x73c, SCRIPT_ACTOR = 0x40, SLOT_SCRIPT_DAMAGE = 38;
+    /// <summary>
+    /// ⚠ THE RED FLASH IS NOT PART OF THE SCRIPT'S HANDLER: ZFFActor::OnDamageInfo (0x5ab4d0) starts it
+    /// just before it hands the hit to the script -- ActivateDamageFlash(1, 0, 0), slot 88 -- and only
+    /// while the script's switch +0xc2 is on. A replayed hit goes straight to the script, so it has to
+    /// ask for the flash itself (the author 2026-12-16: "they do the get hit animations but not the red").
+    /// </summary>
+    const int SLOT_DAMAGE_FLASH = 88;
+    public const int SCRIPT_FLASHES = 0xc2;
     const uint FN_SCRIPT_DAMAGE = 0x6e0cf0, FN_GET_REF = 0x4f8f40;
     const int INFO_SIZE = 0x40, INFO_TYPE = 8, INFO_DAMAGE = 0x28;
     static readonly IntPtr _tmpl = Marshal.AllocHGlobal(INFO_SIZE), _buf = Marshal.AllocHGlobal(INFO_SIZE);
     static bool _haveTmpl, _replaying, _tmplIsPlayer;
-    static int _tmplLog, _replayLog;
+    static int _tmplLog, _replayLog, _flashes;
 
     public static void Install()
     {
@@ -423,8 +511,24 @@ internal static unsafe class EnemyHp
         return *(uint*)(s + SCRIPT_ACTOR) == (uint)(nint)a ? s : IntPtr.Zero;   // its own back-pointer
     }
 
+    /// <summary>The red flash of a hit, as the game starts it (0.2 s, fades by itself).</summary>
+    internal static void Flash(IntPtr a, IntPtr script)
+    {
+        try
+        {
+            if (!Mem.Readable(script + SCRIPT_FLASHES, 1) || *(byte*)(script + SCRIPT_FLASHES) == 0) return;
+            var fn = (IntPtr)(*(uint*)((IntPtr)(*(uint*)a) + SLOT_DAMAGE_FLASH * 4));
+            if (!Plausible(fn)) return;
+            ((delegate* unmanaged[Thiscall]<IntPtr, float, float, float, void>)fn)(a, 1f, 0f, 0f);
+            if (_flashes++ < 3) Win32.Log($"enemy hp: red flash on actor 0x{(nint)a:x} for the other player's hit");
+        }
+        catch { }
+    }
+
     /// <summary>Hit this actor for <paramref name="dmg"/> through its own script, as a real hit.</summary>
-    static bool Replay(IntPtr a, float dmg)
+    /// <param name="flash">The red flash too: not for one that was dead before we joined (it is hidden).</param>
+    /// <param name="type">What kind of hit (it decides how it dies), or -1 for the last one seen here.</param>
+    static bool Replay(IntPtr a, float dmg, bool flash = true, int type = -1)
     {
         if (!(dmg > 0f)) return false;
         try
@@ -443,6 +547,8 @@ internal static unsafe class EnemyHp
                 *(uint*)(_buf + INFO_TYPE) = 1;
             }
             *(float*)(_buf + INFO_DAMAGE) = dmg;
+            if (type >= 0) *(int*)(_buf + INFO_TYPE) = type;
+            if (flash) Flash(a, script);
             _replaying = true;
             try { ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr, void>)fn)(script, _buf); }
             finally { _replaying = false; }
@@ -473,15 +579,26 @@ internal static unsafe class EnemyHp
             catch { }
         }
         lock (_gate) _server.Clear();
+        EnemyHits.Reset();
         Win32.Log($"enemy hp: respawn -- {back} brought back, {filled} refilled (epoch {_ep})");
         DevConsole.Log($"samurais respawned: {back} brought back to life, {filled} at full health");
     }
 
     // ── from the network thread ────────────────────────────────────────────────────────────────
 
-    /// <summary>The server's table for a level: "ehps" {lvl, ep, e:[id,prim,hp,...]}.</summary>
-    public static void FromServer(int lvl, int ep, float[]? e)
+    /// <summary>The hits players landed: "ehits" {lvl, ep, h:[by, n, id, prim, type, dx, dy, dz, drop, hp, ...]}.</summary>
+    public static void FromServerHits(int lvl, int ep, double[]? h)
     {
+        if (h == null) return;
+        lock (_gate) if (lvl != _serverLvl || ep != _ep) return;        // another level, or before a respawn
+        EnemyHits.FromServer(h);
+    }
+
+    /// <summary>The server's table for a level: "ehps" {lvl, ep, e:[id,prim,hp,...]}.</summary>
+    /// <param name="hits">This server takes the hits themselves too ("ehit").</param>
+    public static void FromServer(int lvl, int ep, float[]? e, bool hits = false)
+    {
+        EnemyHits.ServerTakesHits(hits);
         lock (_gate)
         {
             if (lvl != _serverLvl) return;

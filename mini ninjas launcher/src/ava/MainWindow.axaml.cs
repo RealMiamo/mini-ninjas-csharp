@@ -28,11 +28,13 @@ public partial class MainWindow : Window
 {
     /// <summary>The tab row, in the page's order.</summary>
     internal static readonly string[] TabNames =
-        ["MODS", "BROWSE", "INVENTORY", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS", "PROFILE"];
+        ["MODS", "BROWSE", "INVENTORY", "FEATURES", "SHADERS", "FIXES", "ACHIEVEMENTS", "UPDATES", "SOCIALS", "PROFILE", "ADMIN"];
 
     internal readonly Api Api = new();
     internal JsonObject Config = new();
     internal JsonArray Mods = [];
+    /// <summary>The mod packs (Api.DiscoverPacks): one row each in Mods, their mods under them.</summary>
+    internal JsonArray Packs = [];
     readonly List<Button> _tabs = [];
     int _active;
 
@@ -47,12 +49,14 @@ public partial class MainWindow : Window
         ShowTab(Math.Max(0, Array.IndexOf(TabNames, Program.StartTab.ToUpperInvariant())));
 
         if (this.FindControl<Button>("LaunchButton") is { } go) go.Click += async (_, _) => await Launch();
+        SetUpPlayMode();
         if (this.FindControl<Button>("Gear") is { } gear)
             gear.Click += async (_, _) => await new SettingsDialog(this).ShowDialog(this);
         if (this.FindControl<Button>("Account") is { } account)
             account.Click += async (_, _) => { if (LoggedIn is null) await new LoginDialog(this).ShowDialog(this); };
         if (this.FindControl<Button>("Friends") is { } friends)
             friends.Click += (_, _) => { if (FriendsPanel.IsOpen) FriendsPanel.Close(); else FriendsPanel.Open(this); };
+        if (this.FindControl<Button>("Admin") is { } admin) admin.Click += (_, _) => AdminPage.Open(this);
         ShowAccount();
         FriendsPanel.Apply(this);       // "Always show the friends list"
         // the online accounts' check-in: a new profile, a picture that arrived, logged out by the server
@@ -79,6 +83,8 @@ public partial class MainWindow : Window
         Closed += (_, _) => { try { Api.Accounts.MarkSeen(); } catch { } };     // "last online" on friends' lists
         Api.StartAchievementWatch();
         StartWatching();
+        // a pack zip put in mods/ while the launcher was closed: unpacked now
+        Opened += async (_, _) => { await UnpackPacks(); await CheckUpdates(false); };
 
         // the launch before this one was stopped half way (Defender can close the launcher itself)
         Opened += async (_, _) =>
@@ -138,10 +144,12 @@ public partial class MainWindow : Window
                 Content = new TextBlock { Text = TabNames[i], LetterSpacing = 0.84 },
             };
             b.Classes.Add("tab");
+            // the row is full, and only admins have this page: the Admin button at the top opens it
+            if (TabNames[i] == "ADMIN") b.IsVisible = false;
             // the PROFILE tab itself is always your own profile (a friend's is opened from Friends)
             b.Click += (_, _) =>
             {
-                if (TabNames[which] == "PROFILE") ProfilePage.Mine();
+                if (TabNames[which] == "PROFILE") { ProfilePage.Mine(); AdminPage.Opened = null; }
                 if (TabNames[which] == "INVENTORY") Inventory.Mine();     // (likewise your own inventory)
                 ShowTab(which);
             };
@@ -160,8 +168,11 @@ public partial class MainWindow : Window
             ProfilePage.Mine();     // and coming back shows your own profile, not the friend's you were looking at
         }
         if (TabNames[which] != "INVENTORY") Inventory.Mine();
+        // (the way back to the admins' list lasts while looking at that player: their profile, their inventory)
+        if (TabNames[which] is not ("PROFILE" or "INVENTORY" or "ADMIN")) AdminPage.Opened = null;
         for (int i = 0; i < _tabs.Count; i++)
             _tabs[i].Classes.Set("active", i == which);
+        this.FindControl<Button>("Admin")?.Classes.Set("active", TabNames[which] == "ADMIN");
         if (this.FindControl<ContentControl>("PanelHost") is { } host)
             host.Content = Panels.Build(this, which);
     }
@@ -238,6 +249,11 @@ public partial class MainWindow : Window
         // multiplayer items are the account's: another one logged in (or none) wears its own
         try { if (Api.WardrobeOpen && Api.Wardrobe.Refit()) RefreshIf("INVENTORY"); } catch { }
         FriendsPanel.Refresh(this);                     // and the friends list who is logged in
+        bool admin = false;
+        try { admin = LoggedIn is not null && Api.Accounts.AmAdmin; } catch { }
+        if (this.FindControl<Button>("Admin") is { } ab) ab.IsVisible = admin;
+        // (logged out, or not an admin any more, with the admin page open; or another admin logged in)
+        if (_tabs.Count > 0 && TabNames[_active] == "ADMIN" && (!admin || !AdminPage.Mine(this))) ShowTab(admin ? _active : 0);
         var me = LoggedIn;
         var profile = me is null ? null : Api.Accounts.MyProfile;
         ShowFriendsButton();
@@ -354,6 +370,7 @@ public partial class MainWindow : Window
             var init = JsonSerializer.SerializeToNode(Api.get_init())!.AsObject();
             Config = init["config"]?.AsObject() ?? new JsonObject();
             Mods = init["mods"]?.AsArray() ?? [];
+            Packs = init["packs"]?.AsArray() ?? [];
 
             // ⚠ THE LOGO COMES FROM THE BACKEND, NOT FROM logo.png: Api.LogoUri knocks the white
             // box out of the artwork and scales it, which is why the page's logo sits on the dark
@@ -509,10 +526,13 @@ public partial class MainWindow : Window
         Config["enabled_mods"] = arr;
     }
 
-    internal void SetEnabled(string filename, bool on)
+    internal void SetEnabled(string filename, bool on) => SetEnabled([filename], on);
+
+    /// <summary>Several mods on or off at once (a whole pack): one write of the settings.</summary>
+    internal void SetEnabled(IEnumerable<string> filenames, bool on)
     {
         var set = EnabledMods();
-        if (on) set.Add(filename); else set.Remove(filename);
+        foreach (var filename in filenames) if (on) set.Add(filename); else set.Remove(filename);
         var arr = new JsonArray();
         foreach (var m in Mods)
         {
@@ -567,13 +587,14 @@ public partial class MainWindow : Window
     {
         try
         {
-            var b64 = Convert.ToBase64String(File.ReadAllBytes(path));
-            var r = JsonSerializer.SerializeToNode(Api.add_mod(Path.GetFileName(path), b64))?.AsObject();
+            // (copied, not read into memory: a pack is hundreds of MB)
+            var r = JsonSerializer.SerializeToNode(Api.add_mod_file(path))?.AsObject();
             bool ok = r?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
             SetStatus(ok ? "Added " + Path.GetFileName(path)
                          : r?["error"]?.ToString() ?? "That file could not be added.");
             LoadState();
             RefreshTab();
+            _ = UnpackPacks();
         }
         catch (Exception e) { SetStatus("That file could not be added: " + e.Message); }
     }
@@ -598,8 +619,89 @@ public partial class MainWindow : Window
             LoadState();
             RefreshTab();
             SetStatus("The mods folder changed — list refreshed.");
+            _ = UnpackPacks();
         };
         _watch.Start();
+    }
+
+    bool _checkingUpdates;
+
+    /// <summary>
+    /// Which mods and packs have a newer file on GameBanana (Api.check_mod_updates): by itself at most every 6 hours, or
+    /// now from the Mods tab's "Check for updates". Says what it found; the rows get their Update buttons.
+    /// </summary>
+    internal async Task CheckUpdates(bool force)
+    {
+        if (_checkingUpdates) return;
+        _checkingUpdates = true;
+        try
+        {
+            if (force) SetStatus("Looking for mod updates on GameBanana…");
+            var r = JsonSerializer.SerializeToNode(await Api.check_mod_updates(force))?.AsObject();
+            if (r is null || r["busy"] is not null) return;
+            if (r["ok"]?.GetValue<bool>() != true)
+            {
+                if (force) SetStatusLast(r["error"]?.ToString() ?? "GameBanana could not be reached.");
+                return;
+            }
+            int n = r["updates"]?.GetValue<int>() ?? 0, guesses = r["suggestions"]?.GetValue<int>() ?? 0;
+            var names = (r["names"] as JsonArray ?? []).Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList();
+            var linked = (r["linked"] as JsonArray ?? []).Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList();
+            var said = new List<string>();
+            if (n == 1) said.Add($"An update{(names.Count > 0 ? " for " + names[0] : "")} is on GameBanana: press Update on its row in Mods.");
+            else if (n > 1) said.Add($"{n} mods have updates on GameBanana: press Update on their rows in Mods.");
+            if (linked.Count > 0) said.Add("Found on GameBanana: " + string.Join(", ", linked) + ".");
+            if (guesses > 0 && (force || r["cached"]?.GetValue<bool>() != true))
+                said.Add(guesses == 1 ? "One mod might be on GameBanana: Mods asks if it is." : $"{guesses} mods might be on GameBanana: Mods asks if they are.");
+            if (force && said.Count == 0) said.Add("Every mod from GameBanana is up to date.");
+            if (said.Count > 0) SetStatusLast(string.Join(" ", said));
+            if (force || r["cached"]?.GetValue<bool>() != true)
+            {
+                LoadState();
+                RefreshTab();
+            }
+        }
+        catch (Exception e) { if (force) SetStatusLast("The update check did not work: " + e.Message); }
+        finally { _checkingUpdates = false; }
+    }
+
+    bool _unpackingPacks;
+
+    /// <summary>
+    /// A pack zip in mods/ (dropped in, added, or there since before): unpacked into a folder of its own, off the window's
+    /// thread, and the zip into the Recycle Bin (Api.unpack_packs, ModPacks). A zip round one mod becomes that mod.
+    /// </summary>
+    internal async Task UnpackPacks()
+    {
+        if (_unpackingPacks) return;
+        try
+        {
+            if (JsonSerializer.SerializeToNode(Api.packs_waiting())?["count"]?.GetValue<int>() is not > 0) return;
+        }
+        catch { return; }
+        _unpackingPacks = true;
+        try
+        {
+            SetStatus("Unpacking a mod pack…");
+            var r = JsonSerializer.SerializeToNode(await Api.unpack_packs())?.AsObject();
+            var said = new List<string>();
+            foreach (var m in (r?["made"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                var name = m["name"]?.ToString() ?? "";
+                int adopted = m["adopted"] is JsonValue av && av.TryGetValue<int>(out var ad) ? ad : 0;
+                said.Add(m["pack"]?.GetValue<bool>() == true
+                    ? $"Unpacked the pack {name}: {m["mods"]} mods, under one row in Mods (the zip went to the Recycle Bin)."
+                      + (adopted > 0 ? $" {adopted} of them were in mods/ on their own already: those copies went to the Recycle Bin too, and what was on or worn stays so." : "")
+                    : $"{name} was a zip around one mod: it is in your mods list now.");
+            }
+            foreach (var p in (r?["problems"] as JsonArray ?? [])) said.Add("Could not unpack " + p);
+            if (said.Count > 0) SetStatusLast(string.Join(" ", said));
+            LoadState();
+            RefreshTab();
+            _modsSig = Sig();
+        }
+        catch (Exception e) { SetStatus("The pack could not be unpacked: " + e.Message); }
+        finally { _unpackingPacks = false; }
     }
 
     string Sig()
@@ -630,7 +732,8 @@ public partial class MainWindow : Window
     internal bool LiveUpdate()
     {
         var game = GamePath;
-        if (game.Length == 0 || !MiniNinjas.Launcher.Api.GameRunning()) return false;
+        // (a Vanilla game wears nothing of the Inventory; Vanilla++ wears it)
+        if (game.Length == 0 || !Api.LiveAllowed || !MiniNinjas.Launcher.Api.GameRunning()) return false;
         Api.LiveUpdate(game, [.. EnabledPaths()], text => Dispatcher.UIThread.Post(() => SetStatus(text)));
         return true;
     }
@@ -646,10 +749,14 @@ public partial class MainWindow : Window
         }
         go.IsEnabled = false;
         go.Content = new TextBlock { Text = "Working…", LetterSpacing = 0.42 };
+        if (this.FindControl<Button>("PlayMode") is { } pm) pm.IsEnabled = false;
         try
         {
-            var paths = EnabledPaths();
-            var result = await Api.launch(game, [.. paths], Config["install_hash"]?.ToString(), Config["shader"]);
+            // ⚠ VANILLA TAKES NO MOD AT ALL, whatever is ticked in Mods (Api.launch leaves out the skins too). VANILLA++
+            // takes only what the Inventory wears of them (the author 2026-12-21: "for vannila++ i want too keep inventory on")
+            var mode = PlayModeKey;
+            var paths = mode == "vanilla" ? [] : EnabledPaths();
+            var result = await Api.launch(game, [.. paths], Config["install_hash"]?.ToString(), Config["shader"], mode);
             var node = JsonSerializer.SerializeToNode(result)?.AsObject();
             bool ok = node?["ok"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
             if (!ok) ShowProblem("The game did not start", node?["error"]?.ToString() ?? "The launch did not start.");
@@ -663,12 +770,69 @@ public partial class MainWindow : Window
         if (this.FindControl<Button>("LaunchButton") is not { } go) return;
         go.IsEnabled = true;
         go.Content = new TextBlock { Text = "Launch", LetterSpacing = 0.42 };
+        if (this.FindControl<Button>("PlayMode") is { } pm) pm.IsEnabled = true;
+    }
+
+    // ── how to play: the arrow left of Launch (the author 2026-12-21) ──────────────────────────────
+    /// <summary>The choices: what the config keeps (<c>play_mode</c>), what the button says, what it means.</summary>
+    internal static readonly (string Key, string Name, string What)[] PlayModes =
+    [
+        ("modded", "Modded", "The mods that are on in Mods, and what you wear in Inventory."),
+        ("vanilla", "Vanilla", "The game as it shipped: no mods, no skins, no snowballs. The console and Fixes stay."),
+        ("vanillapp", "Vanilla++", "The game as it shipped, with Snowballs, Vanilla Enhanced, the two flasks and what you wear in Inventory "
+                                   + "(skins and crosshair, no other mods), and damage set to: cherry bomb 50, time bomb 80, "
+                                   + "aimed arrows 35, darts 15."),
+    ];
+
+    internal string PlayModeKey => Config["play_mode"]?.ToString() is ("vanilla" or "vanillapp") and var m ? m : "modded";
+
+    void SetUpPlayMode() => ShowPlayMode();
+
+    /// <summary>The button says the choice, and its menu (opened by the button itself) ticks it.</summary>
+    void ShowPlayMode()
+    {
+        if (this.FindControl<Button>("PlayMode") is not { } b) return;
+        var now = PlayModeKey;
+        var mode = PlayModes.First(p => p.Key == now);
+        b.Content = new TextBlock { Text = mode.Name + "  ▾", LetterSpacing = 0.42, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
+        ToolTip.SetTip(b, "How Launch plays the game: " + mode.What);
+        var menu = new MenuFlyout { Placement = PlacementMode.TopEdgeAlignedRight };
+        foreach (var (key, name, what) in PlayModes)
+        {
+            var head = new StackPanel { Spacing = 1, Margin = new Avalonia.Thickness(0, 3) };
+            head.Children.Add(new TextBlock { Text = (key == now ? "✓  " : "") + name, FontWeight = Avalonia.Media.FontWeight.Bold,
+                                              Margin = new Avalonia.Thickness(key == now ? 0 : 19, 0, 0, 0) });
+            head.Children.Add(new TextBlock { Text = what, FontSize = 11, Opacity = 0.7, MaxWidth = 340,
+                                              TextWrapping = Avalonia.Media.TextWrapping.Wrap, Margin = new Avalonia.Thickness(19, 0, 0, 0) });
+            var item = new MenuItem { Header = head, Tag = key };
+            var k = key;
+            item.Click += (_, _) =>
+            {
+                Config["play_mode"] = k;
+                SaveConfig();
+                // (after the menu has closed: a new menu in its place while it is still open would not close)
+                Dispatcher.UIThread.Post(ShowPlayMode);
+                SetStatus($"Launch plays {PlayModes.First(p => p.Key == k).Name} now.");
+            };
+            menu.Items.Add(item);
+        }
+        b.Flyout = menu;
     }
 
     internal void SetStatus(string msg)
     {
         if (this.FindControl<TextBlock>("StatusLine") is { } s) s.Text = msg;
     }
+
+    /// <summary>
+    /// The last word on a long job (a download, an unpack): said after the progress lines still on their way.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ THE BACKEND'S PROGRESS COMES BY Dispatcher.Post (LauncherHost.Status), so a few of its lines can still be queued
+    /// when the job's await returns. Said at once, "Unpacked the pack" was overwritten by "Unpacking Bow_Boko_Bow_mod…".
+    /// Posted at Background priority, it comes after them.
+    /// </remarks>
+    internal void SetStatusLast(string msg) => Dispatcher.UIThread.Post(() => SetStatus(msg), DispatcherPriority.Background);
 
     /// <summary>A <c>data:</c> URI from the backend as a bitmap. Null for anything unreadable.</summary>
     internal static Bitmap? Decode(string dataUri)

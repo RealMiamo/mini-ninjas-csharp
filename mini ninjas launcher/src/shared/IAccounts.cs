@@ -61,6 +61,24 @@ public interface IAccounts
     ServerInfo? ServerState() => null;
     /// <summary>Turn the server on or off (an admin). Off: only admins can sign in or use it. Null when it worked.</summary>
     string? SetServerOpen(bool open) => "Only the online accounts have a server to turn off.";
+    /// <summary>
+    /// Every player, A to Z by @name, a page at a time (an admin; the author 2026-12-15: "a admin panel for admins only where you
+    /// can browse all users alphabeticly"). <paramref name="letter"/>: "" for all, "a".."z", "0" = a number or a sign;
+    /// <paramref name="search"/> (instead of a letter): in @names and display names. ⚠ WAITS FOR THE SERVER, unlike the
+    /// rest here: never on the window's thread. ⚠ Never says who is online or was: only friends see that (user agreement).
+    /// </summary>
+    (PlayersPage? Page, string? Problem) AllPlayers(string letter = "", string search = "", string? after = null);
+    /// <summary>
+    /// The online game servers, up or not, for the Admin page (an admin). Null and a problem when it can't be asked.
+    /// ⚠ Waits for the service.
+    /// </summary>
+    (List<GameServerRow>? Servers, string? Problem) GameServers() => ([], null);
+    /// <summary>Who may join it (admins only, or everyone) and / or its level (an admin). Back: the server as it is now.</summary>
+    (GameServerRow? Server, string? Problem) ChangeGameServer(string id, bool? everyone = null, string? level = null) =>
+        (null, "Game servers are only on the online accounts.");
+    /// <summary>A profile's picture on this PC, fetched first when it isn't here yet. ⚠ Waits for it, and raises no
+    /// <see cref="Changed"/>: for a long list, where <see cref="PictureFile"/> would redraw the window for every one.</summary>
+    string? WaitForPicture(ProfileRow p) => PictureFile(p);
     /// <summary>The server said it is turned off (for a player who isn't an admin): their login waits for it.</summary>
     bool ServerClosed => false;
     /// <summary>Why the server logged this launcher out, when it said (banned), else null.</summary>

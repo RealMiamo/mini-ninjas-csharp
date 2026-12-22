@@ -83,28 +83,38 @@ public static class Tex
     }
 
     /// <summary>DXT1: two 565 endpoints and 2 bits per pixel. Ported line for line.</summary>
-    public static byte[] EncodeDxt1(Rgba img)
+    /// <param name="clear">
+    /// Texels with alpha under 128 are see-through: their block is written the other way DXT1 has (the first colour not above
+    /// the second: three colours, and the fourth is "clear"), the way the game's own hat sign is. Only for a thing the game
+    /// draws see-through (<see cref="ModCompiler.CutOutSlots"/>); every other picture stays as solid as it always was.
+    /// </param>
+    public static byte[] EncodeDxt1(Rgba img, bool clear = false)
     {
         int w = img.Width, h = img.Height;
         var outp = new byte[Math.Max(1, (w + 3) / 4) * Math.Max(1, (h + 3) / 4) * 8];
         int o = 0;
         Span<int> r = stackalloc int[16], g = stackalloc int[16], b = stackalloc int[16];
+        Span<bool> see = stackalloc bool[16];
 
         for (int by = 0; by < h; by += 4)
             for (int bx = 0; bx < w; bx += 4)
             {
                 int loI = 0, hiI = 0;
                 double loL = double.MaxValue, hiL = double.MinValue;
+                bool anySee = false;
                 for (int j = 0; j < 4; j++)
                     for (int i = 0; i < 4; i++)
                     {
                         int k = j * 4 + i;
-                        var (pr, pg, pb_, _) = img.Get(Math.Min(bx + i, w - 1), Math.Min(by + j, h - 1));
+                        var (pr, pg, pb_, pa) = img.Get(Math.Min(bx + i, w - 1), Math.Min(by + j, h - 1));
                         r[k] = pr; g[k] = pg; b[k] = pb_;
+                        see[k] = clear && pa < 128;
+                        if (see[k]) { anySee = true; continue; }
                         double lum = 0.299 * pr + 0.587 * pg + 0.114 * pb_;
                         if (lum < loL) { loL = lum; loI = k; }
                         if (lum > hiL) { hiL = lum; hiI = k; }
                     }
+                if (anySee) { ClearBlock(outp.AsSpan(o, 8), r, g, b, see, loL <= hiL ? loI : -1, hiI); o += 8; continue; }
 
                 int c0 = C565(r[hiI], g[hiI], b[hiI]), c1 = C565(r[loI], g[loI], b[loI]);
                 if (c0 == c1)
@@ -150,6 +160,44 @@ public static class Tex
     }
 
     static int C565(int r, int g, int b) => ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+
+    /// <summary>
+    /// A block with see-through texels: colour 0 not above colour 1, so index 2 is halfway between them and index 3 is clear.
+    /// <paramref name="lo"/> -1: nothing in it is solid.
+    /// </summary>
+    static void ClearBlock(Span<byte> outp, Span<int> r, Span<int> g, Span<int> b, Span<bool> see, int lo, int hi)
+    {
+        if (lo < 0)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(outp, 0);
+            BinaryPrimitives.WriteUInt16LittleEndian(outp[2..], 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(outp[4..], 0xFFFFFFFF);
+            return;
+        }
+        int c0 = C565(r[lo], g[lo], b[lo]), c1 = C565(r[hi], g[hi], b[hi]);
+        int aR = r[lo], aG = g[lo], aB = b[lo], bR = r[hi], bG = g[hi], bB = b[hi];
+        if (c0 > c1) { (c0, c1) = (c1, c0); (aR, bR) = (bR, aR); (aG, bG) = (bG, aG); (aB, bB) = (bB, aB); }
+        Span<int> pr = [aR, bR, (aR + bR) / 2], pg = [aG, bG, (aG + bG) / 2], pb = [aB, bB, (aB + bB) / 2];
+        uint bits = 0;
+        for (int k = 0; k < 16; k++)
+        {
+            int best = 3;
+            if (!see[k])
+            {
+                int bestD = int.MaxValue;
+                for (int p = 0; p < 3; p++)
+                {
+                    int dr = r[k] - pr[p], dg = g[k] - pg[p], db = b[k] - pb[p];
+                    int d = dr * dr + dg * dg + db * db;
+                    if (d < bestD) { bestD = d; best = p; }
+                }
+            }
+            bits |= (uint)best << (2 * k);
+        }
+        BinaryPrimitives.WriteUInt16LittleEndian(outp, (ushort)c0);
+        BinaryPrimitives.WriteUInt16LittleEndian(outp[2..], (ushort)c1);
+        BinaryPrimitives.WriteUInt32LittleEndian(outp[4..], bits);
+    }
 
     /// <summary>
     /// Replace every mip of the first DXT1 entry whose name contains <paramref name="nameSub"/>.

@@ -21,7 +21,7 @@ namespace MiniNinjas.Studio.Ava;
 /// ⚠ THE BACKEND IS NOT TOUCHED. Every control calls the same <see cref="Api"/> method the page
 /// called and reads its answer as JSON -- the two windows can only differ in how they show it.
 /// <para>Modes: Model Studio (StudioWindow.Models.cs) and Level Editor (StudioWindow.Level.cs) are
-/// real, as is Mod Builder; Animation and Console are shown as the Python studio has them, marked "soon".</para>
+/// real, as are Animation, Audio and Mod Builder; Console is shown as the Python studio has it, marked "soon".</para>
 /// </remarks>
 public partial class StudioWindow : Window, IStudioHost
 {
@@ -43,12 +43,22 @@ public partial class StudioWindow : Window, IStudioHost
         _api = api;
         _api.Host = this;
         Title = "Mini Ninjas Mod Studio " + Api.CurrentVersion;
+        // the title bar's and Alt+Tab's picture: the exe's own, carried inside it (no file beside it to lose)
+        try { if (typeof(StudioWindow).Assembly.GetManifestResourceStream("logo.ico") is { } ico) Icon = new WindowIcon(ico); } catch { }
         Opened += (_, _) => DarkTitleBar();
+        AskOnClose();
         this.FindControl<ContentControl>("Root")!.Content = BuildShell();
         UpdatesAtStart();
         EnsureGameData();
+        if (Program.Has("--rebuild-data")) Dispatcher.UIThread.Post(async () => { await Task.Delay(9000); EnsureGameData(force: true); });      // (a test)
         if (Program.Has("--settings")) Dispatcher.UIThread.Post(async () => { await Task.Delay(800); OpenSettings(); await CheckUpdates(quiet: false); });
-        ShowMode(Program.Has("--anim") ? "anim" : Program.StartLevel || Program.StartEditor || Program.Has("--new-level") ? "level" : "model");
+        ShowMode(Program.Has("--anim") ? "anim" : Program.Has("--audio") ? "audio" : Program.StartLevel || Program.StartEditor || Program.Has("--new-level") ? "level" : "model");
+        // test: --fbx-test <folder> [--fbx-pick a;b] [--fbx-archive C09]: list, search, pick and export with nobody at the mouse
+        if (Program.Arg("--fbx-test") is { } fbx) Dispatcher.UIThread.Post(async () => { await Task.Delay(1200); await ExportTest(fbx); if (!Program.Has("--stay")) Close(); });
+        // test: --audio-test <empty folder> (silent)
+        if (Program.Arg("--audio-test") is { } sound) Dispatcher.UIThread.Post(async () => { await Task.Delay(1200); await AudioTest(sound); if (!Program.Has("--stay")) Close(); });
+        // test: --audio-swap-test <folder> (silent): new sounds dropped on the game's; files to try in <folder>/in
+        if (Program.Arg("--audio-swap-test") is { } swap) Dispatcher.UIThread.Post(async () => { await Task.Delay(1200); await AudioSwapTest(swap); if (!Program.Has("--stay")) Close(); });
         // test: --open-project <file> opens a project the way the toolbar's Open does, from whatever tab is up
         if (Program.Arg("--open-project") is { } op)
             Dispatcher.UIThread.Post(async () =>
@@ -127,7 +137,7 @@ public partial class StudioWindow : Window, IStudioHost
 
         // the mode pills, in the Python studio's order
         var tray = new StackPanel { Orientation = Orientation.Horizontal };
-        foreach (var (id, text, soon) in new[] { ("model", "Model Studio", false), ("anim", "Animation", false), ("mod", "Mod Builder", false), ("console", "Console", true), ("level", "Level Editor", false) })
+        foreach (var (id, text, soon) in new[] { ("model", "Model Studio", false), ("anim", "Animation", false), ("audio", "Audio", false), ("mod", "Mod Builder", false), ("console", "Console", true), ("level", "Level Editor", false) })
         {
             var b = new Button
             {
@@ -212,7 +222,8 @@ public partial class StudioWindow : Window, IStudioHost
 
     void ShowMode(string id)
     {
-        if (id is "console") { Toast(Cap(id) + " is not in the C# studio yet — Model Studio, Animation, Mod Builder and Level Editor are."); return; }
+        if (id is "console") { Toast(Cap(id) + " is not in the C# studio yet — Model Studio, Animation, Audio, Mod Builder and Level Editor are."); return; }
+        if (_mode == "audio" && id != "audio") AudioLeft();
         _mode = id;
         foreach (var (mid, b) in _modes) b.Classes.Set("on", mid == id);
         _actions.Children.Clear();
@@ -228,6 +239,12 @@ public partial class StudioWindow : Window, IStudioHost
             _work.Content = _animView;
             AnimActivated();
         }
+        else if (id == "audio")
+        {
+            _soundView ??= BuildAudio();
+            _work.Content = _soundView;
+            AudioActivated();
+        }
         else if (id == "level")
         {
             _levelView ??= BuildLevel();
@@ -242,7 +259,7 @@ public partial class StudioWindow : Window, IStudioHost
         }
     }
 
-    static string Cap(string id) => id switch { "anim" => "Animation", "mod" => "Mod Builder", "console" => "Console", _ => id };
+    static string Cap(string id) => id switch { "anim" => "Animation", "audio" => "Audio", "mod" => "Mod Builder", "console" => "Console", _ => id };
 
     // ── shared little pieces ────────────────────────────────────────────────────────────────
 
@@ -379,7 +396,7 @@ public partial class StudioWindow : Window, IStudioHost
 
         var req = new TextBlock { Text = "REQUIRED", FontSize = 10, LetterSpacing = 0.6, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#D24B2C"), Margin = new Thickness(6, 0, 0, 0) };
         var close = new Button { Content = "Close" }; close.Classes.Add("sbtn");
-        close.Click += (_, _) => { CloseDialog(); ModelsRefresh(); };
+        close.Click += (_, _) => { CloseDialog(); ModelsRefresh(); if (_mode == "audio") _ = ReadSoundsSafe(); };
 
         var box = new Border
         {

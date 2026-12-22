@@ -9,7 +9,7 @@ namespace MiniNinjas.Mods;
 /// <summary>Which entry inside which level archive a mod wants to change.</summary>
 public readonly record struct OverrideKey(string Archive, string Entry)
 {
-    public override string ToString() => $"{Archive}!{Entry}";
+    public override string ToString() => Archive == SoundSwap.Archive ? $"the sound {Entry}" : $"{Archive}!{Entry}";
 }
 
 /// <summary>A run of bytes written at a fixed offset inside an existing entry.</summary>
@@ -66,7 +66,7 @@ public sealed record Ovr(byte[]? Bytes, Edit[]? Edits, string FromMod, ChunkEdit
                 sha.TransformBlock(BitConverter.GetBytes(~c.Chunk), 0, 4, null, 0);
                 sha.TransformBlock(c.Data, 0, c.Data.Length, null, 0);
             }
-            if (Own != 0) sha.TransformBlock(BitConverter.GetBytes((long)Own << 32 | OwnItems.Version), 0, 8, null, 0);
+            if (Own != 0) sha.TransformBlock(BitConverter.GetBytes((long)Own << 32 | (uint)OwnItems.VersionOf(Own)), 0, 8, null, 0);
             sha.TransformFinalBlock([], 0, 0);
             return _h = Convert.ToHexString(sha.Hash!, 0, 8);
         }
@@ -274,6 +274,10 @@ public sealed class DeliveryState
     public Dictionary<string, string> SourceStamps { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The files new sounds went into (<see cref="SoundSwap"/>), and how to undo that.</summary>
+    public Dictionary<string, SoundFileState> Sounds { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static DeliveryState Load(string path)
     {
         try { return JsonSerializer.Deserialize(File.ReadAllText(path), StateJson.Default.DeliveryState) ?? new(); }
@@ -325,7 +329,8 @@ public sealed class FileDeliverer(string pristineRoot, string targetRoot, Zip.St
     public ApplyPlan Plan(Composed want, DeliveryState state)
     {
         var rewrite = new List<string>();
-        foreach (var archive in want.Items.Keys.Select(k => k.Archive)
+        // (new sounds are no archive: SoundSwap puts them in)
+        foreach (var archive in want.Items.Keys.Select(k => k.Archive).Where(a => a != SoundSwap.Archive)
                                    .Distinct(StringComparer.OrdinalIgnoreCase))
         {
             var fp = want.ArchiveFingerprint(archive);

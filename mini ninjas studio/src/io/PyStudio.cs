@@ -9,7 +9,8 @@ namespace MiniNinjas.Studio.IO;
 /// <paramref name="Group"/> is what a TARGET picks by (a ninja's texture name, a prop's part).
 /// </summary>
 /// <param name="Alpha">Per vertex 0..1 for a pass the game BLENDS by its vertex alpha (snow over bark: TRANS_ON_OPAQUE), else null.</param>
-public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut, float[]? Alpha = null);
+/// <param name="Part">Which part of subjects.json it is (a ninja's), else -1.</param>
+public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut, float[]? Alpha = null, int Part = -1);
 
 /// <summary>A named prop from the Python studio's entity catalogue (game assets/entities/&lt;id&gt;/).</summary>
 public sealed record PyEntity(string Id, string Name, int Tris, string Dir, float[]? Basis);
@@ -79,9 +80,10 @@ public static class PyStudio
     /// </summary>
     public static readonly PyTarget[] Targets =
     [
-        new("hiro", "hiro", "Characters", "Hiro (full)", "Hiro — full character", "忍", [0, 1, 2, 3, 4, 5, 6, 7, 8], "body + gear (no hat)", null),
+        new("hiro", "hiro", "Characters", "Hiro (full)", "Hiro — full character", "忍", [0, 1, 2, 3, 4, 5, 7, 8, 12], "body + gear (no hat)", null),
         new("hirobody", "hiro", "Characters", "Hiro (body)", "Hiro — body only, no gear", "体", [0, 1, 2, 3, 8], "skin only (no gear)", null, FrameFrom: "hiro"),
         new("sword", "hiro", "Gear", "Sword", "Sword", "刀", [15], "Hiro's katana (chunk 307) — its own texture, no enemy-sword bleed", null),
+        new("holster", "hiro", "Gear", "Holster", "Sword holster", "鞘", [34], "the sheath on his back (chunk 1036) — its own texture, apart from the sword's", null),
         new("hat", "hiro", "Gear", "Hat", "Hat", "笠", [10, 11], "straw hat", null),
         new("pack", "hiro", "Gear", "Backpack", "Backpack", "荷", [4, 7], "bedroll + red back-rope (10489)", null),
         new("masterbody", "master", "Characters", "Ninja Master", "Ninja Master — full body", "翁", [16, 26, 27], "live-captured (3.7k v)", "captured from game — experimental"),
@@ -89,9 +91,9 @@ public static class PyStudio
         new("masterhat", "master", "Gear", "Master Hat", "Ninja Master — hat only", "笠", [26, 27], "user-identified via the live texture scan + part browser", null),
         new("futobody", "futo", "Characters", "Futo", "Futo — full body", "太", [17], "file-extracted (4.7k v)", "experimental"),
         new("hammer", "futo", "Gear", "Futo hammer", "Futo — hammer", "槌", [24, 25], "Club_Samurai mesh + texture (from files)", null),
-        new("suzumebody", "suzume", "Characters", "Suzume", "Suzume — full body", "雀", [18], "file-extracted", "experimental"),
+        new("suzumebody", "suzume", "Characters", "Suzume", "Suzume — full body", "雀", [18, 29], "file-extracted, with the sign on her hat (the author 12-22)", "experimental"),
         new("suzumeweapon", "suzume", "Gear", "Suzume flute", "Suzume — flute", "笛", [28], "user-confirmed (vchunk 409)", null),
-        new("suzumeheadband", "suzume", "Gear", "Suzume headband", "Suzume — headband", "鉢", [29], "user-confirmed (vchunk 4235)", null),
+        new("suzumeheadband", "suzume", "Gear", "Hat sign", "Suzume — hat sign", "札", [29], "the sign on her hat (vchunk 4235)", null),
         new("torabody", "tora", "Characters", "Tora", "Tora — full body", "虎", [19, 22], "file-extracted", "experimental"),
         new("toraweapon", "tora", "Gear", "Tora blades", "Tora — twin blades", "刃", [22], "split out of his body mesh (the game bakes them in)", null),
         new("kunoichibody", "kunoichi", "Characters", "Kunoichi", "Kunoichi — full body", "く", [20], "file-extracted", "experimental"),
@@ -305,66 +307,6 @@ public static class PyStudio
         static float F(string s) => float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) ? f : float.NaN;
     }
 
-    /// <summary>A part with what skinning needs: per vertex 4 palette slots and 4 weights, and which palette ("body"/"upper"; "" = rigid).</summary>
-    public sealed record SkinPart(MeshPart Mesh, int[] Slots, float[] Weights, string Palette);
-
-    /// <summary>
-    /// A target's parts WITH their skin (subjects.json bones/wts/pal) for the Animation tab. A vertex
-    /// whose weights hold a NaN belongs to a rigid part and rides its first slot alone (see below).
-    /// </summary>
-    public static List<SkinPart>? SkinParts(string assetsDir, PyTarget t)
-    {
-        var meshes = TargetParts(assetsDir, t);
-        if (meshes is null) return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(JsonText(Path.Combine(assetsDir, "subjects.json")));
-            var all = doc.RootElement.GetProperty("model").GetProperty("parts").EnumerateArray().ToList();
-            var outl = new List<SkinPart>();
-            int k = 0;
-            foreach (int i in t.Parts.OrderBy(x => x))
-            {
-                if (k >= meshes.Count) break;
-                var part = all[i];
-                var mesh = meshes[k++];
-                int nv = mesh.Pos.Length / 3;
-                var slots = new int[nv * 4]; var w = new float[nv * 4];
-                string pal = part.TryGetProperty("pal", out var pe) && pe.ValueKind == JsonValueKind.String ? pe.GetString() ?? "" : "";
-                bool skinned = (pal == "body" || pal == "upper") && part.TryGetProperty("bones", out var bs) && bs.ValueKind == JsonValueKind.Array && part.TryGetProperty("wts", out var ws) && ws.ValueKind == JsonValueKind.Array;
-                if (skinned)
-                {
-                    var bl = part.GetProperty("bones").EnumerateArray().ToList(); var wl = part.GetProperty("wts").EnumerateArray().ToList();
-                    for (int v = 0; v < nv && v < bl.Count && v < wl.Count; v++)
-                    {
-                        var bb = bl[v].EnumerateArray().ToList(); var ww = wl[v].EnumerateArray().ToList();
-                        // ⚠ RIGID parts (Hiro's sword pieces, a pack piece, a head piece) come out of the export
-                        // as bones [s,0,0,0] + weights [0, NaN, ~0.9, 0] -- a misread format, not weights.
-                        // Dropping the NaN put the weight on slot 0 (the HIPS), so the sword floated off his
-                        // back. They ride their FIRST slot (the sword -> bone 20, the back; checked 2026-12-02).
-                        if (ww.Any(x => x.ValueKind != JsonValueKind.Number || !double.IsFinite(x.GetDouble())) && bb.Count > 0 && bb[0].ValueKind == JsonValueKind.Number)
-                        {
-                            slots[v * 4] = (int)bb[0].GetDouble(); w[v * 4] = 1;
-                            continue;
-                        }
-                        float sum = 0;
-                        for (int j = 0; j < 4 && j < bb.Count && j < ww.Count; j++)
-                        {
-                            double x = ww[j].ValueKind == JsonValueKind.Number ? ww[j].GetDouble() : double.NaN;
-                            slots[v * 4 + j] = bb[j].ValueKind == JsonValueKind.Number ? (int)bb[j].GetDouble() : 0;
-                            w[v * 4 + j] = double.IsFinite(x) && x > 0 ? (float)x : 0;
-                            sum += w[v * 4 + j];
-                        }
-                        if (sum > 1e-6f) for (int j = 0; j < 4; j++) w[v * 4 + j] /= sum;
-                        else { w[v * 4] = 1; }
-                    }
-                }
-                outl.Add(new SkinPart(mesh, slots, w, skinned ? pal : ""));
-            }
-            return outl;
-        }
-        catch (Exception e) { LastError = e.GetType().Name + ": " + e.Message; return null; }
-    }
-
     /// <summary>A subject's parts with textures (subjects.json: per-part uvs, textures as PNG data URIs).</summary>
     public static List<MeshPart>? SubjectParts(string assetsDir, PySubject s) =>
         ReadParts(assetsDir, (i, tex, part) => s.Textures.Contains(tex) && Wanted(s, tex, part));
@@ -412,7 +354,7 @@ public static class PyStudio
                     if (tr.ValueKind == JsonValueKind.Array) foreach (var i in tr.EnumerateArray()) idx.Add(i.GetInt32());
                     else idx.Add(tr.GetInt32());
                 }
-                list.Add(new MeshPart(tex, [.. pos], [.. idx], uv.Count == pos.Count / 3 * 2 ? [.. uv] : null, Tex(tex), false));
+                list.Add(new MeshPart(tex, [.. pos], [.. idx], uv.Count == pos.Count / 3 * 2 ? [.. uv] : null, Tex(tex), false, Part: index));
             }
             return list.Count > 0 ? list : null;
         }

@@ -81,7 +81,7 @@ public partial class StudioWindow
             Children =
             {
                 new TextBlock { Text = "Mod Builder", FontSize = 20, FontWeight = FontWeight.SemiBold },
-                WithTop(Hint("Everything you changed goes into one mod: reskinned texture slots, models imported onto a target, and the project's levels. The launcher builds it into the game when you install it."), 4),
+                WithTop(Hint("Everything you changed goes into one mod: reskinned texture slots, models imported onto a target, new sounds (Audio), and the project's levels. The launcher builds it into the game when you install it."), 4),
                 WithTop(Card(Lab("Mod details"), two, Field("Description", _modDesc)), 18),
                 Card(Lab("Will export"), _modSummary),
                 Card(Lab("Levels"), LevelsCardBody()),
@@ -127,6 +127,12 @@ public partial class StudioWindow
             if (ModExport.SlotSupported(slot)) { Line("▨", $"Reskin · {GroupName("", slot)} ({slot})", "#4FA085"); n++; }
             else Line("⚠", $"{slot}: the launcher can't reskin this slot yet — left out", "#D69A34");
         }
+        foreach (var slot in _unmirrored.Order(StringComparer.Ordinal))
+        {
+            if (slot == "Hiro" && BodyLayer() is not null) { Line("ℹ", "Hiro non-mirrored: left out — his body is your own model, which has its own picture", "#9C8C74"); continue; }
+            Line("◐", $"Non-mirrored · {GroupName("", slot)} ({slot})" + (_slotCustom.ContainsKey(slot) ? " — each side its own half of your picture" : " — no reskin yet: the game's picture on both halves, so it looks as before"), "#4FA085");
+            n++;
+        }
         var meshes = CollectMeshExports();
         foreach (var m in meshes)
         {
@@ -134,17 +140,34 @@ public partial class StudioWindow
             Line("◆", $"Model · {label} ← {m.Source}" + (m.TexPng is not null ? " (with its texture)" : ""), "#F3A488");
             n++;
         }
-        foreach (var l in _mLayers.Where(l => !ModExport.MeshTargets.Contains(l.Target)))
+        if (BodyLayer() is { } bl)
+        {
+            Line("人", $"Hiro's body ← {bl.Name}" + (bl.Rig switch { "own" => " (its own skeleton, fitted onto his)", "auto" => " (a generated skeleton, fitted onto his)", _ => " (his skeleton)" }) + (bl.KeepPack ? ", backpack on" : "") + (bl.Ribbon ? ", ribbon on" : ""), "#F3A488");
+            n++;
+            int more = _mLayers.Count(l => HiroBody.IsBody(l.Target)) - 1;
+            if (more > 0) Line("ℹ", $"{more + 1} models on Hiro: only one ships (the selected one, else the newest shown)", "#9C8C74");
+            if (_slotCustom.ContainsKey("Hiro")) Line("ℹ", "Your Hiro reskin is used for his ribbon only: the body wears your model's picture", "#9C8C74");
+        }
+        foreach (var l in _mLayers.Where(l => !ModExport.MeshTargets.Contains(l.Target) && !HiroBody.IsBody(l.Target)))
         {
             var label = PyStudio.Targets.FirstOrDefault(t => t.Key == l.Target)?.Short ?? l.Target;
             Line("⚠", $"{l.Name} on {label}: the launcher can't swap this mesh yet — left out", "#D69A34");
         }
+        foreach (var (name, ns) in _newSounds.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            Line("♪", $"Sound · {SoundWords(name)} ← {ns.File}", "#7FDB94");
+            n++;
+        }
         foreach (var g in _mLayers.Where(l => ModExport.MeshTargets.Contains(l.Target)).GroupBy(l => l.Target).Where(g => g.Count() > 1))
             Line("ℹ", $"{g.Count()} models on {g.Key}: only one ships (the selected one, else the newest)", "#9C8C74");
         if (n == 0 && _projLevels.Count > 0)
-            _modSummary.Children.Add(Hint("No reskins or models — the project's levels (below) are the mod."));
+            _modSummary.Children.Add(Hint("No reskins, models or sounds — the project's levels (below) are the mod."));
         else if (n == 0)
-            _modSummary.Children.Add(Hint("Nothing yet — in Model Studio, pick a ninja, then import a picture onto a texture slot or a model onto a target."));
+            _modSummary.Children.Add(Hint("Nothing yet — in Model Studio, pick a ninja, then import a picture onto a texture slot or a model onto a target. Or in Audio, drop a sound file on one of the game's sounds."));
+        if (_newSounds.Count > 0 || BodyLayer() is not null)
+            _modSummary.Children.Add(WithTop(Hint((_newSounds.Count > 0 && BodyLayer() is not null ? "New sounds and a body" : _newSounds.Count > 0 ? "New sounds" : "A body of your own") + " need launcher 2.8 or newer: an older one leaves them out."), 4));
+        if (_unmirrored.Count > 0)
+            _modSummary.Children.Add(WithTop(Hint("Non-mirrored ninjas need launcher 2.8 or newer: the mod asks for it."), 4));
     }
 
     async Task ExportMod(string? zipPath)
@@ -164,12 +187,20 @@ public partial class StudioWindow
             bool existed = File.Exists(zipPath);
             var textures = new Dictionary<string, byte[]>(_slotCustom);
             var meshes = CollectMeshExports();
+            var sounds = CollectSoundExports();
+            SetHint(_modResult, "Exporting…", "");
+            // his body (Hiro's slot reskin then only colours the ribbon: it is in the body's sheet)
+            var (body, bodyNote) = await CollectBodyExport();
+            if (body is not null) textures.Remove("Hiro");
             // ⚠ read the boxes HERE: a control touched from the worker throws "Call from invalid thread"
             var path = zipPath;
             string ver = (_modVersion.Text ?? "1.0").Trim(), author = (_modAuthor.Text ?? "").Trim(), desc = (_modDesc.Text ?? "").Trim();
             SetHint(_modResult, "Exporting…", "");
             var (levels, project, levelNotes) = await LevelsForExport();
-            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes, levels, project));
+            // non-mirrored ninjas, by the launcher's names (not Hiro when his body is a model of your own: it has its own picture)
+            var unmirror = _unmirrored.Select(MiniNinjas.Mods.Unmirror.WhoOf).OfType<string>().Where(w => !(w == "hiro" && body is not null)).ToList();
+            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes, levels, project, sounds, body is null ? null : [body], unmirror));
+            if (bodyNote.Length > 0) what += " (Hiro's body: " + bodyNote + ")";
             var kb = new FileInfo(path).Length / 1024.0;
             SetHint(_modResult, $"{(existed ? "Replaced" : "Wrote")} {Path.GetFileName(path)} ({kb:0} KB) — {what}. Enable it in the launcher's Mods tab."
                                 + (levelNotes.Count > 0 ? " ⚠ Not baked (shipped as source): " + string.Join("; ", levelNotes) : ""), levelNotes.Count > 0 ? "warn" : "ok");

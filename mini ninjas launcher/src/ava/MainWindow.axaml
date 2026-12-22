@@ -93,9 +93,35 @@
       <Setter Property="FontSize" Value="13"/>
       <Setter Property="Padding" Value="14,6"/>
     </Style>
+    <Style Selector="Button.gear.active">
+      <Setter Property="Background" Value="#26FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#38FFFFFF"/>
+      <Setter Property="Foreground" Value="#FFFFFFFF"/>
+    </Style>
     <Style Selector="Button.gear:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#26FFFFFF"/>
       <Setter Property="TextBlock.Foreground" Value="#FFFFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.playmode">
+      <Setter Property="Background" Value="#12FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#21FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="5"/>
+      <Setter Property="Foreground" Value="#E6FFFFFF"/>
+      <Setter Property="FontFamily" Value="Georgia, serif"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.playmode:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#26FFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#FFFFFFFF"/>
+    </Style>
+    <Style Selector="Button.playmode:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="#08FFFFFF"/>
+      <Setter Property="TextBlock.Foreground" Value="#33FFFFFF"/>
     </Style>
 
     <Style Selector="Button.launch">
@@ -187,7 +213,7 @@
       <!-- ── top bar ── -->
       <Border DockPanel.Dock="Top" Background="#47000000" BorderBrush="#12FFFFFF"
               BorderThickness="0,0,0,1" Padding="18,10">
-        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto">
           <Image x:Name="Logo" Grid.Column="0" Height="54" HorizontalAlignment="Left"/>
           <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
             <TextBlock x:Name="WhoAmI" Text="" Foreground="#6BFFFFFF" FontSize="12"
@@ -197,20 +223,24 @@
               <TextBlock x:Name="DevTagText" Text="DEV" Foreground="White" FontSize="11" FontWeight="Bold"/>
             </Border>
           </StackPanel>
+          <!-- every player, A to Z (AdminPage.cs): only an admin has the button -->
+          <Button Grid.Column="3" x:Name="Admin" Classes="gear" Content="🛡  Admin" IsVisible="False" Margin="14,0,0,0"/>
           <!-- the friends list (FriendsPanel.cs), only while logged in; a green number = requests waiting -->
-          <Button Grid.Column="3" x:Name="Friends" Classes="gear" IsVisible="False" Margin="14,0,0,0"/>
-          <Button Grid.Column="4" x:Name="Account" Classes="gear" Content="Log in" Margin="8,0,0,0"/>
-          <Button Grid.Column="5" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="8,0,0,0"/>
+          <Button Grid.Column="4" x:Name="Friends" Classes="gear" IsVisible="False" Margin="14,0,0,0"/>
+          <Button Grid.Column="5" x:Name="Account" Classes="gear" Content="Log in" Margin="8,0,0,0"/>
+          <Button Grid.Column="6" x:Name="Gear" Classes="gear" Content="⚙  Settings" Margin="8,0,0,0"/>
         </Grid>
       </Border>
 
       <!-- ── the bottom row: status on the left, Launch on the right ── -->
       <!-- ⚠ NO LAN BUTTON HERE: LAN play is the game menu's own LAN page (the author: "i dont mean a button
            in mod launcher i mean in game like the server button") -->
-      <Grid DockPanel.Dock="Bottom" Margin="18,0,18,14" ColumnDefinitions="*,Auto">
+      <!-- the arrow left of Launch: how to play, Modded / Vanilla / Vanilla++ (MainWindow.PlayModes, Api.PlayMode) -->
+      <Grid DockPanel.Dock="Bottom" Margin="18,0,18,14" ColumnDefinitions="*,Auto,Auto">
         <TextBlock Grid.Column="0" x:Name="StatusLine" Text="" Foreground="#8CFFFFFF" FontSize="12"
                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-        <Button Grid.Column="1" x:Name="LaunchButton" Classes="launch">
+        <Button Grid.Column="1" x:Name="PlayMode" Classes="playmode" Margin="0,0,8,0" VerticalAlignment="Stretch"/>
+        <Button Grid.Column="2" x:Name="LaunchButton" Classes="launch">
           <TextBlock Text="Launch" LetterSpacing="0.42"/>
         </Button>
       </Grid>

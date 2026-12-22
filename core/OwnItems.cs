@@ -25,7 +25,7 @@ namespace MiniNinjas.Mods;
 /// </remarks>
 public sealed class OwnItems
 {
-    public const int Version = 2;
+    public const int Version = 3;     // 3: Suzume's own hat sign is not tinted black (CopyMaterial's white)
 
     /// <param name="Slot">What a mod calls it (<see cref="ModCompiler.SlotTex"/>).</param>
     /// <param name="Picture">The picture the game draws it with: only the meshes that use this one are it.</param>
@@ -63,6 +63,23 @@ public sealed class OwnItems
 
     static int BowBits => BowModel | Bit("ShunBow") | Bit("ShunBow2");
 
+    /// <summary>
+    /// For <see cref="Ovr.Own"/>: VANILLA ENHANCED's potions (<see cref="Potions"/>), each a model of its own (all the
+    /// potions are one flask): the Flask of Strong Ginseng's with a yellow picture of its own, the others made into models of
+    /// their own with their own pictures (<see cref="Potions.All"/>).
+    /// </summary>
+    public const int StrangeBrew = 1 << 22, Burp = 1 << 23, Fish = 1 << 24, ArrowShield = 1 << 25, Unstable = 1 << 26, FlamingOil = 1 << 27,
+                     Ginseng = 1 << 28, Brew = 1 << 29,
+                     EnhancedBits = StrangeBrew | Burp | Fish | ArrowShield | Unstable | FlamingOil | Ginseng | Brew;
+    /// <summary>The built-in Flask of Speed's own model: a spare in the level, put on the flask in the hand by the overlay (<see cref="Potions.Look.Spare"/>).</summary>
+    public const int FlaskSpeed = 1 << 21;
+    public const int PotionBits = EnhancedBits | FlaskSpeed;
+    /// <summary>The level's files a potion of its own changes: ⚠ all of them or none (<see cref="Zip.Rewrite"/>).</summary>
+    public static readonly string[] PotionFiles = [".gms", ".prp", ".prm", ".mat", ".tex"];
+
+    /// <summary>What an <see cref="Ovr"/> with these bits puts in its fingerprint: the version of what comes out of them.</summary>
+    public static int VersionOf(int own) => (own & PotionBits) != 0 ? Version + 1000 * Potions.Version : Version;
+
     /// <summary>A picture that now belongs to one thing: what an <see cref="Edit.In"/> calls it, and the picture as a .TEX keeps it.</summary>
     public sealed record Picture(string Key, string Slot, byte[] Entry);
 
@@ -70,6 +87,9 @@ public sealed class OwnItems
     readonly List<Picture> _pictures = [];
     readonly Dictionary<string, int> _at = [];
     readonly Dictionary<int, int> _copy = [];
+    readonly List<(int Bit, int Mesh)> _potions = [];
+    byte[]? _prp;
+    bool _gmsMoved;
     Func<byte[], byte[]>? _tex;
 
     public IReadOnlyList<Picture> Pictures => _pictures;
@@ -99,14 +119,24 @@ public sealed class OwnItems
 
         if ((which & BowBits) != 0)
         {
-            try { own.ShareOut(things, gms, slack, p, file); }
+            try { own.ShareOut(things, gms, p, file); }
             catch (Exception e) when (e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException)
-            { own._copy.Clear(); own._files.Clear(); p.Forget(); which &= ~BowBits; }
+            { own._copy.Clear(); own._files.Clear(); own._prp = null; own._gmsMoved = false; p.Forget(); which &= ~BowBits; }
             // (a bow that is still the samurai's as well stays as it is)
             if (own._copy.Count == 0) which &= ~BowBits;
         }
+        if ((which & PotionBits) != 0)
+        {
+            // (a level whose potions are not as this knows them keeps them as they are, and the rest goes in all the same)
+            var mark = p.Mark();
+            try { own.PotionModels(things, gms, p, mat, tex, file, which); }
+            catch (Exception e) when (e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException or KeyNotFoundException)
+            { own._potions.Clear(); p.Back(mark); which &= ~PotionBits; }
+        }
         own.PaintOut(things, p, mat, tex, which);
         if (p.Dirty) own._files[".prm"] = p.Write();
+        if (own._gmsMoved) own._files[".gms"] = Deflate(gms, slack);
+        if (own._prp is not null) own._files[".prp"] = own._prp;
         return own._files.Count == 0 ? null : own;
     }
 
@@ -178,7 +208,7 @@ public sealed class OwnItems
                         // ⚠ the list of materials has no holes: the engine stops at the first empty one
                         newMats[m] = newMat = lastMat + 1 + matAt.Count;
                         if (newMat >= 2048) throw new InvalidDataException("the level has no room for another material");
-                        matAt.Add(CopyMaterial(mat, m, id, newId, matEnd, matAdd));
+                        matAt.Add(CopyMaterial(mat, m, id, newId, matEnd, matAdd, white: it.Slot == "HatSign"));
                     }
                     // a mesh another ninja shows as well (Hiro's hat as a boat is also Shun's) is copied, and Hiro shows the copy
                     if (p.GroupsOf(mesh).Any(o => !groups.Contains(o)))
@@ -189,6 +219,28 @@ public sealed class OwnItems
                     }
                     p.SetMaterial(mesh, newMat);
                 }
+        }
+
+        // VANILLA ENHANCED's potions: each copy drawn with a material and a picture of its own (Potions)
+        foreach (var (bit, mesh) in _potions)
+        {
+            int m = p.Material(mesh), s = start(Diffuse(m));
+            if (s < 0) continue;
+            uint id = Diffuse(m);
+            var stock = tex[s..(s + I(tex, s))];
+            Rgba img;
+            var look = Potions.Of(bit);
+            if (Potions.OwnPicture(look)) img = Potions.Picture(look);
+            else if (Potions.Decode(stock) is { } flask) img = Potions.Yellow(flask);
+            else continue;
+            uint newId = Free();
+            texIds.Add((newId, list + texAdd.Count));
+            texAdd.AddRange(Potions.Entry(stock, newId, look.Called, img));
+            while (texAdd.Count % 16 != 0) texAdd.Add(0);
+            int newMat = lastMat + 1 + matAt.Count;
+            if (newMat >= 2048) throw new InvalidDataException("the level has no room for another material");
+            matAt.Add(CopyMaterial(mat, m, id, newId, matEnd, matAdd));
+            p.SetMaterial(mesh, newMat);
         }
         if (matAt.Count == 0) return;
 
@@ -215,11 +267,19 @@ public sealed class OwnItems
     }
 
     /// <summary>A material, with another picture where <paramref name="id"/> is. Returns where it is to be found.</summary>
-    static int CopyMaterial(byte[] mat, int index, uint id, uint newId, int end, List<byte> into)
+    /// <param name="white">
+    /// The copy's picture is drawn in its own colors: a <c>v4DiffuseColor</c> it is multiplied by is made white (1, 1, 1, 1).
+    /// ⚠ SUZUME'S HAT SIGN IS BLACK BY ITS MATERIAL, NOT ITS PICTURE: her sign's pieces are drawn with
+    /// "Characters/Ninja/HatSign_Black", the everybody's sign material with v4DiffuseColor (0, 0, 0, 1), and the same picture
+    /// as the others' "HatSign_01" (whose color is the shared (1, 1, 1, 1)). So any banner a skin painted for her came out
+    /// all black (the author 12-21: "suzumes hat sign still displays all black when i use a custom skin with a custom banner").
+    /// </param>
+    static int CopyMaterial(byte[] mat, int index, uint id, uint newId, int end, List<byte> into, bool white = false)
     {
         var src = MaterialSplit.MatMaterial(mat, index) ?? throw new InvalidDataException($"material {index} is not resolvable");
         void Put(params uint[] w) { var b = new byte[4]; foreach (var x in w) { W(b, 0, x); into.AddRange(b); } }
         uint text = MaterialSplit.Fourcc("TEXT"), txid = MaterialSplit.Fourcc("TXID");
+        uint colo = MaterialSplit.Fourcc("COLO"), nameTag = MaterialSplit.Fourcc("NAME"), valu = MaterialSplit.Fourcc("VALU");
 
         // every picture of it that is that one (the sword's is also its glow's, the bow's also where it shines)
         var block = mat[src.Block..(src.Block + src.Count * 12)];
@@ -233,6 +293,27 @@ public sealed class OwnItems
             for (int j = 0; j < n; j++)
                 if (U(sub, j * 12) == txid && U(sub, j * 12 + 4) == id) { W(sub, j * 12 + 4, newId); hit = true; }
             if (!hit) continue;
+            W(block, k * 12 + 4, (uint)(end + into.Count));
+            into.AddRange(sub);
+        }
+        // the color it is multiplied by, white: a list {NAME v4DiffuseColor, ENAB, VALU -> 4 floats} of its own, and the 4
+        for (int k = 0; white && k < src.Count; k++)
+        {
+            if (U(block, k * 12) != colo) continue;
+            int v = I(block, k * 12 + 4), n = (int)(U(block, k * 12 + 8) & 0xffff);
+            if (v <= 0 || (long)v + n * 12 > mat.Length) continue;
+            var sub = mat[v..(v + n * 12)];
+            int value = -1;
+            bool diffuse = false;
+            for (int j = 0; j < n; j++)
+            {
+                uint tag = U(sub, j * 12);
+                if (tag == nameTag && I(sub, j * 12 + 4) is var s && s > 0 && s < mat.Length && MaterialSplit.CStr(mat, s) == "v4DiffuseColor") diffuse = true;
+                else if (tag == valu && (U(sub, j * 12 + 8) & 0xffff) == 4) value = j;
+            }
+            if (!diffuse || value < 0) continue;
+            W(sub, value * 12 + 4, (uint)(end + into.Count));
+            Put(0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000);
             W(block, k * 12 + 4, (uint)(end + into.Count));
             into.AddRange(sub);
         }
@@ -268,25 +349,33 @@ public sealed class OwnItems
     }
 
     /// <summary>A copy of the model that Shun's bow and the samurai's bows all are, for Shun's alone.</summary>
-    void ShareOut(List<Thing> things, byte[] gms, int slack, Meshes p, Func<string, byte[]?> file)
+    void ShareOut(List<Thing> things, byte[] gms, Meshes p, Func<string, byte[]?> file)
     {
         var his = things.Where(t => (t.Name == Bow || t.Parent == Bow) && p.IsGroup(t.Model)).ToList();
-        if (his.Count == 0 || file(".prp") is not { } prp) return;
+        if (his.Count == 0 || file(".prp") is null) return;
         foreach (var model in his.Select(t => t.Model).Distinct().Order())
         {
             if (!things.Any(t => t.Model == model && t.Name != Bow && t.Parent != Bow)) continue;
             foreach (var (from, to) in p.CopyGroup(model)) _copy[from] = to;
         }
         his.RemoveAll(t => !_copy.ContainsKey(t.Model));
-        if (his.Count == 0) return;
-        // ⚠ which model an object is stands in two files, and both must say the new one
-        prp = (byte[])prp.Clone();
+        Retarget([.. his.Select(t => (t, _copy[t.Model]))], gms, file);
+    }
+
+    /// <summary>
+    /// Objects shown as other models. ⚠ Which model an object is stands in two files, and both must say the new one;
+    /// nothing is written until every one of them is found in both.
+    /// </summary>
+    void Retarget(List<(Thing T, int Now)> moves, byte[] gms, Func<string, byte[]?> file)
+    {
+        if (moves.Count == 0) return;
+        var prp = _prp ?? (file(".prp") is { } stock ? (byte[])stock.Clone() : throw new InvalidDataException("the level has no .prp"));
         var props = PrpFile.Parse(prp);
         var first = Objects(props.Ins);
-        foreach (var t in his)
+        var at = new int[moves.Count];
+        for (int k = 0; k < moves.Count; k++)
         {
-            uint now = (uint)_copy[t.Model];
-            W(gms, t.At + 0x0c, now);
+            var t = moves[k].T;
             int i = first[t.Number] + 1;
             for (int depth = 0; ; i++)
             {
@@ -295,10 +384,80 @@ public sealed class OwnItems
                 else if (op == PrpOp.EndObject && depth-- == 0) throw new InvalidDataException("an object that does not say which model it is");
                 else if (op == PrpOp.Int32 && depth == 0 && (int)props.Ins[i].Num == t.Model) break;
             }
-            W(prp, props.Ins[i].At, now);
+            at[k] = props.Ins[i].At;
         }
-        _files[".gms"] = Deflate(gms, slack);
-        _files[".prp"] = prp;
+        for (int k = 0; k < moves.Count; k++)
+        {
+            W(gms, moves[k].T.At + 0x0c, (uint)moves[k].Now);
+            W(prp, at[k], (uint)moves[k].Now);
+        }
+        _prp = prp;
+        _gmsMoved = true;
+    }
+
+    // ── VANILLA ENHANCED's potions ──────────────────────────────────────────────────────────
+    /// <summary>
+    /// The potions' flasks each a copy of the model of their own (made the potion's own model, when it has one); their
+    /// pictures go in with the rest (<see cref="PaintOut"/>).
+    /// </summary>
+    void PotionModels(List<Thing> things, byte[] gms, Meshes p, byte[] mat, byte[] tex, Func<string, byte[]?> file, int which)
+    {
+        var moves = new List<(Thing, int)>();
+        foreach (var look in Potions.All)
+        {
+            int bit = look.Bit;
+            string of = look.Of;
+            if ((which & bit) == 0) continue;
+            var mine = things.Where(t => t.Parent == of && p.IsGroup(t.Model)).ToList();
+            // (a spare: one copy of the first of them, and nothing moved onto it)
+            foreach (var model in look.Spare ? mine.Select(t => t.Model).Order().Take(1) : mine.Select(t => t.Model).Distinct().Order())
+            {
+                if (p.Count(model) != 1 || !p.IsMesh(p.Mesh(model, 0))) throw new NotSupportedException("a potion that is not one piece");
+                // (a picture this cannot paint, and the potion stays as it is)
+                if (!PaintablePicture(mat, tex, p.Material(p.Mesh(model, 0)))) throw new NotSupportedException("a potion drawn with a picture of another kind");
+                var to = p.CopyGroup(model);
+                int g = to[model], mesh = p.Mesh(g, 0);
+                if (look.Model is not null) Reshape(p, g, mesh, look);
+                _potions.Add((bit, mesh));
+                if (!look.Spare) moves.AddRange(mine.Where(t => t.Model == model).Select(t => (t, g)));
+            }
+        }
+        Retarget(moves, gms, file);
+    }
+
+    /// <summary>Is a material's picture a DXT1 one of the .TEX (the flask's is)?</summary>
+    static bool PaintablePicture(byte[] mat, byte[] tex, int material)
+    {
+        int list = I(tex, 0), slots = (I(tex, 4) - list) / 4;
+        if (list <= 0 || slots <= 0 || (long)list + slots * 4L > tex.Length) return false;
+        if (MaterialSplit.MatDiffuseTxid(mat, material) is not { } id || id == 0 || id >= slots) return false;
+        int s = I(tex, list + (int)id * 4);
+        return s > 0 && s + 64 < list && U(tex, s + 12) == id && Potions.Decode(tex.AsSpan(s, I(tex, s))) is not null;
+    }
+
+    /// <summary>A potion's copy of the flask made its own model: its points, its triangles, the box round it.</summary>
+    static void Reshape(Meshes p, int group, int mesh, Potions.Look look)
+    {
+        int rec = I(p.Data(mesh), 40), side = I(p.Data(rec), 0);
+        var s = (byte[])p.Data(side).Clone();
+        int n = I(s, 0), vc = I(s, 4), ic = I(s, 12);
+        var flask = p.Data(vc); var index = p.Data(ic);
+        if (n <= 0 || flask.Length != n * 40 || index.Length < 4) throw new NotSupportedException("a flask that is not the model it was");
+        var (points, tris, lo, hi) = Potions.Model(look, flask);
+        int count = points.Length / 40;
+        if (count > 65535 || tris.Count > 65535) throw new NotSupportedException("too big a model");
+        p.Set(vc, points);
+        p.Set(ic, Prm.BuildIndex(tris, BinaryPrimitives.ReadUInt16LittleEndian(index)));
+        // (how many points, twice: as the model import writes them)
+        W(s, 0, (uint)count); W(s, 8, (uint)count);
+        p.Set(side, s);
+        var g = (byte[])p.Data(group).Clone();
+        float[] box = [lo.X, lo.Y, lo.Z, hi.X, hi.Y, hi.Z];
+        // a spare is known by its box: each number a whole one and Potions.SpareTag, round the model all the same
+        if (look.Spare)
+            for (int k = 0; k < 6; k++) box[k] = MathF.Floor(box[k]) + (k < 3 ? -1 : 1) + Potions.SpareTag;
+        for (int k = 0; k < 6; k++) BinaryPrimitives.WriteSingleLittleEndian(g.AsSpan(32 + k * 4), box[k]);
+        p.Set(group, g);
     }
 
     /// <summary>Where each object's properties start, by its number: 0 is the level, the rest are the .gms's in the same order.</summary>
@@ -399,6 +558,22 @@ public sealed class OwnItems
 
         public bool Dirty => _new.Count > 0 || _added.Count > 0;
         public void Forget() { _new.Clear(); _added.Clear(); _groups = null; }
+
+        /// <summary>Where the changes are now, to go back to (<see cref="Back"/>).</summary>
+        public (int Added, Dictionary<int, byte[]> Changed) Mark() => (_added.Count, new Dictionary<int, byte[]>(_new));
+        public void Back((int Added, Dictionary<int, byte[]> Changed) mark)
+        {
+            _added.RemoveRange(mark.Added, _added.Count - mark.Added);
+            _new.Clear();
+            foreach (var (k, v) in mark.Changed) _new[k] = v;
+        }
+
+        /// <summary>A chunk's new bytes: as long as they like in one this added, ⚠ as long as they were in one of the level's.</summary>
+        public void Set(int i, byte[] d)
+        {
+            if (i < _n && d.Length != Data(i).Length) throw new InvalidDataException("a chunk of the level cannot change its length");
+            Put(i, d);
+        }
 
         public byte[] Data(int i)
         {

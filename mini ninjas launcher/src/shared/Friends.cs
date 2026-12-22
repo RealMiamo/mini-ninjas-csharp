@@ -40,6 +40,16 @@ public sealed record BanRow(string Key, string Name, string Display, string By, 
 /// <summary>The server as admins see it: on or off, and the bans (newest first).</summary>
 public sealed record ServerInfo(bool Open, List<BanRow> Bans);
 
+/// <summary>One player in the admins' list of everyone. An empty <see cref="AccountRow.Name"/>: no @name picked yet.</summary>
+public sealed record PlayerRow(AccountRow Account, ProfileRow Profile, bool Admin, bool Banned);
+
+/// <summary>A page of the admins' list of players, A to Z by @name (the ones without one last).</summary>
+/// <param name="Next">What to ask the next page with, or null: this was the last one.</param>
+/// <param name="Total">How many are in this list (the letter or search asked for). On the first page only, as the rest.</param>
+/// <param name="All">How many players there are.</param>
+/// <param name="Letters">How many by first letter: "a".."z", "0" = a number or a sign, "" = no @name yet.</param>
+public sealed record PlayersPage(List<PlayerRow> Players, string? Next, int Total, int All, Dictionary<string, int> Letters);
+
 /// <summary>
 /// Friends (the author 2026-12-13: "i need a way too add friends and browse their profile").
 /// </summary>
@@ -231,3 +241,7 @@ public sealed partial class Accounts
     /// <summary>What a player's profile last showed of their achievements, or null when it never did.</summary>
     public ShowcaseRow? ShowcaseOf(string key) => _showcase.Get(key);
 }
+
+/// <summary>An online game server, for the Admin page. <paramref name="Level"/>: where it is now; <paramref name="WantLevel"/>:
+/// the level an admin picked (it goes there within 15 seconds). <paramref name="Heard"/>: when it last said it is up.</summary>
+public sealed record GameServerRow(string Id, string Name, bool Everyone, string Level, string WantLevel, int Players, int Max, bool Up, DateTime Heard);

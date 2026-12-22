@@ -12,9 +12,8 @@ namespace MiniNinjas.Launcher.Skins;
 /// </summary>
 /// <remarks>
 /// The geometry is Mod Studio's (<see cref="SubjectsBuild"/>, compiled into the launcher): read once
-/// from the level archives and kept in cache/ninjas. Standing: the game's own idle animation, on
-/// Hiro's bones -- the other ninjas borrow them, as they do in the studio's Animation tab (their own
-/// skeletons are not decoded), which is plenty for a picture.
+/// from the level archives and kept in cache/ninjas. Standing: the first moment of each ninja's own idle
+/// animation, on their own bones (<see cref="CharRig"/>, the studio's Animation tab), kept there too.
 /// </remarks>
 public sealed class NinjaModels
 {
@@ -24,9 +23,6 @@ public sealed class NinjaModels
         public Vector3[] Pos = [];
         public Vector2[] Uv = [];
         public int[] Idx = [];
-        public int[] Bones = [];
-        public float[] W = [];
-        public string Palette = "";
     }
 
     readonly List<Part> _parts = [];
@@ -38,7 +34,7 @@ public sealed class NinjaModels
     /// <summary>What a Texmod pack calls each slot's picture (the hash of the bytes the game uploads).</summary>
     public readonly Dictionary<uint, string> SlotOfHash = [];
 
-    const string Stamp = "ninjas-2";
+    const string Stamp = "ninjas-5", StandingName = "standing.bin";
 
     /// <summary>Read them (slow the first time: the game's levels are opened; quick afterwards).</summary>
     public static NinjaModels Load(string gamePath, string cacheDir, Action<string>? say = null)
@@ -52,14 +48,15 @@ public sealed class NinjaModels
             say?.Invoke("Reading the ninjas from your game (only the first time)…");
             SubjectsBuild.Build(gamePath, cacheDir);
             File.WriteAllLines(hashes, HashSlots(gamePath).Select(kv => $"{kv.Key:x8}|{kv.Value}"));
+            try { File.Delete(Path.Combine(cacheDir, StandingName)); Stand(gamePath, cacheDir); }
+            catch (Exception e) { StandError = e.Message; }       // no animation to be had: arms out, but a picture
             File.WriteAllText(stamp, Stamp);
         }
         var m = new NinjaModels();
         m.Read(json);
         foreach (var line in File.ReadAllLines(hashes))
             if (line.Split('|') is [var h, var slot] && uint.TryParse(h, System.Globalization.NumberStyles.HexNumber, null, out var hash)) m.SlotOfHash[hash] = slot;
-        try { m.Pose(gamePath); }
-        catch { m.Bind(); }           // no animation to be had: arms out, but a picture
+        m.Bind(Path.Combine(cacheDir, StandingName));
         return m;
     }
 
@@ -85,32 +82,7 @@ public sealed class NinjaModels
                 if (x.ValueKind == JsonValueKind.Array) idx.AddRange(x.EnumerateArray().Select(y => y.GetInt32()));
                 else idx.Add(x.GetInt32());
             p.Idx = idx.Any(i => i < 0 || i >= p.Pos.Length) ? [] : [.. idx];
-            p.Palette = e.TryGetProperty("pal", out var pal) && pal.ValueKind == JsonValueKind.String ? pal.GetString() ?? "" : "";
-            if (p.Palette is "body" or "upper" && e.TryGetProperty("bones", out var bn) && e.TryGetProperty("wts", out var wt)) Weights(p, bn, wt);
             _parts.Add(p);
-        }
-    }
-
-    /// <summary>The bone weights, as PyStudio.SkinParts reads them (a NaN weight means "rigid on the first bone").</summary>
-    static void Weights(Part p, JsonElement bones, JsonElement wts)
-    {
-        int n = p.Pos.Length;
-        p.Bones = new int[n * 4]; p.W = new float[n * 4];
-        var bl = bones.EnumerateArray().ToList(); var wl = wts.EnumerateArray().ToList();
-        for (int v = 0; v < n && v < bl.Count && v < wl.Count; v++)
-        {
-            var bb = bl[v].EnumerateArray().ToList(); var ww = wl[v].EnumerateArray().ToList();
-            int Slot(int j) => j < bb.Count && bb[j].ValueKind == JsonValueKind.Number ? (int)bb[j].GetDouble() : 0;
-            if (ww.Any(x => x.ValueKind != JsonValueKind.Number)) { p.Bones[v * 4] = Slot(0); p.W[v * 4] = 1; continue; }
-            float sum = 0;
-            for (int j = 0; j < 4 && j < ww.Count; j++)
-            {
-                double x = ww[j].GetDouble();
-                p.Bones[v * 4 + j] = Slot(j);
-                p.W[v * 4 + j] = x > 0 ? (float)x : 0;
-                sum += p.W[v * 4 + j];
-            }
-            if (sum > 1e-6f) for (int j = 0; j < 4; j++) p.W[v * 4 + j] /= sum; else p.W[v * 4] = 1;
         }
     }
 
@@ -148,9 +120,64 @@ public sealed class NinjaModels
     }
 
     // ── standing ────────────────────────────────────────────────────────────────────────────
-    void Bind()
+    /// <summary>The ninjas: a studio target for their skeleton, their parts here, and whose animations they stand by.</summary>
+    static readonly (string Target, int[] Parts, string Set)[] Bodies =
+    [
+        ("hiro", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "Ninja"), ("futobody", [17], "Futo"), ("suzumebody", [18, 29], "Suzume"),
+        ("torabody", [19, 22], "Tora"), ("kunoichibody", [20], "NinjaGirl"), ("shunbody", [21, 23], "Sniper"),
+    ];
+
+    /// <summary>Why the ninjas could not be made to stand, for the tests.</summary>
+    internal static string StandError = "";
+
+    /// <summary>Where every point of the ninjas is when they stand: kept, because it takes opening two levels to know.</summary>
+    static void Stand(string gamePath, string cacheDir)
+    {
+        var levels = GameModels.Levels(gamePath, cacheDir);
+        var home = levels["C02_LeavingHome_Main"];                      // every ninja has their idle there
+        var anm = AnmFile.FromZip(home);
+        var file = Path.Combine(cacheDir, StandingName);
+        using (var w = new BinaryWriter(File.Create(file + ".part")))
+            foreach (var (key, parts, set) in Bodies)
+            {
+                if (!anm.Collections.TryGetValue(set, out var clips)) continue;
+                int Named(string end) => clips.FirstOrDefault(c => anm.Names[c].EndsWith(end, StringComparison.OrdinalIgnoreCase), -1);
+                int idle = new[] { "/Stand#stand_idle", "#stand_idle", "#stand_tense" }.Select(Named).FirstOrDefault(c => c >= 0, -1);
+                if (idle < 0) continue;
+                var m = GameModels.Target(cacheDir, levels, PyStudio.Targets.First(t => t.Key == key) with { Parts = parts });
+                if (m is null || m.Parts.Count != parts.Length || GameLevel.Open(home).RouteOf(m.Bones) is not { } route) continue;
+                var rig = new CharRig(m.Bones, route);
+                var clip = anm.Decode(idle);
+                var skin = rig.Skin(rig.Pose(clip, 0, rig.OtherBody(clip)));
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (m.Parts[i].Bones is not { } b || m.Parts[i].Weights is not { } bw) continue;
+                    var pos = CharRig.Move(m.Parts[i].Pos, b, bw, skin);
+                    w.Write(parts[i]); w.Write(pos.Length / 3);
+                    foreach (var f in pos) w.Write(f);
+                }
+            }
+        GameLevel.Forget();                                              // (the levels it opened are big)
+        File.Move(file + ".part", file, overwrite: true);
+    }
+
+    /// <summary>Every part as it stands, or as it was modelled when nobody knows.</summary>
+    void Bind(string standing)
     {
         for (int i = 0; i < _parts.Count; i++) _posed[i] = Mesh(_parts[i], _parts[i].Pos);
+        if (!File.Exists(standing)) return;
+        try
+        {
+            using var r = new BinaryReader(new MemoryStream(File.ReadAllBytes(standing)));
+            while (r.BaseStream.Position < r.BaseStream.Length)
+            {
+                int part = r.ReadInt32(), n = r.ReadInt32();
+                var pos = new Vector3[n];
+                for (int i = 0; i < n; i++) pos[i] = new Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+                if (part < _parts.Count && n == _parts[part].Pos.Length) _posed[part] = Mesh(_parts[part], pos);
+            }
+        }
+        catch (EndOfStreamException) { }
     }
 
     static DrawMesh Mesh(Part p, Vector3[] pos)
@@ -166,147 +193,87 @@ public sealed class NinjaModels
         for (int i = 0; i + 2 < idx.Length; i += 3) { yield return idx[i]; yield return idx[i + 2]; yield return idx[i + 1]; }
     }
 
-    void Pose(string gamePath)
-    {
-        Bind();
-        var dir = Path.Combine(gamePath, "Scenes", "Locations", "C01");
-        var zip = Directory.EnumerateFiles(dir, "*.zip").First(f => !Path.GetFileName(f).Contains("loader", StringComparison.OrdinalIgnoreCase));
-        if (File.Exists(zip + ".ORIG")) zip += ".ORIG";
-        var anm = AnmFile.FromZip(zip);
-        byte[] prm;
-        using (var z = ZipFile.OpenRead(zip))
-        {
-            using var s = z.Entries.First(x => x.FullName.EndsWith(".prm", StringComparison.OrdinalIgnoreCase)).Open();
-            using var ms = new MemoryStream(); s.CopyTo(ms); prm = ms.ToArray();
-        }
-        var rig = new HiroRig(prm);
-        AnmFile.Clip? Idle(string set)
-        {
-            if (!anm.Collections.TryGetValue(set, out var list)) return null;
-            foreach (var c in list) if (anm.Names[c].EndsWith("/Stand#stand_idle", StringComparison.OrdinalIgnoreCase)) return anm.Decode(c);
-            foreach (var c in list) if (anm.Names[c].EndsWith("#stand_idle", StringComparison.OrdinalIgnoreCase)) return anm.Decode(c);
-            return null;
-        }
-        var ninja = Idle("Ninja") ?? throw new InvalidDataException("no idle animation");
-        var skin = rig.Skin(ninja, 0);
-
-        // Hiro: his own bones (0-11 are his parts; the rigid ones ride the bone they hang on)
-        var refP = new List<Vector3>(); var refB = new List<int[]>(); var refW = new List<float[]>();
-        for (int i = 0; i <= 11; i++)
-        {
-            var p = _parts[i];
-            if (p.W.Length == 0 || !rig.SlotMaps.TryGetValue(p.Palette, out var map)) continue;
-            var bones = p.Bones.Select(b => map.TryGetValue(b, out int x) ? x : -1).ToArray();
-            _posed[i] = Mesh(p, Skin(p.Pos, bones, p.W, skin));
-            if (i > 3 || p.Slot != "Hiro") continue;
-            for (int v = 0; v < p.Pos.Length; v++)
-            {
-                if (!float.IsFinite(p.Pos[v].X + p.Pos[v].Y + p.Pos[v].Z)) continue;
-                refP.Add(p.Pos[v]); refB.Add(bones[(v * 4)..(v * 4 + 4)]); refW.Add(p.W[(v * 4)..(v * 4 + 4)]);
-            }
-        }
-        // the others, on his bones
-        foreach (var (body, extra, set) in new (int, int[], string)[] { (17, [], "Futo"), (18, [29], "Ninja"), (19, [22], "Ninja"), (20, [], "Ninja"), (21, [23], "Ninja") })
-            try { Borrow(rig, set == "Ninja" ? skin : rig.Skin(Idle(set) ?? ninja, 0), [body, .. extra], refP, refB, refW); } catch { }
-    }
-
-    static Vector3[] Skin(Vector3[] src, int[] bones, float[] w, float[][] skin)
-    {
-        var dst = new Vector3[src.Length];
-        for (int v = 0; v < src.Length; v++)
-        {
-            var p = src[v]; var o = Vector3.Zero;
-            for (int j = 0; j < 4; j++)
-            {
-                float k = w[v * 4 + j]; int b = bones[v * 4 + j];
-                if (k == 0) continue;
-                if (b < 0 || b >= skin.Length) { o += k * p; continue; }
-                var m = skin[b];
-                o += k * new Vector3(m[0] * p.X + m[1] * p.Y + m[2] * p.Z + m[3], m[4] * p.X + m[5] * p.Y + m[6] * p.Z + m[7], m[8] * p.X + m[9] * p.Y + m[10] * p.Z + m[11]);
-            }
-            dst[v] = o;
-        }
-        return dst;
-    }
-
-    /// <summary>StudioWindow.Anim's TransferRig: fit the ninja onto Hiro's size, take the nearest skin's bones, pose, and keep their own proportions.</summary>
-    void Borrow(HiroRig rig, float[][] skin, int[] parts, List<Vector3> refP, List<int[]> refB, List<float[]> refW)
-    {
-        var hMin = new Vector3(float.MaxValue); var hMax = new Vector3(float.MinValue);
-        foreach (var p in refP) { hMin = Vector3.Min(hMin, p); hMax = Vector3.Max(hMax, p); }
-        var tMin = new Vector3(float.MaxValue); var tMax = new Vector3(float.MinValue);
-        foreach (var v in parts.SelectMany(i => _parts[i].Pos))
-            if (float.IsFinite(v.X + v.Y + v.Z)) { tMin = Vector3.Min(tMin, v); tMax = Vector3.Max(tMax, v); }
-        var sizeT = Vector3.Max(tMax - tMin, new(1e-3f)); var sizeH = Vector3.Max(hMax - hMin, new(1e-3f));
-        Vector3 ToHiro(Vector3 p) => hMin + (p - tMin) / sizeT * sizeH;
-        Vector3 FromHiro(Vector3 p) => tMin + (p - hMin) / sizeH * sizeT;
-        float neck = rig.BindJoint(4).Y, head = rig.BindJoint(5).Y;
-
-        var fitted = new float[skin.Length][];
-        for (int b = 0; b < skin.Length; b++)
-        {
-            var m = skin[b]; var tb = rig.BindJoint(b);
-            var tw = new Vector3(m[0] * tb.X + m[1] * tb.Y + m[2] * tb.Z + m[3], m[4] * tb.X + m[5] * tb.Y + m[6] * tb.Z + m[7], m[8] * tb.X + m[9] * tb.Y + m[10] * tb.Z + m[11]);
-            var j0 = FromHiro(tb); var jt = FromHiro(tw);
-            var t = jt - new Vector3(m[0] * j0.X + m[1] * j0.Y + m[2] * j0.Z, m[4] * j0.X + m[5] * j0.Y + m[6] * j0.Z, m[8] * j0.X + m[9] * j0.Y + m[10] * j0.Z);
-            fitted[b] = [m[0], m[1], m[2], t.X, m[4], m[5], m[6], t.Y, m[8], m[9], m[10], t.Z];
-        }
-        var P = refP.ToArray();
-        foreach (int i in parts)
-        {
-            var part = _parts[i];
-            int n = part.Pos.Length;
-            var bones = new int[n * 4]; var w = new float[n * 4];
-            Parallel.For(0, n, v =>
-            {
-                const int K = 6;
-                var p = ToHiro(part.Pos[v]);
-                Span<float> bd = stackalloc float[K]; Span<int> bi = stackalloc int[K];
-                bd.Fill(float.MaxValue); bi.Fill(-1);
-                for (int r = 0; r < P.Length; r++)
-                {
-                    float d = Vector3.DistanceSquared(p, P[r]);
-                    if (d >= bd[K - 1]) continue;
-                    int at = K - 1;
-                    while (at > 0 && bd[at - 1] > d) { bd[at] = bd[at - 1]; bi[at] = bi[at - 1]; at--; }
-                    bd[at] = d; bi[at] = r;
-                }
-                var acc = new Dictionary<int, float>();
-                for (int k = 0; k < K; k++)
-                {
-                    if (bi[k] < 0) continue;
-                    float wk = 1f / (bd[k] + 1e-2f);
-                    var (rb, rw) = (refB[bi[k]], refW[bi[k]]);
-                    for (int j = 0; j < 4; j++) if (rw[j] > 0 && rb[j] >= 0) acc[rb[j]] = acc.GetValueOrDefault(rb[j]) + wk * rw[j];
-                }
-                if (p.Y > neck && head > neck)              // the head is rigid
-                {
-                    float hw = Math.Clamp((p.Y - neck) / (head - neck), 0f, 1f), tot = acc.Values.Sum();
-                    if (tot > 0) foreach (var key in acc.Keys.ToList()) acc[key] = acc[key] / tot * (1 - hw);
-                    acc[5] = acc.GetValueOrDefault(5) + hw;
-                }
-                var top = acc.OrderByDescending(kv => kv.Value).Take(4).ToList();
-                float sum = top.Sum(kv => kv.Value);
-                for (int j = 0; j < 4; j++)
-                {
-                    bones[v * 4 + j] = j < top.Count ? top[j].Key : -1;
-                    w[v * 4 + j] = j < top.Count && sum > 0 ? top[j].Value / sum : (j == 0 ? 1 : 0);
-                }
-            });
-            _posed[i] = Mesh(part, Skin(part.Pos, bones, w, fitted));
-        }
-    }
-
     // ── handing out ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>The texture slot one of the model parts wears.</summary>
     public string SlotOf(int part) => part < _parts.Count ? _parts[part].Slot : "";
 
     /// <summary>One model part standing, wearing <paramref name="tex"/> (the game's own when null).</summary>
-    public DrawMesh? Get(int part, Rgba? tex)
+    /// <param name="sides">Its picture is a sheet with a side of it each (<see cref="Unmirror"/>): the part is cut down the middle as in the game.</param>
+    public DrawMesh? Get(int part, Rgba? tex, bool sides = false)
     {
         if (!_posed.TryGetValue(part, out var m) || m.Idx.Length == 0) return null;
-        return new DrawMesh { Pos = m.Pos, Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = tex ?? Textures.GetValueOrDefault(_parts[part].Slot) };
+        var slot = _parts[part].Slot;
+        if (sides)
+        {
+            m = Cut(part, m);
+            tex ??= Textures.GetValueOrDefault(slot) is { } game ? SheetOf.GetValue(game, Unmirror.Sheet) : null;
+        }
+        var pic = tex ?? Textures.GetValueOrDefault(slot);
+        // (Suzume's hat sign: see-through where it is clear, or black on a picture with no alpha, as in the game)
+        bool cut = ModCompiler.CutOutSlots.Contains(slot);
+        return new DrawMesh { Pos = m.Pos, Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = cut && pic is not null ? CutOf.GetValue(pic, p => p.CutOut()) : pic, Cut = cut };
+    }
+
+    /// <summary>The game's pictures as sheets, made once each.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Rgba, Rgba> SheetOf = new();
+    readonly Dictionary<int, (DrawMesh From, DrawMesh Cut)> _cut = [];
+
+    /// <summary>A part cut down the middle, its right on the bottom of the sheet (their left is +x, as in the level).</summary>
+    DrawMesh Cut(int part, DrawMesh m)
+    {
+        lock (_cut)
+        {
+            if (_cut.TryGetValue(part, out var had) && had.From == m) return had.Cut;
+            var c = Unmirror.Split(m.Pos, m.Idx, Vector3.UnitX, Vector3.Zero);
+            var d = new DrawMesh
+            {
+                Pos = [.. c.From.Select(i => m.Pos[i])], Idx = c.Tris,
+                Nrm = m.Nrm.Length == m.Pos.Length ? [.. c.From.Select(i => m.Nrm[i])] : [],
+                Uv = m.Uv.Length == m.Pos.Length ? [.. c.From.Select((i, k) => Unmirror.Place(m.Uv[i], c.Right[k]))] : m.Uv,
+            };
+            if (d.Nrm.Length == 0) d.MakeNormals();
+            _cut[part] = (m, d);
+            return d;
+        }
+    }
+
+    /// <summary>The cut-out pictures, made once each.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Rgba, Rgba> CutOf = new();
+
+    /// <summary>
+    /// Hiro's sword or holster where it hangs on his back while he stands. Both hang on the same place, so one move does for
+    /// every sword and every holster there is: the one that takes his own sword there (it is kept lying by itself, part
+    /// <see cref="Lying"/>, and as he carries it, part <see cref="Carried"/>: the same points in the same order).
+    /// </summary>
+    /// <param name="raw">Are its points the game's own (<see cref="WeaponSkins"/>)? Else they are Mod Studio's, as its parts and a mod's .obj are.</param>
+    public DrawMesh? OnBack(DrawMesh m, bool raw)
+    {
+        if ((_back ??= ToBack()) is not { } move) return null;
+        // Mod Studio lays the sword down: its x is the game's y, its y the game's z and its z the game's x, moved a little (Prm.FlatToChunk)
+        Vector3 At(Vector3 p) { p.Z = -p.Z; if (raw) p = new(p.Y - 17.209685f, p.Z + 5.062502f, p.X - 10.140867f); p = Vector3.Transform(p, move); p.Z = -p.Z; return p; }
+        var d = new DrawMesh { Pos = [.. m.Pos.Select(At)], Uv = m.Uv, Idx = m.Idx, Tex = m.Tex, Tint = m.Tint, Cut = m.Cut };
+        d.MakeNormals();
+        return d;
+    }
+
+    const int Carried = 5, Lying = 15;
+    Matrix4x4? _back;
+
+    Matrix4x4? ToBack()
+    {
+        if (_parts.Count <= Lying || !_posed.TryGetValue(Carried, out var worn) || _parts[Lying].Pos is not { Length: > 3 } flat || flat.Length != worn.Pos.Length) return null;
+        // three points well apart say how it is turned and where it is
+        int a = 0, b = Enumerable.Range(0, flat.Length).MaxBy(i => (flat[i] - flat[a]).LengthSquared());
+        var along = Vector3.Normalize(flat[b] - flat[a]);
+        int c = Enumerable.Range(0, flat.Length).MaxBy(i => Vector3.Cross(along, flat[i] - flat[a]).LengthSquared());
+        static Matrix4x4 Frame(Vector3 o, Vector3 p, Vector3 q)
+        {
+            var x = Vector3.Normalize(p - o); var z = Vector3.Normalize(Vector3.Cross(x, q - o)); var y = Vector3.Cross(z, x);
+            return new(x.X, x.Y, x.Z, 0, y.X, y.Y, y.Z, 0, z.X, z.Y, z.Z, 0, o.X, o.Y, o.Z, 1);
+        }
+        Vector3 W(int i) => worn.Pos[i] with { Z = -worn.Pos[i].Z };
+        return Matrix4x4.Invert(Frame(flat[a], flat[b], flat[c]), out var inv) ? inv * Frame(W(a), W(b), W(c)) : null;
     }
 
     /// <summary>A mod's model (its .obj), which sits in the same space as the part it replaces.</summary>
@@ -338,7 +305,7 @@ public sealed class NinjaModels
         Vector3 Mid(Vector3[] a) => a.Aggregate(Vector3.Zero, (x, y) => x + y) / a.Length;
         var lm = Mid(left); var rm = Mid(right);
         var dl = new Vector3(move, (rm.Y - lm.Y) / 2, (rm.Z - lm.Z) / 2); var dr = new Vector3(-move, (lm.Y - rm.Y) / 2, (lm.Z - rm.Z) / 2);
-        return [.. meshes.Select(m => new DrawMesh { Pos = [.. m.Pos.Select(p => p + (p.X < mid ? dl : dr))], Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = m.Tex, Tint = m.Tint })];
+        return [.. meshes.Select(m => new DrawMesh { Pos = [.. m.Pos.Select(p => p + (p.X < mid ? dl : dr))], Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = m.Tex, Tint = m.Tint, Cut = m.Cut })];
     }
 
     /// <summary>
@@ -377,7 +344,7 @@ public sealed class NinjaModels
         return [.. meshes.Select(m =>
         {
             Vector3 T(Vector3 p) => new(Vector3.Dot(p, a1), Vector3.Dot(p, a2), Vector3.Dot(p, a3));
-            return new DrawMesh { Pos = [.. m.Pos.Select(p => T(p - mid))], Nrm = [.. m.Nrm.Select(T)], Uv = m.Uv, Idx = m.Idx, Tex = m.Tex, Tint = m.Tint };
+            return new DrawMesh { Pos = [.. m.Pos.Select(p => T(p - mid))], Nrm = [.. m.Nrm.Select(T)], Uv = m.Uv, Idx = m.Idx, Tex = m.Tex, Tint = m.Tint, Cut = m.Cut };
         })];
     }
 }

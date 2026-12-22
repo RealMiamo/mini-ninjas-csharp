@@ -19,6 +19,8 @@
     <AssemblyName>Mini Ninjas Mod Studio</AssemblyName>
     <RootNamespace>MiniNinjas.Studio.Ava</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- the exe's picture (the author 2026-12-22): the Python studio's, a ninja face with MOD STUDIO; also the window's (StudioWindow) -->
+    <ApplicationIcon>logo.ico</ApplicationIcon>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
 
     <!-- one self-contained file beside the studio's own folders (game assets/, ...), as the launcher -->
@@ -54,6 +56,7 @@
     <EmbeddedResource Include="../io/data/*.json" LogicalName="anim/%(Filename)%(Extension)" />
     <!-- the ninjas' recipe: which game chunks each part is (SubjectsBuild extracts them from the game) -->
     <EmbeddedResource Include="../io/recipes/*.json" LogicalName="recipes/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="logo.ico" LogicalName="logo.ico" />
   </ItemGroup>
 
   <ItemGroup>
@@ -65,5 +68,10 @@
     <PackageReference Include="Avalonia.Desktop" Version="11.3.*" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.*" />
   </ItemGroup>
+
+  <!-- a RELEASE build: `dotnet publish -c Release -p:ShipBuild=true` leaves out what is still a test (SHIP_BUILD) -->
+  <PropertyGroup Condition="'$(ShipBuild)'=='true'">
+    <DefineConstants>$(DefineConstants);SHIP_BUILD</DefineConstants>
+  </PropertyGroup>
 
 </Project>

@@ -45,8 +45,10 @@ unsafe class Program
         return ((delegate* unmanaged[Stdcall]<uint>)_origTick)() + 1000;
     }
 
-    static int Main()
+    static int Main(string[] args)
     {
+        if (args is ["online", var server]) return OnlineTests.Live(server);
+        if (args is ["draw"]) return DrawTests.Run();
         Console.WriteLine("== instruction lengths ==");
         Len("6a 14", 2);                               // push 0x14
         Len("b8 89 de 4e 65", 5);                      // mov eax, imm32
@@ -390,10 +392,14 @@ unsafe class Program
         Console.WriteLine("== what the launcher tells a copy to be ==");
         MpTests.StartupOptions();
         _fail += MpTests.Fail;
+        OnlineTests.Reading();
+        OnlineTests.Rate();
+        _fail += OnlineTests.Fail;
         SamuraiTrackTests.All();
         _fail += SamuraiTrackTests.Fail;
 
         Console.WriteLine();
+        MidHook();
         Console.WriteLine(_fail == 0 ? "ALL PASS" : $"{_fail} FAILURE(S)");
         return _fail;
     }
@@ -401,6 +407,54 @@ unsafe class Program
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string n);
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
     static extern IntPtr GetProcAddress(IntPtr m, [MarshalAs(UnmanagedType.LPStr)] string n);
+
+    // ── a hook in the MIDDLE of a function: the tail of ZFFActor::OnDamageInfo (EnemyHits, 0x5ab80b) ──
+    static uint _midEsi, _midEbp; static float _midF; static int _midN;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    static void MidSpy(Regs* r)
+    {
+        _midN++; _midEsi = r->Esi; _midEbp = r->Ebp;
+        _midF = ((delegate* unmanaged[Cdecl]<float>)_fld)();       // the game's GetHitpoints answers in ST0 too
+    }
+    static IntPtr _fld;
+
+    static void MidHook()
+    {
+        Console.WriteLine("\n-- hook in the middle of a function (the hit's tail) --");
+        var word = (ushort*)Mem.Alloc(16); *word = 0xbeef;
+        var f = (byte*)Mem.Alloc(16); int k = 0;                    // fld1; ret
+        f[k++] = 0xd9; f[k++] = 0xe8; f[k++] = 0xc3;
+        Mem.MakeExecutable((IntPtr)f, k); _fld = (IntPtr)f;
+        byte[] code =
+        [
+            0x55, 0x56, 0x57,                                       // push ebp / esi / edi
+            0x8b, 0x6c, 0x24, 0x10, 0x8b, 0x74, 0x24, 0x14,         // ebp = arg 1 (the samurai), esi = arg 2 (the hit)
+            0xd9, 0xee, 0xd8, 0x5e, 0x28, 0xdf, 0xe0, 0xf6, 0xc4, 0x05,   // fldz; fcomp [esi+28]; fnstsw ax; test ah,5
+            0x7a, 0x02, 0x90, 0x90,                                 // jp +2 (no damage: no flash) ; the flash
+            0x0f, 0xb7, 0x05, 0, 0, 0, 0,                           // movzx eax, word [abs]   <- the hook, and the jump's target
+            0x5f, 0x5e, 0x5d, 0xc2, 0x08, 0x00,                     // pop edi / esi / ebp; ret 8
+        ];
+        var p = (byte*)Mem.Alloc(64);
+        for (int i = 0; i < code.Length; i++) p[i] = code[i];
+        int at = Array.IndexOf(code, (byte)0x0f);
+        *(uint*)(p + at + 3) = (uint)(nint)word;
+        Mem.MakeExecutable((IntPtr)p, code.Length);
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint>)p;
+        var info = (float*)Mem.Alloc(0x40);
+        bool ok = CtxHook.Attach((IntPtr)(p + at), (IntPtr)(delegate* unmanaged[Cdecl]<Regs*, void>)&MidSpy);
+        Say(ok, "attached");
+        if (!ok) return;
+        foreach (float dmg in new[] { 24f, 0f, 24f })
+        {
+            info[10] = dmg; _midN = 0; _midEsi = _midEbp = 0; _midF = 0;
+            uint got = 0;
+            for (int i = 0; i < 2000; i++) got = fn((IntPtr)0x12345, (IntPtr)info);      // 2000: an x87 stack that leaks shows
+            Say(got == 0xbeef && _midN == 2000 && _midEbp == 0x12345 && _midEsi == (uint)(nint)info && _midF == 1f,
+                $"damage {dmg}: called {_midN}x, the hit and the samurai read, the function goes on ({got:x})");
+        }
+    }
+    static void Say(bool ok, string what) { if (!ok) _fail++; Console.WriteLine($"  {(ok ? "ok  " : "FAIL")} {what}"); }
 
     // ── the register-context hook's spy ──────────────────────────────────────────────────────
     static uint _ctxSeen;

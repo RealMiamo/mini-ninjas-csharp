@@ -4,23 +4,22 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using MiniNinjas.Mods;
 using MiniNinjas.Studio.IO;
 
 namespace MiniNinjas.Studio.Ava;
 
 /// <summary>
 /// The ANIMATION tab: the ninjas, and every animation each one has -- straight from the game's
-/// files (C01's .ANM: its clip names, the per-skeleton collections, the compressed key streams).
-/// Picking a clip plays it on the character.
+/// files (a level's .ANM: its clip names, the per-character sets, the compressed key streams).
+/// Picking a clip plays it on the character, on the character's own bones.
 /// </summary>
 /// <remarks>
 /// (the author 2026-12-01: "now lets add the animations from the game i want the animation tab too first
 /// start with displaying the ninjas and click on any animation they have".)
 /// <list type="bullet">
-/// <item>Playback is the file-based pipeline (AnmFile + HiroRig): it matches the Python
-/// anm_fk_export.py palettes to 1e-5. Hiro is the only ninja whose skin weights and skeleton
-/// constants are known so far; the others list their clips and show their model, and a clip can be
-/// previewed on Hiro meanwhile.</item>
+/// <item>Until 2026-12-15 only Hiro's skeleton was known, and the others moved on a copy of his bones. Every
+/// character's own skeleton, skin and set now comes from the files (GameModels.Target, CharRig).</item>
 /// <item>The character is skinned on the CPU each frame and only its vertex buffers go up again
 /// (SceneView.UpdatePositions) -- the textures stay put.</item>
 /// </list>
@@ -40,43 +39,113 @@ public partial class StudioWindow
     readonly DispatcherTimer _aTimer = new() { Interval = TimeSpan.FromMilliseconds(15) };
     readonly Stopwatch _aClock = new();
 
-    AnmFile? _anm;
-    HiroRig? _rig;
+    SkeletonView? _aBones;
+    /// <summary>An animation of a ninja: the level whose file has it, and which one in there.</summary>
+    sealed record ClipRef(string Level, int Index, string Name);
+    Dictionary<string, List<ClipRef>>? _aSets;                  // every ninja's
+    readonly Dictionary<string, AnmFile> _anms = [];            // the level files in use
+    readonly Dictionary<(string Ninja, string Level), CharRig> _aRigs = [];
     string _aNinja = "hiro";
-    List<int> _aClipIdx = [];
+    List<ClipRef> _aShown = [];
+    ClipRef? _aPicked;
     AnmFile.Clip? _aClip;
+    CharRig? _aRig;                     // the picked clip's (which number is which bone is another list in every level)
+    float? _aOther;                     // the clip was made for another body (CharRig.OtherBody)
     double _aPhase;                     // where in the clip (frames) when the clock last restarted
     bool _aPlaying, _aScrubbing;
-    List<PyStudio.SkinPart>? _hiroSkin;
 
-    /// <summary>One drawn part as the skinning needs it: bind positions, 4 skeleton bones + weights a vertex.</summary>
-    sealed class RigPart { public float[] Pos = []; public int[] Bones = []; public float[] W = []; public bool Skinned; }
-
-    /// <summary>A posable character: its parts, and (for a ninja wearing Hiro's bones) the fit between its size and Hiro's.</summary>
-    sealed class Rigged
-    {
-        public List<RigPart> Parts = [];
-        public System.Numerics.Vector3 MinT, SizeT, MinH, SizeH;
-        public bool Fitted;
-        public System.Numerics.Vector3 ToHiro(System.Numerics.Vector3 p) => MinH + (p - MinT) / SizeT * SizeH;
-        public System.Numerics.Vector3 FromHiro(System.Numerics.Vector3 p) => MinT + (p - MinH) / SizeH * SizeT;
-    }
+    /// <summary>A character the tab can pose: its parts and its skeleton.</summary>
+    sealed record Rigged(ModelData Model, CharRig Rig);
     readonly Dictionary<string, Rigged> _rigged = [];
     string _aShownKey = "";
 
-    static readonly (string Key, string Collection)[] AnimSets =
+    // Hiro in a body of the user's own (a model imported onto him in Model Studio): its parts by view key ("anim:hiro+...")
+    readonly Dictionary<string, ModelData> _aBodies = [];
+    readonly CheckBox _aWear = new() { Content = "Wear your model", IsChecked = true, FontSize = 12 };
+
+    /// <summary>
+    /// A ninja's set, and the level whose file has nearly all of it. The rest, mostly story scenes, are a few in each of the others.
+    /// </summary>
+    static readonly (string Key, string Set, string Level)[] AnimSets =
     [
-        ("hiro", "Ninja"), ("master", "NinjaMaster"), ("futo", "Futo"),
-        ("suzume", "Ninja"), ("tora", "Ninja"), ("kunoichi", "Ninja"), ("shun", "Ninja"),
+        ("hiro", "Ninja", "C09_BossFight_Main"),
+        ("master", "NinjaMaster", "C01_NinjaVillage_Main"),
+        ("futo", "Futo", "C01_NinjaVillage_Main"),
+        ("suzume", "Suzume", "C13_The_Big_Jump_Main"),
+        ("tora", "Tora", "C13_The_Big_Jump_Main"),
+        ("kunoichi", "NinjaGirl", "C13_The_Big_Jump_Main"),
+        ("shun", "Sniper", "C13_The_Big_Jump_Main"),
     ];
 
-    string CollectionOf(string ninja) => AnimSets.FirstOrDefault(a => a.Key == ninja).Collection ?? "Ninja";
+    /// <summary>Every animation any level has for each ninja. (All 22 files are about a second; they are let go of again, 265 MB.)</summary>
+    static Dictionary<string, List<ClipRef>> ReadAnimSets(Dictionary<string, string> levels)
+    {
+        var by = new Dictionary<(string Set, string Level), List<ClipRef>>();
+        foreach (var (level, zip) in levels)
+        {
+            if (level.Contains("loader", StringComparison.OrdinalIgnoreCase)) continue;       // (a loading screen has none)
+            try
+            {
+                var anm = AnmFile.FromZip(zip);
+                // (a set names some clips twice, with the same data; the placeholder is what the game has where nothing was made)
+                foreach (var (_, set, _) in AnimSets)
+                    by[(set, level)] = [.. (anm.Collections.GetValueOrDefault(set) ?? []).Where(i => !anm.Names[i].StartsWith("_Test/PlaceHolder", StringComparison.Ordinal))
+                        .DistinctBy(i => (anm.Names[i], anm.DataOff(i))).Select(i => new ClipRef(level, i, anm.Names[i]))];
+            }
+            catch (Exception e) { App.Log("anim sets", new Exception(level + ": " + e.Message)); }
+        }
+        return AnimSets.ToDictionary(a => a.Key, a =>
+        {
+            var all = new List<ClipRef>(); var seen = new HashSet<string>();
+            foreach (var (_, clips) in by.Where(x => x.Key.Set == a.Set).OrderBy(x => x.Key.Level != a.Level).ThenBy(x => x.Key.Level, StringComparer.OrdinalIgnoreCase))
+            {
+                List<ClipRef> more = [.. clips.Where(c => !seen.Contains(c.Name))];
+                all.AddRange(more); seen.UnionWith(more.Select(c => c.Name));
+            }
+            return all;
+        });
+    }
+
+    /// <summary>The file of a clip, and the ninja's bones as that file numbers them.</summary>
+    async Task<(AnmFile Anm, CharRig Rig)> OpenClips(string ninja, string level, CharBone[] bones)
+    {
+        var zip = ModelLevels()[level];
+        if (!_anms.TryGetValue(level, out var anm))
+        {
+            anm = await Task.Run(() => AnmFile.FromZip(zip));
+            foreach (var old in _anms.Keys.Where(k => AnimSets.All(a => a.Level != k)).ToList()) _anms.Remove(old);       // (12 MB each)
+            _anms[level] = anm;
+        }
+        if (!_aRigs.TryGetValue((ninja, level), out var rig))
+        {
+            var route = await Task.Run(() => GameLevel.Open(zip).RouteOf(bones));
+            if (route is null) App.Log("anim rig", new Exception($"{ninja}: these bones are not in {level}"));
+            _aRigs[(ninja, level)] = rig = new CharRig(bones, route ?? []);
+        }
+        return (anm, rig);
+    }
+
+    // Hiro's sword: where the game has it in the picked clip, unless the user wants to see it somewhere else
+    List<HiroSword.Step> _aSword = [];
+    readonly ComboBox _aSwordAt = new() { FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Stretch, ItemsSource = new[] { "As in the game", "In his hand", "In the holster", "Hidden, with the holster" }, SelectedIndex = 0 };
+    readonly TextBlock _aSwordNow = Hint("");
+
+    /// <summary>Where the sword and its holster are at a frame.</summary>
+    HiroSword.Step SwordAt(double f) => _aSwordAt.SelectedIndex switch
+    {
+        1 => new(0, HiroSword.Place.RightHand, HiroSword.Place.Back),
+        2 => new(0, HiroSword.Place.Back, HiroSword.Place.Back),
+        3 => new(0, HiroSword.Place.Gone, HiroSword.Place.Gone),
+        _ => _aClip is null || _aSword.Count == 0 ? default : HiroSword.At(_aSword, f),       // (as modelled: on his back)
+    };
+
+    static string CollectionOf(string ninja) => AnimSets.First(a => a.Key == ninja).Set;
 
     Control BuildAnim()
     {
         _aView.Mode = SceneView.CameraMode.Orbit;
         _aView.MirrorZ = true;                  // the game's world is left-handed (as the Level Editor): unmirrored, left and right swap
-        foreach (var (key, coll) in AnimSets)
+        foreach (var (key, _, _) in AnimSets)
         {
             var s = PyStudio.Subjects.First(x => x.Key == key);
             _aNinjas.Items.Add(new ListBoxItem
@@ -91,14 +160,18 @@ public partial class StudioWindow
                         new StackPanel { Children =
                         {
                             new TextBlock { Text = s.Label, FontWeight = FontWeight.SemiBold },
-                            new TextBlock { Text = key == "hiro" ? "his own bones" : $"{coll} set · on Hiro's bones", FontSize = 10.5, Foreground = Brush.Parse("#9C8C74") },
+                            new TextBlock { Text = s.Hint, FontSize = 10.5, Foreground = Brush.Parse("#9C8C74") },
                         } },
                     },
                 },
             });
         }
-        _aNinjas.SelectionChanged += (_, _) => { if (_aNinjas.SelectedItem is ListBoxItem { Tag: string k }) _ = PickNinja(k); };
-        _aClips.SelectionChanged += (_, _) => { int i = _aClips.SelectedIndex; if (i >= 0 && i < _aClipIdx.Count) PickClip(_aClipIdx[i]); };
+        _aNinjas.SelectionChanged += (_, _) => { if (_aNinjas.SelectedItem is ListBoxItem { Tag: string k }) _ = PickNinjaSafe(k); };
+        _aClips.SelectionChanged += (_, _) => { int i = _aClips.SelectedIndex; if (i >= 0 && i < _aShown.Count) _ = PickClip(_aShown[i]); };
+        _aSwordAt.SelectionChanged += (_, _) => PoseAt(CurrentFrame());
+        _aWear.IsCheckedChanged += (_, _) => { if (_aNinja == "hiro") _ = ShowCharacter("hiro"); };
+        ToolTip.SetTip(_aWear, "Hiro in the model you imported onto him in Model Studio, as the game will show him");
+        ToolTip.SetTip(_aSwordAt, "Where to show the sword while an animation plays");
         _aSearch.TextChanged += (_, _) => FillClips();
 
         var left = new DockPanel { Margin = new Thickness(12) };
@@ -120,7 +193,7 @@ public partial class StudioWindow
         _aSlider.AddHandler(PointerReleasedEvent, (_, _) => _aScrubbing = false, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         var bind = Sbtn("Bind pose");
         ToolTip.SetTip(bind, "The character as modelled, no animation");
-        bind.Click += (_, _) => { SetPlaying(false); _aClip = null; _aClips.SelectedIndex = -1; PoseAt(0); ShowClipDetails(); };
+        bind.Click += (_, _) => { SetPlaying(false); _aClip = null; _aPicked = null; _aRig = null; _aClips.SelectedIndex = -1; PoseAt(0); ShowClipDetails(); };
         var transport = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(14),
@@ -137,7 +210,8 @@ public partial class StudioWindow
             Child = new TextBlock { Text = "drag: orbit · right-drag: pan · wheel: zoom · double-click: frame", FontSize = 11, Foreground = Brush.Parse("#9C8C74"), Margin = new Thickness(6, 2) },
         };
         hint.Classes.Add("float");
-        var centre = new Grid { Children = { _aView, hint, transport } };
+        _aBones = new SkeletonView(_aView);
+        var centre = new Grid { Children = { _aView, _aBones, hint, _aBones.Bar, transport } };
 
         _aTimer.Tick += (_, _) => Tick();
         _aDetails.Children.Add(Lab("Animation"));
@@ -150,75 +224,121 @@ public partial class StudioWindow
         Project("Animation", "BROWSING");
         _actions.Children.Clear();
         Status(viewer: "ready", selected: "—", right: "orbit camera");
-        if (_anm is null)
-        {
-            SetHint(_aState, "Reading the game's animations…", "");
-            try
-            {
-                var zip = FindC01();
-                if (zip is null) { SetHint(_aState, "C01 (the Ninja Village) is not in the game folder — set the game folder in Settings.", "bad"); return; }
-                (_anm, _rig) = await Task.Run(() =>
-                {
-                    var anm = AnmFile.FromZip(zip);
-                    using var z = System.IO.Compression.ZipFile.OpenRead(zip);
-                    var e = z.Entries.First(x => x.FullName.EndsWith(".prm", StringComparison.OrdinalIgnoreCase));
-                    using var st = e.Open(); using var ms = new MemoryStream(); st.CopyTo(ms);
-                    return (anm, new HiroRig(ms.ToArray()));
-                });
-            }
-            catch (Exception ex) { App.Log("anim load", ex); SetHint(_aState, "Couldn't read the animations: " + ex.Message, "bad"); return; }
-        }
-        if (_aNinjas.SelectedIndex < 0) _aNinjas.SelectedIndex = 0;
-        else FillClips();
         _aTimer.Start();
         // test hooks: --anim-ninja KEY, --anim-clip "name part", --anim-frame F (paused there)
-        if (Program.Arg("--anim-ninja") is { } nk && AnimSets.Any(a => a.Key == nk)) { _aNinjas.SelectedIndex = Array.FindIndex(AnimSets, a => a.Key == nk); await Task.Delay(1500); }
+        // test hook: --anim-wear <fbx|obj>: Hiro wears that model (as if imported onto him in Model Studio)
+        if (Program.Arg("--anim-wear") is { } wear && File.Exists(wear) && !_mLayers.Any(l => HiroBody.IsBody(l.Target)))
+            try { await ImportModelFile(PyStudio.Targets.First(x => x.Key == "hirobody"), wear); } catch (Exception e) { App.Log("anim-wear", e); }
+        int first = Math.Max(0, Array.FindIndex(AnimSets, a => a.Key == Program.Arg("--anim-ninja")));
+        if (_aNinjas.SelectedIndex < 0) _aNinjas.SelectedIndex = first;
+        else if (_aSets is null) await PickNinjaSafe(_aNinja);            // (the game folder was not set the first time)
+        else { FillClips(); if (_aNinja == "hiro") await ShowCharacter("hiro"); }       // (his body may have changed in Model Studio)
         if (Program.Arg("--anim-clip") is { } cq)
         {
-            for (int w = 0; w < 50 && _hiroSkin is null; w++) await Task.Delay(100);
-            int at = _aClipIdx.FindIndex(i => _anm!.Names[i].Contains(cq, StringComparison.OrdinalIgnoreCase));
+            for (int w = 0; w < 200 && !_rigged.ContainsKey(_aNinja); w++) await Task.Delay(100);
+            await Task.Delay(300);
+            int at = _aShown.FindIndex(c => c.Name.Contains(cq, StringComparison.OrdinalIgnoreCase));
             if (at >= 0) _aClips.SelectedIndex = at;
-            await Task.Delay(600);
+            for (int w = 0; w < 100 && at >= 0 && _aClip?.Name != _aShown[at].Name; w++) await Task.Delay(100);
+            if (int.TryParse(Program.Arg("--anim-sword"), out var sw)) _aSwordAt.SelectedIndex = sw;
+            await Task.Delay(300);
             if (double.TryParse(Program.Arg("--anim-frame"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var fr))
             { SetPlaying(false); _aPhase = fr; _aSlider.Value = fr; PoseAt(fr); }
         }
         if (float.TryParse(Program.Arg("--anim-yaw"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var yaw))
             _aView.SetOrbit(yaw, 0.15f);
+        if (int.TryParse(Program.Arg("--anim-bone"), out var bone)) _aBones!.Pick(bone);
+        if (Program.Has("--sim-anims")) await SimulateAnims();
     }
 
-    string? FindC01()
+    /// <summary>--sim-anims: every clip of every ninja, posed at its start, middle and end; the odd ones go to the log.</summary>
+    async Task SimulateAnims()
     {
-        foreach (var root in new[] { _api.GamePath(), LevelBuild.PlayDir(Api.AppDir, _api.GamePath()) ?? "" })
+        foreach (var (key, set, _) in AnimSets)
         {
-            if (string.IsNullOrEmpty(root)) continue;
-            var f = Path.Combine(root, "Scenes", "Locations", "C01", "C01_NinjaVillage_Main.zip");
-            if (File.Exists(f)) return f;
+            _aNinjas.SelectedIndex = Array.FindIndex(AnimSets, a => a.Key == key);
+            for (int w = 0; w < 600 && !(_aShownKey.Split('+')[0] == "anim:" + key && _rigged.ContainsKey(key) && _aShown.Count > 0); w++) await Task.Delay(100);
+            await Task.Delay(300);
+            if (!_rigged.TryGetValue(key, out var r)) { App.Log("sim-anims", new Exception(key + ": not there")); continue; }
+            var odd = new List<string>(); int other = 0, unread = 0;
+            var rest = r.Rig.Bones.Select(b => b.World.Translation).ToArray();
+            var sizes = new SortedDictionary<string, int>();
+            float tall = rest.Max(p => p.Y) - rest.Min(p => p.Y);
+            var places = new SortedDictionary<string, int>();
+            foreach (var (level, i, name) in _aShown.OrderBy(x => x.Level))
+            {
+                var (anm, rig) = await OpenClips(key, level, r.Rig.Bones);
+                AnmFile.Clip c;
+                try { c = anm.Decode(i); } catch (Exception e) { unread++; odd.Add($"{name}: {e.Message}"); continue; }
+                if (key == "hiro")
+                {
+                    var plan = HiroSword.Plan(anm, rig, c); var p = string.Join(" then ", plan.Select(x => x.Sword)); places[p] = places.GetValueOrDefault(p) + 1;
+                    if (plan.Count == 0 || plan[0].From != 0 || plan.Any(x => x.From > c.MaxFrame)) odd.Add($"{name}: the sword's steps {string.Join(", ", plan)} of {c.MaxFrame}");
+                }
+                var o = rig.OtherBody(c); if (o is { } size) { other++; if (size > 2) odd.Add($"{name}: legs x{size:0.0}"); var l = size.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture); sizes[l] = sizes.GetValueOrDefault(l) + 1; }
+                // a track of a clip made for this body that puts its bone somewhere else is on the wrong bone
+                if (o is null)
+                    foreach (var t in c.Tracks)
+                        if (rig.BoneOf(t) is var b && b > 3 && t.Pos.Length > 0 && !r.Rig.Bones[b].Name.Contains("attach") && System.Numerics.Vector3.Distance(t.Pos[0], r.Rig.Bones[b].Rest.Translation) > 2)
+                            odd.Add($"{name}: {r.Rig.Bones[b].Name} is {System.Numerics.Vector3.Distance(t.Pos[0], r.Rig.Bones[b].Rest.Translation):0.0} away from its place");
+                if (c.Tracks.Any(t => t.Pos.Any(p => !(p.Length() < 5000)))) odd.Add($"{name}: places that make no sense");
+                float stretch = 0;
+                foreach (float f in (float[])[0, c.MaxFrame / 2f, c.MaxFrame])
+                {
+                    var w = rig.Pose(c, f, o);
+                    // how much a limb's length changes against the model's (a wrong bone order or body shows at once)
+                    for (int b = 1; b < w.Length; b++)
+                    {
+                        int p = r.Rig.Bones[b].Parent; if (p <= 0 || r.Rig.Bones[b].Name is not ("LEFT_CALF" or "RIGHT_CALF" or "LEFT_FOOT" or "RIGHT_FOOT" or "LEFT_FOREARM" or "RIGHT_FOREARM" or "LEFT_HAND" or "RIGHT_HAND" or "HEAD")) continue;
+                        stretch = Math.Max(stretch, Math.Abs(System.Numerics.Vector3.Distance(w[b].Translation, w[p].Translation) - System.Numerics.Vector3.Distance(rest[b], rest[p])) / tall);
+                    }
+                }
+                if (stretch > 0.02f) odd.Add($"{name}: a limb {stretch * 100:0}% of the body off{(o is null ? "" : " (another body)")}");
+            }
+            App.Log("sim-anims", new Exception($"{key} ({set}): {_aShown.Count} clips from {_aShown.Select(x => x.Level).Distinct().Count()} levels, {unread} unread{string.Concat(places.Select(x => $", sword {x.Key}: {x.Value}"))}, {other} made for another body ({string.Join(", ", sizes.Select(x => $"legs x{x.Key}: {x.Value}"))}), {odd.Count} odd" + string.Concat(odd.Take(25).Select(x => Environment.NewLine + "  " + x))));
         }
-        return null;
+        Close();
+    }
+
+    async Task PickNinjaSafe(string key)
+    {
+        try { await PickNinja(key); }
+        catch (Exception e) { App.Log("anim ninja", e); SetHint(_aState, "Couldn't read that ninja: " + e.Message, "bad"); Status(viewer: "ready"); }
     }
 
     async Task PickNinja(string key)
     {
         _aNinja = key;
         SetPlaying(false);
-        _aClip = null;
+        _aClip = null; _aPicked = null; _aRig = null; _aOther = null;
+        _aClips.ItemsSource = null; _aShown = [];
+        ShowClipDetails();
+        if (_aSets is null)
+        {
+            var levels = ModelLevels();
+            SetHint(_aState, "Reading the animations…", "");
+            var sets = await Task.Run(() => ReadAnimSets(levels));
+            if (sets.Values.Any(s => s.Count > 0)) _aSets ??= sets;
+        }
+        if (_aNinja != key) return;                     // picked someone else meanwhile
+        if (_aSets is null) { SetHint(_aState, "The levels with the animations are not in the game folder — set the game folder in Settings.", "bad"); return; }
         FillClips();
         await ShowCharacter(key);
+        if (_aNinja != key) return;
         ShowClipDetails();
+        if (_aPicked is { } early && _aClip is null) await PickClip(early);          // (picked before the character was there)
     }
 
     /// <summary>The clips of the picked ninja's set, filtered by the search.</summary>
     void FillClips()
     {
-        if (_anm is null) return;
-        var coll = CollectionOf(_aNinja);
-        var all = _anm.Collections.GetValueOrDefault(coll) ?? [];
+        if (_aSets is null) return;
+        var all = _aSets[_aNinja];
         string q = (_aSearch.Text ?? "").Trim();
-        _aClipIdx = [.. all.Where(i => !_anm.Names[i].StartsWith("_Test/") && (q.Length == 0 || _anm.Names[i].Contains(q, StringComparison.OrdinalIgnoreCase)))
-                            .OrderBy(i => _anm.Names[i], StringComparer.OrdinalIgnoreCase)];
-        _aClips.ItemsSource = _aClipIdx.Select(i =>
+        _aShown = [.. all.Where(c => q.Length == 0 || c.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)];
+        _aClips.ItemsSource = _aShown.Select(c =>
         {
-            var (cat, variant) = Split(_anm.Names[i]);
+            var (cat, variant) = Split(c.Name);
             var item = new ListBoxItem
             {
                 Content = new StackPanel
@@ -230,11 +350,11 @@ public partial class StudioWindow
                     },
                 },
             };
-            ToolTip.SetTip(item, _anm.Names[i]);
+            ToolTip.SetTip(item, c.Name);
             return item;
         }).ToList();
-        _aClipLab.Text = $"ANIMATIONS · {_aClipIdx.Count}";
-        SetHint(_aState, $"{coll} animation set · {all.Count} clips in the game files", "");
+        _aClipLab.Text = $"ANIMATIONS · {_aShown.Count}";
+        SetHint(_aState, $"{CollectionOf(_aNinja)} animation set · {all.Count} clips in the game files", "");
     }
 
     /// <summary>"Movement/Ninja/Run#forward_02" -> ("Movement / Ninja / Run", "forward 02").</summary>
@@ -245,167 +365,83 @@ public partial class StudioWindow
         return (path.Replace("/", " / "), v.Replace('_', ' '));
     }
 
-    /// <summary>The character in the view: Hiro skinned (posable), the others as their static model.</summary>
+    /// <summary>The character in the view, on its own skeleton.</summary>
     async Task ShowCharacter(string key)
     {
         string mine = "anim:" + key;        // ⚠ the key of THIS load: another pick may change _aShownKey while it runs
         _aShownKey = mine;
-        if (key == "hiro")
+        if (!_rigged.ContainsKey(key))
         {
-            if (_hiroSkin is null)
+            Status(viewer: "loading…");
+            if (_gameDataTask is { } reading)           // the first start: the ninjas are being read from the game right now
             {
-                var t = PyStudio.Targets.First(x => x.Key == "hiro");
-                _hiroSkin = await Task.Run(() => PyStudio.SkinParts(Api.AssetsPath, t));
-                if (_hiroSkin is null) { Toast("Hiro's model isn't in this studio's assets — set the game folder in Settings; the ninjas are read from it."); return; }
-                var parts = await Task.Run(() =>
-                {
-                    var cache = new Dictionary<byte[], (byte[] Rgba, int W, int H)?>(ReferenceEqualityComparer.Instance);
-                    return _hiroSkin.Select(sp =>
-                    {
-                        var p = sp.Mesh;
-                        (byte[] Rgba, int W, int H)? tx = null;
-                        if (p.Png is { } png) { if (!cache.TryGetValue(png, out tx)) cache[png] = tx = DecodePng(png); }
-                        return new SceneView.Part(p.Group, p.Pos, p.Idx, p.Uv, tx?.Rgba, tx?.W ?? 0, tx?.H ?? 0, p.Cut);
-                    }).ToList();
-                });
-                _aView.AddParts("anim:hiro", parts);
+                SetHint(_aState, "Reading the ninjas from the game, only this once…", "");
+                await reading;
+                if (_aShownKey != mine) return;
+                FillClips();
             }
-            if (!_rigged.ContainsKey("hiro") && _hiroSkin is not null && _rig is not null) _rigged["hiro"] = HiroRigged();
-        }
-        else
-        {
-            await LoadParts(_aView, mine, () => _api.SubjectParts(key));
-            if (!_rigged.ContainsKey(key))
-            {
-                await LoadHiroRig();
-                if (_rigged.TryGetValue("hiro", out var hiro))
-                {
-                    Status(viewer: "rigging…");
-                    float neckY = _rig!.BindJoint(4).Y, headY = _rig.BindJoint(5).Y;
-                    var r = await Task.Run(() => TransferRig(hiro, _api.SubjectParts(key), neckY, headY));
-                    if (r is not null) _rigged[key] = r;
-                    Status(viewer: "ready");
-                }
-            }
+            var target = PyStudio.TargetsOf(key).First(); var levels = ModelLevels(); var assets = AssetsHere;
+            ModelData? m = null;
+            var info0 = await LoadParts(_aView, mine, () => (m = GameModels.Target(assets, levels, target)) is null ? null : GameModels.View(m));
+            Status(viewer: "ready");
+            if (info0 is null || m is null) { SetHint(_aState, "The ninjas aren't in this studio's assets yet — set the game folder in Settings; they are read from it.", "bad"); return; }
+            _rigged[key] = new Rigged(m, new CharRig(m.Bones, []));             // (a clip brings its own: OpenClips)
         }
         if (_aShownKey != mine) return;           // picked someone else meanwhile
-        if (_aView.Info(mine) is { } info)
+        // Hiro in a body of the user's own
+        if (key == "hiro" && _aWear.IsChecked == true && BodyLayer() is { } bl)
         {
-            _aView.ShowSingle(mine);
-            _aView.FrameBounds(info.Min, info.Max);
+            string? worn = null;
+            try { worn = await WornBody(bl); }
+            catch (Exception e) { App.Log("anim body", e); Toast("Your model couldn't be put on him: " + e.Message); }
+            if (_aShownKey != mine) return;
+            if (worn is not null) _aShownKey = mine = worn;
         }
-    }
-
-    /// <summary>Hiro's skin and rig loaded (without showing him) -- the other ninjas borrow his bones.</summary>
-    async Task LoadHiroRig()
-    {
-        if (_rigged.ContainsKey("hiro") || _rig is null) return;
-        var t = PyStudio.Targets.First(x => x.Key == "hiro");
-        _hiroSkin ??= await Task.Run(() => PyStudio.SkinParts(Api.AssetsPath, t));
-        if (_hiroSkin is not null) _rigged["hiro"] = HiroRigged();
-    }
-
-    /// <summary>Hiro's own skin: his palette slots turned into skeleton bones.</summary>
-    Rigged HiroRigged()
-    {
-        var r = new Rigged();
-        foreach (var sp in _hiroSkin!)
-        {
-            var rp = new RigPart { Pos = sp.Mesh.Pos, Bones = new int[sp.Slots.Length], W = sp.Weights, Skinned = sp.Palette.Length > 0 && _rig!.SlotMaps.ContainsKey(sp.Palette) };
-            if (rp.Skinned)
-            {
-                var map = _rig!.SlotMaps[sp.Palette];
-                for (int i = 0; i < sp.Slots.Length; i++) rp.Bones[i] = map.TryGetValue(sp.Slots[i], out int b) ? b : -1;
-            }
-            r.Parts.Add(rp);
-        }
-        return r;
+        if (_aView.Info(mine) is not { } info) return;
+        _aBones!.Set(_rigged[key].Rig.Bones, (info.Max - info.Min).Y);
+        _aView.ShowSingle(mine);
+        _aView.FrameBounds(info.Min, info.Max);
+        PoseAt(0);
     }
 
     /// <summary>
-    /// Another ninja on HIRO'S BONES (the author 2026-12-01: "add hiros bones then"): their model is fitted
-    /// onto Hiro's (bounding boxes matched, feet on the floor), and every vertex takes the bone
-    /// weights of the nearest points of Hiro's skin, blended by distance (top 4 bones kept). Posing
-    /// happens in Hiro's space and is mapped back to the ninja's own size. An approximation until
-    /// their own skeletons are decoded.
+    /// Hiro in a model imported onto him (as the game will have him: his sword, holster and, if kept, backpack, and the
+    /// model on his bones), in the view; its key. Made again only when the model changed.
     /// </summary>
-    static Rigged? TransferRig(Rigged hiro, List<MeshPart>? target, float neckY = float.MaxValue, float headY = float.MaxValue)
+    async Task<string?> WornBody(Layer l)
     {
-        if (target is null || target.Count == 0) return null;
-        // Hiro's skin as reference points: his BODY (the Hiro-textured skinned parts), each with its bone weights
-        var refP = new List<System.Numerics.Vector3>(); var refB = new List<int[]>(); var refW = new List<float[]>();
-        var hMin = new System.Numerics.Vector3(float.MaxValue); var hMax = new System.Numerics.Vector3(float.MinValue);
-        foreach (var rp in hiro.Parts.Where(p => p.Skinned).Take(4))
-            for (int v = 0; v < rp.Pos.Length / 3; v++)
-            {
-                var p = new System.Numerics.Vector3(rp.Pos[v * 3], rp.Pos[v * 3 + 1], rp.Pos[v * 3 + 2]);
-                if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) continue;
-                refP.Add(p); refB.Add(rp.Bones[(v * 4)..(v * 4 + 4)]); refW.Add(rp.W[(v * 4)..(v * 4 + 4)]);
-                hMin = System.Numerics.Vector3.Min(hMin, p); hMax = System.Numerics.Vector3.Max(hMax, p);
-            }
-        if (refP.Count == 0) return null;
-        var tMin = new System.Numerics.Vector3(float.MaxValue); var tMax = new System.Numerics.Vector3(float.MinValue);
-        foreach (var m in target)
-            for (int v = 0; v < m.Pos.Length / 3; v++)
-            {
-                var p = new System.Numerics.Vector3(m.Pos[v * 3], m.Pos[v * 3 + 1], m.Pos[v * 3 + 2]);
-                if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z)) { tMin = System.Numerics.Vector3.Min(tMin, p); tMax = System.Numerics.Vector3.Max(tMax, p); }
-            }
-        var r = new Rigged { Fitted = true, MinT = tMin, SizeT = System.Numerics.Vector3.Max(tMax - tMin, new(1e-3f)), MinH = hMin, SizeH = System.Numerics.Vector3.Max(hMax - hMin, new(1e-3f)) };
-        const int K = 6;
-        var bestD = new float[K]; var bestI = new int[K];
-        var acc = new Dictionary<int, float>();
-        foreach (var m in target)
+        if (!_rigged.TryGetValue("hiro", out var rg) || await HimNow() is not { } him) return null;
+        string key = $"anim:hiro+{l.Id}.{l.Stamp}.{l.Matrix().GetHashCode()}.{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(l.TexPng)}";
+        if (_aBodies.ContainsKey(key) && _aView.Info(key) is not null) return key;
+        foreach (var old in _aBodies.Keys.Where(k => k != key).ToList()) { _aView.Forget(old); _aBodies.Remove(old); }
+        var (uv0, png, pack) = (l.Uv, l.Uv is null ? null : l.TexPng, l.KeepPack);
+        var m = await Task.Run(() =>
         {
-            int nv = m.Pos.Length / 3;
-            var rp = new RigPart { Pos = m.Pos, Bones = new int[nv * 4], W = new float[nv * 4], Skinned = true };
-            for (int v = 0; v < nv; v++)
-            {
-                var p = r.ToHiro(new System.Numerics.Vector3(m.Pos[v * 3], m.Pos[v * 3 + 1], m.Pos[v * 3 + 2]));
-                for (int k = 0; k < K; k++) { bestD[k] = float.MaxValue; bestI[k] = -1; }
-                for (int i = 0; i < refP.Count; i++)
-                {
-                    float d = System.Numerics.Vector3.DistanceSquared(p, refP[i]);
-                    if (d >= bestD[K - 1]) continue;
-                    int at = K - 1;
-                    while (at > 0 && bestD[at - 1] > d) { bestD[at] = bestD[at - 1]; bestI[at] = bestI[at - 1]; at--; }
-                    bestD[at] = d; bestI[at] = i;
-                }
-                acc.Clear();
-                for (int k = 0; k < K; k++)
-                {
-                    if (bestI[k] < 0) continue;
-                    float wk = 1f / (bestD[k] + 1e-2f);
-                    var bb = refB[bestI[k]]; var ww = refW[bestI[k]];
-                    for (int j = 0; j < 4; j++) if (ww[j] > 0 && bb[j] >= 0) acc[bb[j]] = acc.GetValueOrDefault(bb[j]) + wk * ww[j];
-                }
-                // the HEAD is rigid: a face that sticks out past Hiro's found his chin and neck as its
-                // nearest skin and bent with the torso. Above his head joint everything follows the
-                // head bone; between neck and head joints it blends in.
-                if (p.Y > neckY && headY > neckY)
-                {
-                    float hw = Math.Clamp((p.Y - neckY) / (headY - neckY), 0f, 1f);
-                    float tot = acc.Values.Sum();
-                    if (tot > 0) foreach (var key in acc.Keys.ToList()) acc[key] = acc[key] / tot * (1 - hw);
-                    acc[5] = acc.GetValueOrDefault(5) + hw;
-                }
-                var top = acc.OrderByDescending(kv => kv.Value).Take(4).ToList();
-                float sum = top.Sum(kv => kv.Value);
-                for (int j = 0; j < 4; j++)
-                {
-                    rp.Bones[v * 4 + j] = j < top.Count ? top[j].Key : -1;
-                    rp.W[v * 4 + j] = j < top.Count && sum > 0 ? top[j].Value / sum : (j == 0 ? 1 : 0);
-                }
-            }
-            r.Parts.Add(rp);
-        }
-        return r;
+            var (pos, idx, bones, w, _) = FitBody(l, him);
+            var nrm = HiroBody.Normals(pos, idx);
+            float[]? uv = null;
+            if (uv0 is not null) { uv = (float[])uv0.Clone(); for (int i = 1; i < uv.Length; i += 2) uv[i] = 1f - uv[i]; }        // (the file's way up to the game's)
+            var parts = rg.Model.Parts.Where(p => p.Texture is HiroSword.Sword or HiroSword.Holster || (pack && p.Texture == "Pack")).ToList();
+            parts.Add(new ModelPart(l.Name, HiroBody.Material, pos, [.. nrm.SelectMany(v => new[] { v.X, v.Y, v.Z })], uv, idx, null, png, "Hiro", false, bones, w));
+            return new ModelData(l.Name, parts, rg.Model.Bones);
+        });
+        _aBodies[key] = m;
+        return await LoadParts(_aView, key, () => GameModels.View(m)) is null ? null : key;
     }
 
-    void PickClip(int index)
+    async Task PickClip(ClipRef pick)
     {
-        if (_anm is null) return;
-        try { _aClip = _anm.Decode(index); }
+        _aPicked = pick;
+        if (!_rigged.TryGetValue(_aNinja, out var r)) return;           // (not there yet: PickNinja comes back for it)
+        try
+        {
+            string ninja = _aNinja;
+            var (anm, rig) = await OpenClips(ninja, pick.Level, r.Rig.Bones);
+            if (_aPicked != pick || _aNinja != ninja) return;           // picked another meanwhile
+            var clip = anm.Decode(pick.Index);
+            _aSword = ninja == "hiro" ? HiroSword.Plan(anm, rig, clip) : [];
+            (_aClip, _aRig, _aOther) = (clip, rig, rig.OtherBody(clip));
+        }
         catch (Exception e) { Toast("That animation couldn't be read: " + e.Message); App.Log("anim decode", e); return; }
         StartClip();
         ShowClipDetails();
@@ -457,58 +493,38 @@ public partial class StudioWindow
     {
         if (_aClip is not null) f = Math.Clamp(f, 0, Math.Max(0, _aClip.MaxFrame));
         _aFrame.Text = _aClip is null ? "bind pose" : $"frame {f:0.0} / {_aClip.MaxFrame}";
-        string who = _aShownKey.StartsWith("anim:") ? _aShownKey[5..] : "";
-        if (_rig is null || !_rigged.TryGetValue(who, out var rg)) return;
-        var skin = _rig.Skin(_aClip, f);
-        if (rg.Fitted)
+        string who = _aShownKey.StartsWith("anim:") ? _aShownKey[5..].Split('+')[0] : "";
+        if (!_rigged.TryGetValue(who, out var rg) || rg.Rig.Bones.Length == 0) return;
+        var model = _aBodies.GetValueOrDefault(_aShownKey) ?? rg.Model;          // (Hiro in a body of the user's own)
+        var world = (_aRig ?? rg.Rig).Pose(_aClip, f, _aOther);
+        // some story scenes take him 15 m away, a fish swims under the floor: here nobody goes further than stays in view
+        if (Array.FindIndex(rg.Rig.Bones, b => b.Parent == 0) is >= 0 and var hips)
         {
-            // ⚠ RIGID on a fitted rig: posing in Hiro's space and stretching back by an uneven
-            // scale (Futo is 2.4x Hiro's width, 1.3x his height) SHEARED the limbs. Instead each
-            // bone's joint is moved onto the ninja's proportions (bind and animated), and the
-            // bone turns the points around that fitted joint by its real rotation:
-            //   p' = Jt + R (p - J0),  J0 = fit(bind joint), Jt = fit(animated joint)
-            var fitted = new float[skin.Length][];
-            for (int b = 0; b < skin.Length; b++)
-            {
-                var m = skin[b];
-                var tb = _rig.BindJoint(b);
-                var tw = new System.Numerics.Vector3(
-                    m[0] * tb.X + m[1] * tb.Y + m[2] * tb.Z + m[3],
-                    m[4] * tb.X + m[5] * tb.Y + m[6] * tb.Z + m[7],
-                    m[8] * tb.X + m[9] * tb.Y + m[10] * tb.Z + m[11]);
-                var j0 = rg.FromHiro(tb); var jt = rg.FromHiro(tw);
-                var t = jt - new System.Numerics.Vector3(m[0] * j0.X + m[1] * j0.Y + m[2] * j0.Z, m[4] * j0.X + m[5] * j0.Y + m[6] * j0.Z, m[8] * j0.X + m[9] * j0.Y + m[10] * j0.Z);
-                fitted[b] = [m[0], m[1], m[2], t.X, m[4], m[5], m[6], t.Y, m[8], m[9], m[10], t.Z];
-            }
-            skin = fitted;
+            var bind = rg.Rig.Bones[hips].World.Translation; var gone = world[hips].Translation - bind;
+            float aside = MathF.Sqrt(gone.X * gone.X + gone.Z * gone.Z), room = bind.Y;                 // (their own size: how high the hips are)
+            float k = aside > room ? room / aside : 1;
+            var shift = new System.Numerics.Vector3(gone.X * k, Math.Clamp(gone.Y, -room * 0.6f, room * 1.2f), gone.Z * k) - gone;
+            if (shift != default) for (int b = 0; b < world.Length; b++) world[b].Translation += shift;
         }
-        var outp = new List<float[]?>(rg.Parts.Count);
-        foreach (var rp in rg.Parts)
+        var skin = rg.Rig.Skin(world);
+        var at = SwordAt(f);
+        float[]? Held(ModelPart p) => who != "hiro" ? null : p.Texture switch
         {
-            if (!rp.Skinned) { outp.Add(null); continue; }
-            var src = rp.Pos;
-            var dst = new float[src.Length];
-            int nv = src.Length / 3;
-            for (int v = 0; v < nv; v++)
-            {
-                var p = new System.Numerics.Vector3(src[v * 3], src[v * 3 + 1], src[v * 3 + 2]);
-                float x = p.X, y = p.Y, z = p.Z, ox = 0, oy = 0, oz = 0;
-                for (int j = 0; j < 4; j++)
-                {
-                    float w = rp.W[v * 4 + j];
-                    if (w == 0) continue;
-                    int bone = rp.Bones[v * 4 + j];
-                    if (bone < 0 || bone >= skin.Length) { ox += w * x; oy += w * y; oz += w * z; continue; }
-                    var m = skin[bone];
-                    ox += w * (m[0] * x + m[1] * y + m[2] * z + m[3]);
-                    oy += w * (m[4] * x + m[5] * y + m[6] * z + m[7]);
-                    oz += w * (m[8] * x + m[9] * y + m[10] * z + m[11]);
-                }
-                dst[v * 3] = ox; dst[v * 3 + 1] = oy; dst[v * 3 + 2] = oz;
-            }
-            outp.Add(dst);
-        }
+            HiroSword.Sword => HiroSword.Move(p, at.Sword, rg.Rig, world),
+            HiroSword.Holster => HiroSword.Move(p, at.Holster, rg.Rig, world),
+            _ => null,
+        };
+        List<float[]?> outp = [.. model.Parts.Select(p => Held(p) ?? (p.Bones is { } b && p.Weights is { } w ? CharRig.Move(p.Pos, b, w, skin) : null))];
+        var now = (at.Sword, at.Holster) switch
+        {
+            (HiroSword.Place.RightHand, HiroSword.Place.LeftHand) => "In his right hand, the holster in his left.",
+            (HiroSword.Place.RightHand, _) => "In his hand.",
+            (HiroSword.Place.Gone, _) => _aSwordAt.SelectedIndex == 3 ? "Hidden." : "Gone: he is an animal here.",
+            _ => "In the holster on his back.",
+        };
+        if (_aSwordNow.Text != now) _aSwordNow.Text = now;
         _aView.UpdatePositions(_aShownKey, outp);
+        _aBones!.Pose(world);
         if (Program.Has("--anim-log"))
         {
             var mn = new System.Numerics.Vector3(float.MaxValue); var mx = new System.Numerics.Vector3(float.MinValue);
@@ -522,9 +538,7 @@ public partial class StudioWindow
         _aDetails.Children.Clear();
         var s = PyStudio.Subjects.First(x => x.Key == _aNinja);
         _aDetails.Children.Add(Lab(s.Label));
-        if (_aNinja != "hiro")
-            _aDetails.Children.Add(Hint($"{s.Label} moves on HIRO'S BONES: their model is fitted onto Hiro's size and each point copies the bone weights of the nearest part of Hiro's skin. Their own skeleton isn't decoded yet, so this is a close approximation, not the game's exact rig."));
-        if (_aClip is null || _anm is null) { _aDetails.Children.Add(WithTop(Hint("Pick an animation on the left."), 8)); return; }
+        if (_aClip is null) { _aDetails.Children.Add(WithTop(Hint("Pick an animation on the left."), 8)); Sword(); Bones(); return; }
         var (cat, variant) = Split(_aClip.Name);
         _aDetails.Children.Add(WithTop(Lab("Animation"), 12));
         _aDetails.Children.Add(new TextBlock { Text = variant, FontSize = 14, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
@@ -533,9 +547,34 @@ public partial class StudioWindow
         Row("Frames", $"{_aClip.MaxFrame + 1}");
         Row("Speed", $"{_aClip.Fps} fps");
         Row("Length", $"{(_aClip.MaxFrame + 1) / (double)_aClip.Fps:0.00} s");
-        Row("Bones", $"{_aClip.Tracks.Count} animated");
+        Row("Bones", _rigged.TryGetValue(_aNinja, out var rg) ? $"{_aClip.Tracks.Select((_aRig ?? rg.Rig).BoneOf).Where(b => b > 0).Distinct().Count()} of {rg.Rig.Bones.Length} move" : $"{_aClip.Tracks.Count} move");
+        if (rg is not null)
+        {
+            var (far, turn) = CharRig.Travel(_aClip, _aRig ?? rg.Rig);
+            if (far > 1) Row("Travels", $"{far / 100:0.00} m");             // (in the game; here the character stays in view)
+            if (turn > 1) Row("Turns", $"{turn:0}°");
+        }
         Row("Set", CollectionOf(_aNinja));
         Row("Clip", $"#{_aClip.Index}");
-        _aDetails.Children.Add(WithTop(Hint("Read straight from the game's C01 animation file — the same decode verified frame-for-frame against the game."), 12));
+        if (_aPicked is { } from) Row("From", LevelLabel(from.Level));
+        if (_aOther is { } legs && Math.Abs(legs - 1) > 0.01f)           // (a clip for the arms alone has no legs to compare)
+            _aDetails.Children.Add(WithTop(Hint($"This one was made for a {(legs > 1 ? "smaller" : "bigger")} body, so it is fitted to {s.Label}'s own size here."), 12));
+        Sword();
+        Bones();
+
+        void Sword()
+        {
+            if (_aNinja != "hiro" || !_rigged.ContainsKey("hiro")) return;
+            _aDetails.Children.Add(Lab("Sword", 14));
+            _aDetails.Children.Add(_aSwordAt);
+            _aDetails.Children.Add(WithTop(_aSwordNow, 6));
+            if (BodyLayer() is { } bl)
+            {
+                _aDetails.Children.Add(Lab("His body", 14));
+                _aDetails.Children.Add(_aWear);
+                _aDetails.Children.Add(WithTop(Hint($"{bl.Name}, imported onto him in Model Studio."), 4));
+            }
+        }
+        void Bones() { if (_rigged.ContainsKey(_aNinja)) _aDetails.Children.Add(_aBones!.Panel()); }
     }
 }

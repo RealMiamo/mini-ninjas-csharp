@@ -22,7 +22,7 @@ public static class ColourSkins
     static readonly Dictionary<string, Rgba> _stock = [];
 
     /// <summary>The game's own picture of one of them, out of the player's game (kept in cache/ninjas).</summary>
-    static Rgba Stock(string appDir, string gamePath, string slot)
+    internal static Rgba Stock(string appDir, string gamePath, string slot)
     {
         lock (Gate)
         {

@@ -55,14 +55,24 @@ public sealed class Character
         return outp;
     }
 
-    static Character? Read(Chunks p, int root, Func<int, string> name)
+    /// <summary>The character whose root chunk is <paramref name="root"/> (a catalogue entry's prim), or null when that chunk has no skeleton.</summary>
+    /// <param name="minBones">Fewer bones than this is no character (a butterfly has two, a fish six).</param>
+    public static Character? At(byte[] prm, byte[] mat, int root, int minBones = 1)
+    {
+        var p = new Chunks(prm);
+        if (!p.Has(root, 64) || p.U(root, 0) != 0x00070100) return null;
+        var names = new Dictionary<int, string>();
+        return Read(p, root, m => names.TryGetValue(m, out var n) ? n : names[m] = MaterialSplit.MatMaterial(mat, m)?.Name ?? "", minBones);
+    }
+
+    static Character? Read(Chunks p, int root, Func<int, string> name, int minBones = 10)
     {
         int parts = p.I(root, 4), n = p.I(root, 5), list = p.I(root, 6);
         if (!p.Has(parts, 8) || n is <= 0 or > 400 || !p.Has(list, n * 4)) return null;
         int sk = p.I(parts, 1);
         if (sk <= 0 || !p.Has(sk, 19 * 4)) return null;
         int bones = p.I(sk, 0), names = p.I(sk, 1), bind = p.I(sk, 2), rest = p.I(sk, 3), route = p.I(sk, 8), par = p.I(sk, 13);
-        if (bones is < 10 or > 200 || !p.Has(names, bones * 64) || !p.Has(bind, bones * 48) || !p.Has(rest, bones * 48) || !p.Has(route, 256) || !p.Has(par, bones)) return null;
+        if (bones < minBones || bones > 200 || !p.Has(names, bones * 64) || !p.Has(bind, bones * 48) || !p.Has(rest, bones * 48) || !p.Has(route, 256) || !p.Has(par, bones)) return null;
 
         var meshes = new List<CharMesh>();
         for (int k = 0; k < n; k++)
@@ -77,7 +87,13 @@ public sealed class Character
             if (runs is < 0 or > 40 || (runs > 0 && !p.Has(runChunk, runs * 8))) continue;
             var map = new List<int>();
             for (int r = 0; r < runs; r++)
-                for (int j = 0; j < p.I(runChunk, r * 2) / 12; j++) map.Add(p.I(runChunk, r * 2 + 1) / 12 + j);
+            {
+                // ⚠ a RIGID piece says one run too, and its word 15 is the bone itself, not a chunk: read as one, that is
+                // whatever chunk 1, 2, 3... holds (in C11's boss level, millions of bones: 8 GB). A vertex counts its bones in bytes.
+                int len = p.I(runChunk, r * 2) / 12, from = p.I(runChunk, r * 2 + 1) / 12;
+                if (len < 0 || from < 0 || (long)from + len > 256) { map.Clear(); break; }
+                for (int j = 0; j < len; j++) map.Add(from + j);
+            }
             int m = (int)(p.U(o, 4) >> 16);
             uint w3 = p.U(o, 3);
             meshes.Add(new CharMesh(o, (int)(w3 >> 24), (int)(w3 >> 16 & 0xff), m, name(m), side, p.I(side, 1), p.I(side, 3), runChunk, [.. map]));

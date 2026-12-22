@@ -130,8 +130,10 @@ public partial class StudioWindow
         if (p.Errors.Count > 0) { SetHint(_updState, "Some files could not be written: " + string.Join("; ", p.Errors.Select(e => $"{e.Path}: {e.Error}")), "bad"); return; }
         SetHint(_updState, $"Version {p.To} is installed. Restart the studio to use it.", "ok");
         var restart = new Button { Content = "Restart now" }; restart.Classes.Add("primary");
-        restart.Click += (_, _) =>
+        restart.Click += async (_, _) =>
         {
+            // unsaved work: asked about first (Cancel: no restart)
+            if (!await AskSaveFirst()) return;
             try { Process.Start(new ProcessStartInfo(Path.Combine(Api.AppDir, StudioUpdate.ExeName)) { UseShellExecute = true, WorkingDirectory = Api.AppDir }); } catch { }
             Close();
         };

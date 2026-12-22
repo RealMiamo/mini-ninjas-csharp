@@ -67,6 +67,8 @@ public sealed class Api
     /// <summary>One setting as text ("" when unset) -- e.g. the update page a test build points at.</summary>
     public static string Setting(string key) => LoadSettings()[key]?.ToString()?.Trim() ?? "";
 
+    public static void SetSetting(string key, string value) { var s = LoadSettings(); s[key] = value; SaveSettings(s); }
+
     static void SaveSettings(JsonObject o)
     {
         try
@@ -322,7 +324,7 @@ public sealed class Api
     public string ImportCatalogue(string id)
     {
         var e = CatalogueRows().FirstOrDefault(x => x.Id == id) ?? throw new InvalidOperationException("that prop is not in the catalogue");
-        var levels = PlaceAsset.ShippedLevels(GamePath(), LevelBuild.PlayDir(AppDir, GamePath()));
+        var levels = PlaceAsset.ShippedLevels(CleanGame(), GamePath(), LevelBuild.PlayDir(AppDir, GamePath()));
         return Catalogue.Import(AssetsDir, e, levels);
     }
 
@@ -418,6 +420,13 @@ public sealed class Api
 
     /// <summary>The game folder from Settings ("" when none is set).</summary>
     public string GamePath() => LoadSettings()["game_path"]?.ToString() ?? "";
+
+    /// <summary>
+    /// The game as installed, when Settings names the launcher's ModdedGame copy. ⚠ What the studio LISTS
+    /// comes from here: in the copy the player's mods are baked into the levels, and their hammer was
+    /// shown (and would have been exported) as Futo's own.
+    /// </summary>
+    public string CleanGame() => GamePath() is { Length: > 0 } g ? LevelBuild.PristineGame(g) : "";
 
     /// <summary>Where Mod Builder writes mods: the folder chosen in it, else the launcher's beside this studio.</summary>
     public string? ModsDir()

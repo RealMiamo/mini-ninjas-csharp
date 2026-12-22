@@ -39,6 +39,24 @@ public partial class StudioWindow
         public Vector3 Off, Rot, Pivot;   // Rot in degrees
         public float Scale = 1f;
         public bool Visible = true;
+        /// <summary>Its own bones (four of HIS a point, with weights): an FBX made on his skeleton. Null: it takes his body's.</summary>
+        public int[]? Bones;
+        public float[]? Weights;
+        /// <summary>As his body (a body target): his backpack stays on; the cloth ribbon on his head stays on.</summary>
+        public bool KeepPack = true, Ribbon;
+        /// <summary>Changed since the Animation tab last put it on him.</summary>
+        public int Stamp;
+        /// <summary>
+        /// The skeleton it moves with (a body target): "hiro" his (it stays where it is put and follows his nearest parts),
+        /// "own" its own bones fitted onto his, "auto" one generated for it (<see cref="AutoRig"/>).
+        /// </summary>
+        public string Rig = "hiro";
+        /// <summary>Where its own skeleton has each of his bones (x, y, z each, as <see cref="Pos"/> is; NaN: none), from its FBX.</summary>
+        public float[]? Joints;
+        /// <summary>The last skeleton put in it and the last fitting onto him, with what they were made from.</summary>
+        public Cached<BodyRig>? Skel;
+        public Cached<BodyFit>? Fitted;
+        public bool CanOwn => Bones is not null && Joints is not null;
 
         /// <summary>Rz·Rx·Ry about the pivot, scaled, then offset -- as a row-vector matrix.</summary>
         public Matrix4x4 Matrix()
@@ -51,7 +69,9 @@ public partial class StudioWindow
 
     readonly List<Layer> _mLayers = [];
     Layer? _selLayer;
-    bool _baseVisible = true;
+    /// <summary>The eye on a target's base row, once clicked (not clicked: shown, except a body with a model of hers on it -- that model IS his body in the game).</summary>
+    readonly Dictionary<string, bool> _baseShown = [];
+    bool BaseVisible(string k) => _baseShown.TryGetValue(k, out var v) ? v : !(HiroBody.IsBody(k) && _mLayers.Any(l => l.Target == k && l.Visible));
     int _layerSeq;
 
     /// <summary>Targets whose reference is a long blade lying along +X (they fit and orient by length).</summary>
@@ -64,7 +84,7 @@ public partial class StudioWindow
     {
         if (_target is not { } k) return;
         var items = new List<Placed>();
-        if (_baseVisible && _mView.Info(TargetKey(k)) is { } bi) items.Add(new Placed { Key = TargetKey(k), Pos = bi.Pivot });
+        if (BaseVisible(k) && _mView.Info(TargetKey(k)) is { } bi) items.Add(new Placed { Key = TargetKey(k), Pos = bi.Pivot });
         foreach (var l in _mLayers.Where(l => l.Target == k && l.Visible))
         {
             var p = new Placed { Key = LayerKey(l), Basis = l.Matrix() };
@@ -73,6 +93,55 @@ public partial class StudioWindow
         // no selection tint: it would hide the model's texture (the panel shows which one is picked)
         _mView.SetItems(items, null);
         if (frameOn is not null) _mView.FrameBounds(frameOn.Min, frameOn.Max);
+        ShowTargetBones();
+    }
+
+    int _boneTicket;
+
+    /// <summary>The skeleton Model Studio shows: the one generated for (or its own of) the picked body model, else the target's.</summary>
+    void ShowTargetBones()
+    {
+        if (_target is not { } k || _mBones is null) return;
+        float size = _mView.Info(TargetKey(k)) is { } info ? BoneSize(info) : 100;
+        int ticket = ++_boneTicket;
+        if (_selLayer is { } l && l.Target == k && l.Visible && HiroBody.IsBody(k) && l.Rig != "hiro") { _ = ShowBodyBones(l, ticket, size); return; }
+        _mBones.Set(_targetBones.GetValueOrDefault(k, []), size);
+    }
+
+    async Task ShowBodyBones(Layer l, int ticket, float size)
+    {
+        try
+        {
+            if (await HimNow() is not { } him) return;
+            var rig = await Task.Run(() => SkelOf(l, him));
+            if (ticket != _boneTicket || _target is not { } k) return;
+            _mBones!.Set(rig.Joints is { } j ? BonesAt(him, j) : _targetBones.GetValueOrDefault(k, []), size);
+        }
+        catch (Exception e) { App.Log("body bones", e); }
+    }
+
+    /// <summary>His skeleton with its joints where they are in the model (his own place, moved as its nearest one, for a bone it has none of).</summary>
+    static MiniNinjas.Mods.CharBone[] BonesAt(AutoRig.Him him, Vector3[] joints)
+    {
+        int nb = him.Bones.Length, pelvis = AutoRig.Bone(him.Bones, "PELVIS");
+        var shift = pelvis >= 0 && pelvis < joints.Length && !float.IsNaN(joints[pelvis].X) ? joints[pelvis] - him.J[pelvis] : Vector3.Zero;
+        var at = new Vector3?[nb];
+        Vector3 Get(int b, int guard)
+        {
+            if (at[b] is { } v) return v;
+            int p = him.Bones[b].Parent;
+            v = b < joints.Length && !float.IsNaN(joints[b].X) ? joints[b]
+              : p >= 0 && p < nb && guard < 64 ? Get(p, guard + 1) + (him.J[b] - him.J[p]) : him.J[b] + shift;
+            at[b] = v;
+            return v;
+        }
+        var outp = new MiniNinjas.Mods.CharBone[nb];
+        for (int b = 0; b < nb; b++)
+        {
+            var w = him.Bones[b].World; w.Translation = Get(b, 0);
+            outp[b] = him.Bones[b] with { World = w };
+        }
+        return outp;
     }
 
     /// <summary>The layer's mesh in the view: UVs flipped for display only, its texture if it has one.</summary>
@@ -102,7 +171,7 @@ public partial class StudioWindow
             var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
                 Title = $"Model for {t.Short}", AllowMultiple = false,
-                FileTypeFilter = [new FilePickerFileType("Wavefront OBJ") { Patterns = ["*.obj"] }],
+                FileTypeFilter = [new FilePickerFileType("3D model") { Patterns = ["*.fbx", "*.obj"] }, new FilePickerFileType("FBX") { Patterns = ["*.fbx"] }, new FilePickerFileType("Wavefront OBJ") { Patterns = ["*.obj"] }],
             });
             if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path) return;
             await ImportModelFile(t, path);
@@ -112,44 +181,90 @@ public partial class StudioWindow
 
     internal async Task<bool> ImportModelFile(PyTarget t, string path)
     {
-        var text = await File.ReadAllTextAsync(path);
-        var (pos, idx, uv) = await Task.Run(() => ParseObj(text));
-        if (pos.Length < 9 || idx.Length < 3) { Toast("no mesh found in " + Path.GetFileName(path)); return false; }
-        var l = new Layer { Id = "L" + (++_layerSeq), Name = Path.GetFileNameWithoutExtension(path), Target = t.Key, Pos = pos, Idx = idx, Uv = uv };
-        // a long-blade target: turn the model onto the blade axis (a foreign model rarely matches it)
-        if (BladeTargets.Contains(t.Key) && TargetFrame(t) is { } f) l.Pos = OrientToBlade(pos, f);
-        Identity(l);
+        Layer l;
+        string said;
+        bool body = HiroBody.IsBody(t.Key);
+        if (path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
+        {
+            Toast("Reading " + Path.GetFileName(path) + "…");
+            var hiro = body ? await HiroModel() : null;
+            var m = await Task.Run(() => FbxRead.Read(path));
+            if (m.Pos.Length < 9 || m.Idx.Length < 3) { Toast("no mesh found in " + Path.GetFileName(path)); return false; }
+            var (uv, pic) = await Task.Run(() => HiroBody.OnePicture(m, DecodeRgba));
+            // in the game's space: on his skeleton by its bones when it has them, else as the file has it (z turned over)
+            var placed = await Task.Run(() => HiroBody.FromFbx(m, hiro?.Bones ?? []));
+            l = new Layer { Id = "L" + (++_layerSeq), Name = Path.GetFileNameWithoutExtension(path), Target = t.Key, Pos = placed.Pos, Idx = m.Idx, Uv = uv,
+                            TexPng = pic is null ? null : MiniNinjas.Mods.Png.Encode(pic), Bones = placed.Bones, Weights = placed.Weights, Joints = placed.Joints };
+            // its own skeleton when it has one he can use, else one generated for it
+            if (body) l.Rig = l.CanOwn ? "own" : "auto";
+            if (BladeTargets.Contains(t.Key) && TargetFrame(t) is { } fb) l.Pos = OrientToBlade(l.Pos, fb);
+            // no skeleton to put it on him: his height, standing where he stands (files come in metres, centimetres, anything)
+            if (body && l.Rig == "auto") FitLayer(l, t); else Identity(l);
+            said = !body ? " at its own size"
+                 : placed.Bones is not null ? $" with its own skeleton ({placed.Matched} of its bones are his), fitted onto his bone by bone"
+                                              + (placed.NotHis.Length > 0 ? $"; {placed.NotHis.Length} bone(s) he doesn't have follow their parent" : "")
+                 : (placed.Matched > 0 ? $" — only {placed.Matched} of its bones could be matched to his, so " : " — it has no skeleton, so ") + "one was generated for it (Skeleton). Stand it up facing front in a T or an A pose";
+            if (m.Materials.Count > 1 && pic is not null) said += $" · its {m.Materials.Count} materials share one picture";
+        }
+        else
+        {
+            // with its materials' pictures (the .mtl it names), all put on it as one picture
+            Toast("Reading " + Path.GetFileName(path) + "…");
+            List<string> missing = [];
+            var m = await Task.Run(() => ObjRead.Read(path, out missing));
+            if (m.Pos.Length < 9 || m.Idx.Length < 3) { Toast("no mesh found in " + Path.GetFileName(path)); return false; }
+            var (uv, pic) = await Task.Run(() => HiroBody.OnePicture(m, DecodeRgba));
+            var pos = m.Pos;
+            // a body: into the game's space as an FBX comes (z turned over: the game is left-handed, an .obj isn't), and a
+            // skeleton generated for it
+            if (body) for (int i = 2; i < pos.Length; i += 3) pos[i] = -pos[i];
+            l = new Layer { Id = "L" + (++_layerSeq), Name = Path.GetFileNameWithoutExtension(path), Target = t.Key, Pos = pos, Idx = m.Idx, Uv = uv, Rig = body ? "auto" : "hiro",
+                            TexPng = pic is null ? null : MiniNinjas.Mods.Png.Encode(pic) };
+            // a long-blade target: turn the model onto the blade axis (a foreign model rarely matches it)
+            if (BladeTargets.Contains(t.Key) && TargetFrame(t) is { } f) l.Pos = OrientToBlade(pos, f);
+            // a body: his height, standing where he stands (files come in metres, centimetres, anything)
+            if (body) FitLayer(l, t); else Identity(l);
+            said = BladeTargets.Contains(t.Key) ? " (turned onto the blade axis)" : body ? ", sized to his height — a skeleton was generated for it (Skeleton). Stand it up facing front in a T or an A pose" : " at its own size";
+            int found = m.Materials.Count(x => x.Picture is not null);
+            if (found > 1) said += $" · its {found} pictures put on it";
+            if (missing.Count > 0) said += $" · {missing.Count} picture(s) its .mtl names weren't found ({string.Join(", ", missing.Take(3))})";
+        }
         // a texture beside it with the same name comes along (model.obj + model.png)
         foreach (var ext in new[] { ".png", ".jpg", ".jpeg" })
         {
             var guess = Path.ChangeExtension(path, ext);
-            if (l.Uv is not null && File.Exists(guess)) { l.TexPng = ToPng(await File.ReadAllBytesAsync(guess)); break; }
+            if (l.Uv is not null && l.TexPng is null && File.Exists(guess)) { l.TexPng = ToPng(await File.ReadAllBytesAsync(guess)); break; }
         }
         _mLayers.Add(l);
+        if (body) _baseShown.Remove(t.Key);   // his own body steps aside for the new one (the eye brings him back)
         _selLayer = l;
         _levelDirty = true;
         UploadLayer(l);
         ShowTargetScene();
         RefreshTargetPanel();
-        Toast($"{l.Name} imported onto {t.Short}" + (BladeTargets.Contains(t.Key) ? " (turned onto the blade axis)" : " at its own size") +
-              (l.Uv is null ? " — no UVs, so it can't take a texture" : ""));
+        Toast($"{l.Name} imported onto {t.Short}" + said + (l.Uv is null ? " — no UVs, so it can't take a texture" : ""));
         return true;
     }
 
-    /// <summary>OBJ: unified v/vt indexing (a position used with two UVs becomes two vertices), faces fanned.</summary>
-    static (float[] Pos, int[] Idx, float[]? Uv) ParseObj(string text)
+    /// <summary>Any picture (PNG, JPG, BMP...) as RGBA, or null.</summary>
+    static MiniNinjas.Mods.Rgba? DecodeRgba(byte[] bytes)
     {
-        var (verts, tris) = MiniNinjas.Mods.Prm.LoadObj(text);
-        bool hasUv = text.Contains("\nvt ") || text.StartsWith("vt ");
-        var pos = new float[verts.Count * 3];
-        var uv = hasUv ? new float[verts.Count * 2] : null;
-        for (int i = 0; i < verts.Count; i++)
-        {
-            var v = verts[i];
-            pos[i * 3] = (float)v.P.X; pos[i * 3 + 1] = (float)v.P.Y; pos[i * 3 + 2] = (float)v.P.Z;
-            if (uv is not null) { uv[i * 2] = (float)v.T.U; uv[i * 2 + 1] = (float)v.T.V; }
-        }
-        return (pos, [.. tris], uv);
+        if (DecodePng(bytes) is not { } d) return null;
+        var r = new MiniNinjas.Mods.Rgba(d.W, d.H);
+        Array.Copy(d.Rgba, r.Pixels, r.Pixels.Length);
+        return r;
+    }
+
+    ModelData? _hiroModel;
+    /// <summary>Hiro's body as the game has it (his skeleton, and the weights a model without its own copies), read once.</summary>
+    async Task<ModelData?> HiroModel()
+    {
+        if (_hiroModel is { Bones.Length: > 0 }) return _hiroModel;
+        if (PyStudio.Targets.FirstOrDefault(x => x.Key == "hirobody") is not { } t) return null;
+        var levels = ModelLevels(); var assets = AssetsHere;
+        try { _hiroModel = await Task.Run(() => GameModels.Target(assets, levels, t)); }
+        catch (Exception e) { App.Log("HiroModel", e); }
+        return _hiroModel;
     }
 
     static Vector3 Centroid(float[] p)
@@ -266,21 +381,23 @@ public partial class StudioWindow
     void LayersSection(PyTarget t)
     {
         _mDetails.Children.Add(Lab("Layers", 18));
-        _mDetails.Children.Add(LayerRow(t.Short, "base · the game's mesh", _baseVisible, _selLayer is null,
+        _mDetails.Children.Add(LayerRow(t.Short, "base · the game's mesh", BaseVisible(t.Key), _selLayer is null,
             onPick: () => { _selLayer = null; ShowTargetScene(); RefreshTargetPanel(); },
-            onEye: () => { _baseVisible = !_baseVisible; ShowTargetScene(); RefreshTargetPanel(); }, onDelete: null));
+            onEye: () => { _baseShown[t.Key] = !BaseVisible(t.Key); ShowTargetScene(); RefreshTargetPanel(); }, onDelete: null));
         foreach (var l in _mLayers.Where(l => l.Target == t.Key))
         {
             var lay = l;
-            _mDetails.Children.Add(LayerRow(l.Name, $"{l.Pos.Length / 3:N0} v · {l.Idx.Length / 3:N0} tris" + (l.Uv is null ? "" : " · UVs"), l.Visible, l == _selLayer,
+            _mDetails.Children.Add(LayerRow(l.Name, $"{l.Pos.Length / 3:N0} v · {l.Idx.Length / 3:N0} tris" + (l.Uv is null ? "" : " · UVs") + (l.Bones is null ? "" : " · his bones"), l.Visible, l == _selLayer,
                 onPick: () => { _selLayer = lay; ShowTargetScene(); RefreshTargetPanel(); },
                 onEye: () => { lay.Visible = !lay.Visible; ShowTargetScene(); RefreshTargetPanel(); },
                 onDelete: () => { _mLayers.Remove(lay); _levelDirty = true; if (_selLayer == lay) _selLayer = null; ShowTargetScene(); RefreshTargetPanel(); Toast(lay.Name + " removed"); }));
         }
-        var imp = Sbtn("Import model (.obj)…");
+        var imp = Sbtn("Import model (.fbx, .obj)…");
         imp.Click += async (_, _) => await ImportModel(t);
         _mDetails.Children.Add(WithTop(imp, 4));
-        if (!ModExport.MeshTargets.Contains(t.Key))
+        if (HiroBody.IsBody(t.Key))
+            _mDetails.Children.Add(WithTop(Hint("A model on Hiro becomes HIS BODY in the game, in every level and every animation. Best: on Hiro (body), Export as FBX (above), change it in Blender keeping the armature and its bone names, save it as FBX and import it here — it keeps its own weights. A model with a skeleton of its own (Mixamo, VRoid, Blender, Unreal...) is fitted onto his bone by bone; one without gets a skeleton generated for it, like Mixamo, when it stands up facing front in a T or an A pose. Pick under Skeleton. Mod Builder ships it (launcher 2.8 or newer)."), 6));
+        else if (!ModExport.MeshTargets.Contains(t.Key))
             _mDetails.Children.Add(WithTop(Hint("A model on this target is for looking only — the launcher can swap the mesh of the sword, backpack, Futo's hammer, Suzume's flute, Kunoichi's spear and Shun's bow."), 6));
         if (_selLayer is { } sl && sl.Target == t.Key) LayerEditor(sl, t);
     }
@@ -368,6 +485,7 @@ public partial class StudioWindow
             row.Children.Add(orient);
         }
         _mDetails.Children.Add(row);
+        if (HiroBody.IsBody(t.Key)) BodyOptions(l);
 
         // its own texture
         _mDetails.Children.Add(Lab("Model texture", 10));
@@ -416,7 +534,182 @@ public partial class StudioWindow
             _mDetails.Children.Add(WithTop(Hint($"In game this texture goes into the {GroupName(t.Short, slot)} slot."), 6));
     }
 
+    /// <summary>As his body: the skeleton it moves with, and what of his stays.</summary>
+    void BodyOptions(Layer l)
+    {
+        _mDetails.Children.Add(Lab("Skeleton", 10));
+        var kinds = new (string Key, string Label, bool Can)[]
+        {
+            ("hiro", "Hiro's skeleton", true),
+            ("own", l.CanOwn ? "The model's own skeleton" : "The model's own skeleton (it has none)", l.CanOwn),
+            ("auto", "Generate one (auto-rig)", true),
+        };
+        var rig = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 0, 2) };
+        rig.Classes.Add("inp");
+        rig.ItemsSource = kinds.Select(k => new ComboBoxItem { Content = k.Label, Tag = k.Key, IsEnabled = k.Can }).ToList();
+        rig.SelectedIndex = Math.Max(0, Array.FindIndex(kinds, k => k.Key == l.Rig));
+        rig.SelectionChanged += (_, _) =>
+        {
+            if (rig.SelectedItem is not ComboBoxItem { Tag: string key } || key == l.Rig) return;
+            l.Rig = key; l.Stamp++; _levelDirty = true;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() => { ShowTargetScene(); RefreshTargetPanel(); });
+        };
+        ToolTip.SetTip(rig, "What moves the model when he moves");
+        _mDetails.Children.Add(rig);
+        _mDetails.Children.Add(WithTop(Hint(l.Rig switch
+        {
+            "own" => "Its own bones are matched to his by name (his own, Mixamo's, Blender's, Unreal's, 3ds Max's), then the model is bent and sized onto his skeleton bone by bone and moves with its own weights. Turn on the skeleton in the view to see its bones.",
+            "auto" => "Like Mixamo: stand it up facing front in a T or an A pose. Its legs, arms, neck and head are found, his bones are put in it, it is weighted, then it is bent and sized onto his skeleton. Turn on the skeleton in the view to see where its bones went.",
+            _ => "It stays where you put it and follows the bones of his body's nearest parts, so place it where his body is (the base layer shows him).",
+        } + " See it on him, moving, in the Animation tab."), 4));
+        var note = Hint("Fitting it onto him…");
+        note.Foreground = Brush.Parse("#C9B48F");
+        _mDetails.Children.Add(WithTop(note, 4));
+        _ = FillFitNote(l, note);
+
+        _mDetails.Children.Add(Lab("As Hiro's body", 10));
+        var pack = new CheckBox { Content = "Keep his backpack", IsChecked = l.KeepPack, FontSize = 12 };
+        pack.IsCheckedChanged += (_, _) => { l.KeepPack = pack.IsChecked == true; l.Stamp++; _levelDirty = true; };
+        ToolTip.SetTip(pack, "His backpack (the scroll on his back) stays on him over your model");
+        var tie = new CheckBox { Content = "Keep the ribbon on his head", IsChecked = l.Ribbon, FontSize = 12 };
+        tie.IsCheckedChanged += (_, _) => { l.Ribbon = tie.IsChecked == true; l.Stamp++; _levelDirty = true; };
+        ToolTip.SetTip(tie, "The cloth tails of his headband, which the game blows about. Off: your model is all there is (his FBX already has the knot).");
+        _mDetails.Children.Add(pack);
+        _mDetails.Children.Add(tie);
+    }
+
+    /// <summary>What fitting it onto him found (a part it couldn't find, triangles turned round), in the panel.</summary>
+    async Task FillFitNote(Layer l, TextBlock note)
+    {
+        try
+        {
+            if (await HimNow() is not { } him) { note.Text = "His skeleton couldn't be read from the game — set the game folder in Settings."; return; }
+            var fit = await Task.Run(() => FitBody(l, him));
+            note.Text = fit.Note.Length > 0 ? "• " + fit.Note.Replace("; ", "\n• ") : "Fitted onto him.";
+        }
+        catch (Exception e) { note.Text = "It couldn't be fitted onto him: " + e.Message; App.Log("fit body", e); }
+    }
+
     // ── for Mod Builder ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>The model that ships as Hiro's body: the selected one on a body target, else the newest visible one; null for none.</summary>
+    Layer? BodyLayer()
+    {
+        var ls = _mLayers.Where(l => HiroBody.IsBody(l.Target)).ToList();
+        if (ls.Count == 0) return null;
+        return _selLayer is { } s && ls.Contains(s) ? s : ls.LastOrDefault(l => l.Visible) ?? ls[^1];
+    }
+
+    /// <summary>A value with what it was made from.</summary>
+    sealed record Cached<T>(string Key, T Value);
+    /// <summary>A body layer where it is put, and its skeleton's joints in it (his bones' order; NaN: none) if it isn't his.</summary>
+    sealed record BodyRig(float[] Placed, Vector3[]? Joints, AutoRig.Marks? Marks);
+    /// <summary>A body layer on him, as the game gets it: on his skeleton, four of his bones a point, its faces out.</summary>
+    sealed record BodyFit(float[] Pos, int[] Idx, int[] Bones, float[] W, string Note);
+
+    AutoRig.Him? _him;
+    /// <summary>Hiro as the rigging needs him (his skeleton, landmarks and weighted points), made once.</summary>
+    async Task<AutoRig.Him?> HimNow()
+    {
+        if (_him is not null) return _him;
+        if (await HiroModel() is not { Bones.Length: > 0 } hiro) return null;
+        var him = await Task.Run(() => new AutoRig.Him(hiro));
+        return _him ??= him;
+    }
+
+    static string FitKey(Layer l) =>
+        $"{l.Rig}.{l.Matrix().GetHashCode()}.{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(l.Pos)}.{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(l.Idx)}";
+
+    /// <summary>Its skeleton where it is put: its own, or the one generated for it (made again only when it moved or changed).</summary>
+    static BodyRig SkelOf(Layer l, AutoRig.Him him)
+    {
+        string key = FitKey(l);
+        if (l.Skel is { } c && c.Key == key) return c.Value;
+        var m = l.Matrix();
+        var pos = new float[l.Pos.Length];
+        for (int i = 0; i + 2 < l.Pos.Length; i += 3)
+        {
+            var v = Vector3.Transform(new Vector3(l.Pos[i], l.Pos[i + 1], l.Pos[i + 2]), m);
+            (pos[i], pos[i + 1], pos[i + 2]) = (v.X, v.Y, v.Z);
+        }
+        Vector3[]? joints = null; AutoRig.Marks? marks = null;
+        if (l.Rig == "auto")
+        {
+            marks = AutoRig.Detect(pos, l.Idx, him.Left, him.Front, him.Marks);
+            joints = AutoRig.Joints(marks, him);
+        }
+        else if (l.Rig == "own" && l.Joints is { } lj && lj.Length == him.Bones.Length * 3)
+        {
+            joints = new Vector3[him.Bones.Length];
+            for (int b = 0; b < joints.Length; b++)
+                joints[b] = float.IsNaN(lj[b * 3]) ? new Vector3(float.NaN) : Vector3.Transform(new Vector3(lj[b * 3], lj[b * 3 + 1], lj[b * 3 + 2]), m);
+        }
+        var r = new BodyRig(pos, joints, marks);
+        l.Skel = new(key, r);
+        return r;
+    }
+
+    /// <summary>A body layer on him the way its Skeleton says (made again only when it moved or changed).</summary>
+    static BodyFit FitBody(Layer l, AutoRig.Him him)
+    {
+        var rig = SkelOf(l, him);
+        string key = FitKey(l);
+        if (l.Fitted is { } c && c.Key == key) return c.Value;
+        var pos = rig.Placed;
+        int n = pos.Length / 3;
+        var notes = new List<string>();
+        int[] bones; float[] w;
+        bool own = l.Bones is { } ob && ob.Length == n * 4 && l.Weights is { } ow && ow.Length == n * 4;
+        if (l.Rig == "auto" && rig.Joints is { } aj && rig.Marks is { } marks)
+        {
+            (bones, w) = AutoRig.Weights(pos, l.Idx, aj, marks, him.Bones);
+            pos = AutoRig.Retarget(pos, bones, w, aj, him);
+            if (marks.Notes.Length > 0) notes.Add(marks.Notes);
+        }
+        else if (l.Rig == "own" && own)
+        {
+            bones = (int[])l.Bones!.Clone(); w = (float[])l.Weights!.Clone();
+            // its points without a weight: as its own weighted points nearby (his body's when it has none)
+            var mine = (P: new List<Vector3>(), B: new List<int>(), W: new List<float>());
+            for (int i = 0; i < n; i++)
+                if (w[i * 4] > 0)
+                {
+                    mine.P.Add(new(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]));
+                    for (int k = 0; k < 4; k++) { mine.B.Add(bones[i * 4 + k]); mine.W.Add(w[i * 4 + k]); }
+                }
+            HiroBody.CopyWeights(pos, bones, w, mine.P.Count > 0 ? ([.. mine.P], [.. mine.B], [.. mine.W]) : him.Source, onlyEmpty: true);
+            if (rig.Joints is { } oj) pos = AutoRig.Retarget(pos, bones, w, oj, him);
+            else notes.Add("import it again to fit it onto his skeleton bone by bone");
+        }
+        else
+        {
+            bones = new int[n * 4]; w = new float[n * 4];
+            HiroBody.CopyWeights(pos, bones, w, him.Source, onlyEmpty: false);
+        }
+        var idx = AutoRig.FaceOut(pos, l.Idx, him, out int flipped);
+        if (flipped > 0) notes.Add($"{flipped:N0} of its {l.Idx.Length / 3:N0} triangles faced into the body (that made it see-through) and were turned round");
+        var fit = new BodyFit(pos, idx, bones, w, string.Join("; ", notes));
+        l.Fitted = new(key, fit);
+        return fit;
+    }
+
+    /// <summary>Hiro's body for the mod (Mod Builder), or null when no model is on him.</summary>
+    async Task<(BodyExport? Body, string Note)> CollectBodyExport()
+    {
+        if (BodyLayer() is not { } l) return (null, "");
+        if (await HiroModel() is not { Bones.Length: > 0 } hiro || await HimNow() is not { } him) throw new InvalidOperationException("Hiro's skeleton couldn't be read from the game — set the game folder in Settings");
+        // his own picture (the ribbon's): the one reskinned on his slot if there is one, else the game's
+        var hisPng = _slotCustom.GetValueOrDefault("Hiro") ?? hiro.Parts.FirstOrDefault(p => p.Texture == "Hiro" && p.Png is not null)?.Png;
+        var his = hisPng is null ? null : DecodeRgba(hisPng);
+        var pic = l.Uv is null || l.TexPng is null ? null : DecodeRgba(l.TexPng);
+        var (uv, keep, tie, name) = (l.Uv, l.KeepPack, l.Ribbon, l.Name);
+        return await Task.Run(() =>
+        {
+            var fit = FitBody(l, him);
+            var skin = HiroBody.Skin(fit.Pos, fit.Idx, uv, pic, fit.Bones, fit.W, hiro.Bones, his ?? new MiniNinjas.Mods.Rgba(4, 4), keep, tie, out var note);
+            return ((BodyExport?)new BodyExport(HiroBody.Who, name, skin.Bytes()), note);
+        });
+    }
 
     /// <summary>One model per mesh target (the selected one if it is there, else the newest), placed and written as OBJ.</summary>
     List<MeshExport> CollectMeshExports()

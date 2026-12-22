@@ -19,11 +19,11 @@ namespace MiniNinjas.Launcher;
 /// and no key can be silently dropped by a C# model that forgot about it.
 /// </para>
 /// </summary>
-public sealed class Api
+public sealed partial class Api
 {
     // Continues the Python launcher's series (it shipped 2.1), rather than restarting at 3.0:
     // the updater compares versions numerically, and users see one continuous history.
-    public const string CurrentVersion = "2.6";
+    public const string CurrentVersion = "2.8";
 
     /// <summary>
     /// The window this backend is behind — the Edge interface or the native one.
@@ -38,6 +38,10 @@ public sealed class Api
     public static string AppDir { get; } =
         Path.GetDirectoryName(Environment.ProcessPath ?? Assembly.GetExecutingAssembly().Location)!;
     static string ModsDir     => Path.Combine(AppDir, "mods");
+    /// <summary>A mod's id: its path inside mods/ ("Bow.zip", or "Weapons Pack/mods/Bow.zip" in a pack; <see cref="ModPacks"/>).</summary>
+    public static string ModId(string path) => ModPacks.IdOf(ModsDir, path);
+    /// <summary>The file (or pack folder) a mod id names, or null when it would lead out of mods/.</summary>
+    public static string? ModPath(string? id) => ModPacks.PathOf(ModsDir, id);
     static string ShadersDir  => Path.Combine(AppDir, "shaders");
     static string ChangelogDir=> Path.Combine(AppDir, "changelog");
     static string ConfigPath  => Path.Combine(AppDir, "config.json");
@@ -103,6 +107,7 @@ public sealed class Api
     {
         config  = WithAppearance(LoadConfig()),
         mods    = DiscoverMods(),
+        packs   = DiscoverPacks(),
         bg_uris = BackgroundUris(),
         logo    = LogoUri(),
         has_hbm = Directory.Exists(Path.Combine(AppDir, "..", "..", "..", "scripts", "python", "HBM_GMSTool")),
@@ -166,10 +171,56 @@ public sealed class Api
         {
             old.Changed -= OnAccountsChanged;
             (old as IDisposable)?.Dispose();
+            GamePass.Forget();      // (the game's online servers belong to that environment's login)
         }
         _env = null;
         _accounts = null;
     }
+
+    // ── how the game is played (the arrow beside Launch, the author 2026-12-21) ──────────────────────
+    /// <summary>"modded", "vanilla" (no mods, skins or snowballs) or "vanillapp" (Vanilla++: Snowballs + <see cref="VanillaPlusCommands"/>
+    /// + what the Inventory wears, the author 2026-12-21).</summary>
+    string _mode = "modded";
+
+    /// <summary>The Inventory may change the running game: it was started Modded or Vanilla++ (they wear it).</summary>
+    public bool LiveAllowed => _mode != "vanilla";
+
+    /// <summary>Vanilla++: the console settings it plays with (the author: cherry bomb 50, time bomb 80, bodyshot 35, darts 15).</summary>
+    public const string VanillaPlusCommands = "cherrybombdamage 50;timebombdamage 80;bodyshot 35;dartdamage 15";
+
+    /// <summary>
+    /// The launcher's built-in "Snowballs" mod (snow piles and snowballs, all in the in-game console): on unless Mods
+    /// turned it off (<c>snowballs_mod</c>).
+    /// </summary>
+    /// <summary>Where the game's <c>screenshot</c> command puts its pictures: beside the launcher (the author 2026-12-21).</summary>
+    public static string ScreenshotsDir => Path.Combine(AppDir, "screenshots");
+    public static bool SnowballsMod() => LoadConfig()["snowballs_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;
+    /// <summary>The built-in Vanilla Enhanced mod (<c>enhanced_mod</c>, on unless switched off): the potions' own looks (Potions).</summary>
+    public static bool EnhancedMod() => LoadConfig()["enhanced_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;
+    /// <summary>
+    /// Items still being tested (the author 2026-12-23: "for mod launcher i also dont want too include flask of ki. flask of iron skin. shadow
+    /// step and flask of strenght"): the Flask of Strength, Flask of Ki, Flask of Iron Skin and Shadow Step are left out of a release
+    /// build (<c>-p:ShipBuild=true</c>) -- no row in Mods, never on in a game. The Flask of Speed stays.
+    /// </summary>
+#if SHIP_BUILD
+    public static readonly bool TestItems = false;
+#else
+    public static readonly bool TestItems = true;
+#endif
+    /// <summary>The built-in Flask of Strength mod (<c>flask_strength_mod</c>, on unless switched off): a potion of more damage (overlay FlaskItems).</summary>
+    public static bool FlaskStrengthMod() => TestItems && (LoadConfig()["flask_strength_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b);
+    /// <summary>The built-in Flask of Speed mod (<c>flask_speed_mod</c>, on unless switched off): a potion to run, attack and aim faster.</summary>
+    public static bool FlaskSpeedMod() => LoadConfig()["flask_speed_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;
+    /// <summary>The built-in Flask of Ki mod (<c>flask_ki_mod</c>, on unless switched off): a potion that fills the Ki meter.</summary>
+    public static bool FlaskKiMod() => TestItems && (LoadConfig()["flask_ki_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b);
+    /// <summary>The built-in Flask of Iron Skin mod (<c>flask_iron_mod</c>, on unless switched off): a potion of less damage taken.</summary>
+    public static bool FlaskIronMod() => TestItems && (LoadConfig()["flask_iron_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b);
+    /// <summary>The built-in Shadow Step mod (<c>shadow_step_mod</c>, on unless switched off): an item that blinks you a few meters ahead.</summary>
+    public static bool ShadowStepMod() => TestItems && (LoadConfig()["shadow_step_mod"] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b);
+    /// <summary>Is Vanilla Enhanced in this launch: always in Vanilla++, as its tick says in Modded, never in Vanilla.</summary>
+    bool EnhancedOn => _mode == "vanillapp" || (_mode == "modded" && EnhancedMod());
+    /// <summary>Is the built-in Flask of Speed in this launch (as the Snowballs mod): its potion, and its own model in the hand.</summary>
+    bool FlaskSpeedOn => _mode == "vanillapp" || (_mode == "modded" && FlaskSpeedMod());
 
     /// <summary>The mods that are switched on, in order.</summary>
     public static List<string> EnabledModNames() =>
@@ -293,13 +344,12 @@ public sealed class Api
     /// appeared in the list at all - which is the real reason they stopped working in this build,
     /// before anything about injecting them came into it. A .tpf carries no manifest, so it simply
     /// shows up under its own file name.
+    /// <para>
+    /// ⚠ AND THE MODS IN THE PACKS (<see cref="ModPacks"/>): every folder in mods/ is a pack, and its mods come after the
+    /// loose ones, each pack's together. A pack ZIP is not a mod: it waits to be unpacked (<see cref="unpack_packs"/>).
+    /// </para>
     /// </remarks>
-    static string[] ModFiles() =>
-        !Directory.Exists(ModsDir)
-            ? []
-            : [.. Directory.GetFiles(ModsDir, "*.zip")
-                  .Concat(Directory.GetFiles(ModsDir, "*.tpf"))
-                  .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)];
+    internal static string[] ModFiles() => ModPacks.AllMods(ModsDir);
 
     /// <summary>
     /// Is this a Texmod texture mod — a bare .tpf, or a .zip that wraps one?
@@ -347,13 +397,15 @@ public sealed class Api
         // read once for the whole listing, not per mod
         _gbLinks = LoadGbLinks();
         var codeAllowed = CodeMods.Allowed(AppDir);
+        var updates = ReadUpdates();       // the last update check (ApiUpdates)
         foreach (var p in ModFiles())
         {
-            string fn = Path.GetFileName(p), name = Path.GetFileNameWithoutExtension(p);
+            // (the id: a mod in a pack is "Pack/…/Bow.zip", so two packs can both have a Bow.zip)
+            string fn = ModId(p), name = Path.GetFileNameWithoutExtension(p);
             string desc = "", author = "", version = "", studio = "", madeWith = "", minL = "";
             bool hasConsole = false, hasCode = false;
             string codeNeeds = "";
-            int levels = 0;
+            int levels = 0, sounds = 0;
             string[] outdated = [];
             // ⚠ A .tpf IS NOT A ZIP. It is XOR-obfuscated, so reading it as a mod package fails and
             // would leave every field blank. They carry no manifest at all, so they are described
@@ -401,6 +453,7 @@ public sealed class Api
                         hasCode = CodeMods.HasCode(man);
                         codeNeeds = man.code?.needs ?? "";
                         levels   = man.changes?.levels?.Count ?? 0;
+                        sounds   = man.changes?.sounds?.Count ?? 0;
                         // a level baked on an older template/builder than this launcher's: rebake it in Mod Studio
                         outdated = [.. (man.changes?.levels ?? []).Select(MiniNinjas.Studio.IO.LevelMod.Outdated).OfType<string>()];
                     }
@@ -415,7 +468,9 @@ public sealed class Api
             list.Add(new
             {
                 path = p, filename = fn, id = fn, name, desc, author, version,
-                category = "", levels, levels_outdated = outdated, has_console = hasConsole, console_enabled = false,
+                // the pack it is in (its folder in mods/), or "" for a mod of its own: the Mods tab draws it under the pack
+                pack = ModPacks.PackOf(fn),
+                category = "", levels, sounds, levels_outdated = outdated, has_console = hasConsole, console_enabled = false,
                 // a mod that runs a program or DLL of its own (CodeMods): the row says so, and turning it on asks
                 has_code = hasCode, code_allowed = hasCode && codeAllowed.Contains(fn), code_needs = codeNeeds,
                 has_bake = false, studio_version = studio, made_with_launcher = madeWith,
@@ -428,6 +483,11 @@ public sealed class Api
                 has_thumb = HasThumb(p),
                 gb_profile_url = gbUrl, gb_author_url = gbLink?.submitter_url ?? "",
                 views = 0, likes = 0, submitter_subscribers = 0,
+                // a newer file on GameBanana ("v1.1, Dec 22, 3 MB"), and a guess by name to ask about (ApiUpdates)
+                update = UpdateText(UpdateOf(updates, fn).Update),
+                gb_guess_id = UpdateOf(updates, fn).Suggest?["gb_id"]?.ToString() ?? "",
+                gb_guess_name = UpdateOf(updates, fn).Suggest?["name"]?.ToString() ?? "",
+                gb_guess_author = UpdateOf(updates, fn).Suggest?["author"]?.ToString() ?? "",
             });
         }
         return list;
@@ -483,12 +543,200 @@ public sealed class Api
 
     public object list_mods() => DiscoverMods();
 
+    /// <summary>The packs (<see cref="ModPacks"/>): one row each in the Mods tab, their mods under them.</summary>
+    static List<object> DiscoverPacks()
+    {
+        var list = new List<object>();
+        if (_gbLinks.Count == 0) _gbLinks = LoadGbLinks();
+        var updates = ReadUpdates();
+        foreach (var dir in ModPacks.Folders(ModsDir))
+        {
+            var mods = ModPacks.ModsIn(dir);
+            if (mods.Count == 0) continue;          // a folder with no mods in it is no pack
+            var info = ModPacks.Read(dir);
+            var link = _gbLinks.GetValueOrDefault(info.Folder + "/");
+            list.Add(new
+            {
+                folder = info.Folder,
+                name = info.Name,
+                author = info.Author.Length > 0 ? info.Author : link?.author ?? "",
+                desc = info.Description,
+                version = info.Version,
+                count = mods.Count,
+                gb_profile_url = info.ProfileUrl.Length > 0 ? info.ProfileUrl : link?.profile_url ?? "",
+                gb_author_url = info.AuthorUrl.Length > 0 ? info.AuthorUrl : link?.submitter_url ?? "",
+                has_thumb = info.Picture is not null,
+                update = UpdateText(UpdateOf(updates, info.Folder + "/").Update),
+                gb_guess_id = UpdateOf(updates, info.Folder + "/").Suggest?["gb_id"]?.ToString() ?? "",
+                gb_guess_name = UpdateOf(updates, info.Folder + "/").Suggest?["name"]?.ToString() ?? "",
+                gb_guess_author = UpdateOf(updates, info.Folder + "/").Suggest?["author"]?.ToString() ?? "",
+            });
+        }
+        return list;
+    }
+
+    /// <summary>A pack's picture, as a data URI.</summary>
+    public object get_pack_thumb(string? folder)
+    {
+        try
+        {
+            if (ModPath(folder) is not { } dir || !Directory.Exists(dir) || ModPacks.Read(dir).Picture is not { } pic)
+                return new { ok = false };
+            return new { ok = true, data_uri = ThumbDataUri(pic, File.ReadAllBytes(pic)) };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
+    }
+
+    public object open_pack_folder(string? folder) =>
+        ModPath(folder) is { } dir && Directory.Exists(dir) ? OpenFolder(dir) : new { ok = false, error = "that pack is not there any more" };
+
+    // ── pack zips: unpacked into a folder of their own ──────────────────────────────────────
+
+    /// <summary>Zips unpacked this session that are still there (the Recycle Bin and the rename both failed): never twice.</summary>
+    static readonly HashSet<string> _unpackedOnce = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The zips in mods/ that are packs (or wrap one mod), waiting to be unpacked (<see cref="ModPacks.Waits"/>).</summary>
+    static List<string> PackZipsWaiting()
+    {
+        if (!Directory.Exists(ModsDir)) return [];
+        lock (_unpackedOnce)
+            return [.. Directory.GetFiles(ModsDir, "*.zip").Where(p => ModPacks.Waits(p) && !_unpackedOnce.Contains(Stamp(p)))];
+    }
+
+    static string Stamp(string p)
+    {
+        var fi = new FileInfo(p);
+        return $"{p}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+    }
+
+    public object packs_waiting() => new { ok = true, count = PackZipsWaiting().Count };
+
+    static readonly SemaphoreSlim _unpacking = new(1, 1);
+
+    /// <summary>
+    /// Every pack zip in mods/ unpacked into a folder of its own, and the zip put in the Recycle Bin (<see cref="ModPacks"/>).
+    /// A zip that only wraps one mod is unwrapped to that mod.
+    /// </summary>
+    /// <remarks>
+    /// The Mods tab calls this when it sees one (a pack dropped into the folder, or added). Minutes for a big pack, so it
+    /// runs off the window's thread and says how far it is.
+    /// </remarks>
+    public async Task<object> unpack_packs()
+    {
+        var made = new List<object>();
+        var problems = new List<string>();
+        if (!await _unpacking.WaitAsync(0)) return new { ok = true, busy = true, made, problems };
+        try
+        {
+            foreach (var zip in PackZipsWaiting())
+            {
+                var fn = Path.GetFileName(zip);
+                var stamp = Stamp(zip);
+                try
+                {
+                    Host?.Status($"Unpacking {Path.GetFileNameWithoutExtension(zip)}…");
+                    var r = await Task.Run(() => ModPacks.Unpack(zip, ModsDir, null, null, s => Host?.Status(s)));
+                    // where it came from goes with it
+                    var links = LoadGbLinks();
+                    if (links.Remove(fn, out var l)) { links[r.Id] = l; SaveGbLinks(links); _gbLinks = links; }
+                    if (!ModPacks.Recycle(zip))
+                        try { File.Move(zip, zip + ".unpacked", overwrite: true); } catch { }
+                    if (File.Exists(zip)) lock (_unpackedOnce) _unpackedOnce.Add(stamp);
+                    int adopted = r.Pack ? AdoptLoose(r.Id) : 0;
+                    made.Add(new { id = r.Id, pack = r.Pack, mods = r.Mods, name = r.Name, adopted });
+                }
+                catch (Exception e)
+                {
+                    lock (_unpackedOnce) _unpackedOnce.Add(stamp);
+                    problems.Add($"{fn}: {e.Message}");
+                }
+            }
+        }
+        finally { _unpacking.Release(); }
+        return new { ok = problems.Count == 0, made, problems };
+    }
+
+    /// <summary>
+    /// The pack's mods that were in mods/ already, on their own: the same pack installed by hand, its mods copied out (its
+    /// readme said to). Each such copy -- the same name, byte for byte the same -- becomes the pack's: on if it was on, in
+    /// the same place in the order, worn as it was in the Inventory. The loose copies go to the Recycle Bin together, in
+    /// one folder.
+    /// </summary>
+    /// <returns>How many it took over.</returns>
+    /// <remarks>Without this, every one of them is in the list twice (the author's mods/ had 257 of the Weapons and Skins pack's).</remarks>
+    int AdoptLoose(string packId)
+    {
+        try
+        {
+            if (ModPath(packId) is not { } dir || !Directory.Exists(dir)) return 0;
+            var moved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var inPack in ModPacks.ModsIn(dir))
+            {
+                var fn = Path.GetFileName(inPack);
+                var loose = Path.Combine(ModsDir, fn);
+                if (!File.Exists(loose) || new FileInfo(loose).Length != new FileInfo(inPack).Length) continue;
+                using (var a = File.OpenRead(loose)) using (var b = File.OpenRead(inPack))
+                    if (!SHA256.HashData(a).AsSpan().SequenceEqual(SHA256.HashData(b))) continue;
+                moved[fn] = ModId(inPack);
+            }
+            if (moved.Count == 0) return 0;
+
+            // on, in the same places
+            var cfg = LoadConfig();
+            if (cfg["enabled_mods"] is JsonArray on)
+                cfg["enabled_mods"] = new JsonArray([.. on.Select(x => (JsonNode)(moved.GetValueOrDefault(x?.ToString() ?? "") ?? x?.ToString() ?? ""))]);
+            SaveConfig(cfg);
+            // worn as before
+            try { Wardrobe.Rekey(moved); } catch (Exception e) { LaunchLog("the Inventory could not follow the pack's mods: " + e.Message); }
+            // where they came from, and a yes to their code
+            var links = LoadGbLinks();
+            bool linked = false;
+            foreach (var (from, to) in moved) if (links.Remove(from, out var l)) { links[to] = l; linked = true; }
+            if (linked) { SaveGbLinks(links); _gbLinks = links; }
+            var allowed = CodeMods.Allowed(AppDir);
+            foreach (var (from, to) in moved.Where(m => allowed.Contains(m.Key)))
+            {
+                CodeMods.SetAllowed(AppDir, from, false);
+                CodeMods.SetAllowed(AppDir, to, true);
+            }
+
+            // the loose copies: into one folder, and that into the Recycle Bin (one thing to restore, if wanted)
+            var aside = Path.Combine(ModsDir, $".loose copies of {Path.GetFileName(dir)} {DateTime.Now:yyyy-MM-dd HH-mm-ss}");
+            Directory.CreateDirectory(aside);
+            foreach (var fn in moved.Keys)
+                try { File.Move(Path.Combine(ModsDir, fn), Path.Combine(aside, fn)); } catch { }
+            if (!ModPacks.Recycle(aside)) LaunchLog($"the loose copies could not go to the Recycle Bin: they are in {aside}");
+            return moved.Count;
+        }
+        catch (Exception e) { LaunchLog("the pack's loose copies could not be taken over: " + e.Message); return 0; }
+    }
+
     public object mods_sig()
     {
         var sb = new StringBuilder();
         foreach (var p in ModFiles())
-            sb.Append(Path.GetFileName(p)).Append(':').Append(new FileInfo(p).Length).Append('|');
+            sb.Append(ModId(p)).Append(':').Append(new FileInfo(p).Length).Append('|');
+        // (a pack zip dropped in is no mod, but it changes the folder: it is to be unpacked)
+        foreach (var p in PackZipsWaiting()) sb.Append("pack:").Append(Path.GetFileName(p)).Append('|');
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())), 0, 8);
+    }
+
+    /// <summary>Copy a mod file into mods/ (a dragged-in file): a pack zip too, which is then unpacked.</summary>
+    /// <remarks>⚠ COPIED, NOT READ INTO MEMORY: add_mod takes the bytes as base64, and a pack is hundreds of MB.</remarks>
+    public object add_mod_file(string? path)
+    {
+        try
+        {
+            if (path is null || !File.Exists(path)) return new { ok = false, error = "that file is not there" };
+            var safe = Path.GetFileName(path);
+            if (!safe.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                !safe.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase))
+                return new { ok = false, error = "only .zip or .tpf mods can be added" };
+            Directory.CreateDirectory(ModsDir);
+            File.Copy(path, Path.Combine(ModsDir, safe), overwrite: true);
+            return new { ok = true, filename = safe, pack = ModPacks.Waits(Path.Combine(ModsDir, safe)) };
+        }
+        catch (Exception e) { return new { ok = false, error = e.Message }; }
     }
 
     public object add_mod(string? filename, string? b64)
@@ -530,6 +778,9 @@ public sealed class Api
         public string name { get; set; } = "";
         public string author { get; set; } = "";
         public string submitter_url { get; set; } = "";
+        /// <summary>Which of the submission's files it was, and when GameBanana got it: what an update check compares.</summary>
+        public long file_id { get; set; }
+        public long file_date { get; set; }
     }
 
     static Dictionary<string, GbLink> _gbLinks = new(StringComparer.OrdinalIgnoreCase);
@@ -581,6 +832,8 @@ public sealed class Api
                     name = o["name"]?.ToString() ?? "",
                     author = o["author"]?.ToString() ?? "",
                     submitter_url = o["submitter_url"]?.ToString() ?? "",
+                    file_id = (o["file_id"] as JsonValue)?.TryGetValue<long>(out var fi) == true ? fi : 0,
+                    file_date = (o["file_date"] as JsonValue)?.TryGetValue<long>(out var fd) == true ? fd : 0,
                 };
             }
             return outv;
@@ -601,6 +854,8 @@ public sealed class Api
                     ["name"] = kv.Value.name,
                     ["author"] = kv.Value.author,
                     ["submitter_url"] = kv.Value.submitter_url,
+                    ["file_id"] = kv.Value.file_id,
+                    ["file_date"] = kv.Value.file_date,
                 };
             File.WriteAllText(GbLinksPath, o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
@@ -611,12 +866,24 @@ public sealed class Api
     {
         try
         {
-            var fn = Path.GetFileName(filename ?? "");
-            var p = Path.Combine(ModsDir, fn);
+            var fn = (filename ?? "").Trim();
+            if (ModPath(fn) is not { } p) return new { ok = false, error = "no such mod" };
+            var links = LoadGbLinks();
+            // ⚠ A PACK ("Pack/", its folder): the whole folder, into the Recycle Bin -- hundreds of mods, maybe some of
+            // the person's own put in by hand, are worth a way back
+            if (Directory.Exists(p))
+            {
+                if (!ModPacks.Recycle(p)) Directory.Delete(p, true);
+                var key = ModId(p);
+                var gone = links.Keys.Where(k => k.TrimEnd('/').Equals(key, StringComparison.OrdinalIgnoreCase)
+                                                 || k.StartsWith(key + "/", StringComparison.OrdinalIgnoreCase)).ToList();
+                foreach (var k in gone) links.Remove(k);
+                if (gone.Count > 0) SaveGbLinks(links);
+                return new { ok = true, pack = true };
+            }
             if (File.Exists(p)) File.Delete(p);
             // ⚠ FORGET THE LINK TOO, or Browse would keep showing the mod as installed and offering
             // a Delete button for a file that is no longer there.
-            var links = LoadGbLinks();
             if (links.Remove(fn)) SaveGbLinks(links);
             return new { ok = true };
         }
@@ -652,7 +919,7 @@ public sealed class Api
         // ⚠ DO NOT SKIP A TEXMOD PACK BY ITS FORMAT. A .tpf downloaded as a zip is still a zip
         // and can still hold a picture - checking IsTpf first hid the picture of every texture
         // mod in the list, including the one that came from GameBanana.
-        if (File.Exists(ThumbCachePath(Path.GetFileName(path)))) return true;
+        if (File.Exists(ThumbCachePath(ModId(path)))) return true;
         try
         {
             using var z = ZipFile.OpenRead(path);
@@ -690,10 +957,10 @@ public sealed class Api
     /// </remarks>
     public async Task<object> get_mod_thumb(string? filename)
     {
-        var fn = Path.GetFileName(filename ?? "");
+        var fn = (filename ?? "").Trim();
         if (fn.Length == 0) return new { ok = false };
-        var path = Path.Combine(ModsDir, fn);
-        if (!File.Exists(path)) return new { ok = false, error = "no such mod" };
+        var path = ModPath(fn);
+        if (path is null || !File.Exists(path)) return new { ok = false, error = "no such mod" };
 
         try
         {
@@ -795,12 +1062,20 @@ public sealed class Api
     public object bake_mod(string? filename) => new { ok = false, error = "pre-baking is not needed in this launcher: mods are compiled once and cached automatically" };
 
     // ── launch: compile, deliver, then hand off to the hook worker ──────────────────────────
-    public async Task<object> launch(string? gamePath, string[]? modPaths, string? installHash, JsonNode? shader)
+    public async Task<object> launch(string? gamePath, string[]? modPaths, string? installHash, JsonNode? shader, string? mode = null)
     {
         try
         {
             if (!IsGame(gamePath)) return Fail("that folder has no ninja.exe in it");
+            // ⚠ VANILLA (the arrow beside Launch): no mod at all, whatever the caller passed. VANILLA++ gets the mods
+            // that are on only for what the Inventory wears of them (Prepare -> Wardrobe.ForLaunch skinsOnly)
+            _mode = mode is ("vanilla" or "vanillapp") ? mode : "modded";
+            if (_mode == "vanilla") modPaths = [];
             BeginLaunchLog(gamePath!, modPaths);
+            LaunchLog("playing " + _mode + (_mode == "modded" ? $" (the Snowballs mod {(SnowballsMod() ? "on" : "off")}, Vanilla Enhanced {(EnhancedMod() ? "on" : "off")}, "
+                                                                + $"Flask of Strength {(FlaskStrengthMod() ? "on" : "off")}, Flask of Speed {(FlaskSpeedMod() ? "on" : "off")}, "
+                                                                + $"Flask of Ki {(FlaskKiMod() ? "on" : "off")}, Flask of Iron Skin {(FlaskIronMod() ? "on" : "off")}, Shadow Step {(ShadowStepMod() ? "on" : "off")})"
+                                          : _mode == "vanillapp" ? " (with what the Inventory wears)" : ""));
 
             // ⚠ A RUNNING GAME HOLDS THE LEVEL ARCHIVES OPEN. Rewriting them then fails with
             // "Access to the path is denied", once per archive, which says nothing about the real
@@ -834,11 +1109,22 @@ public sealed class Api
             if (studioGone > 0)
                 Say($"Took out {studioGone} Mod Studio Build & Play level(s): they are only in the game when Build & Play starts it.");
 
+            // new sounds a launch that was cut short left half in: undone first, or the files come from the game again
+            SoundSwap.Recover(ModdedGame, state, LaunchLog);
             var (copied, invalidated) = await Task.Run(() => GameMirror.Sync(gamePath!, ModdedGame, state, CopyProgress()));
             if (invalidated > 0)
                 Say($"{invalidated} file(s) were refreshed from the game and will be re-patched.");
             var deliverer = new FileDeliverer(gamePath!, ModdedGame);
             var plan = await Task.Run(() => deliverer.Apply(composed, state, s => Say(s)));
+            state.Save(StatePath);
+            // the game's sounds a mod has new ones for (SoundSwap): after the deliverer, so that a level a mod brings has them too.
+            // A sound that cannot go in is said, and the game starts all the same.
+            try
+            {
+                var soundNotes = await Task.Run(() => SoundSwap.Apply(gamePath!, ModdedGame, composed, state, () => state.Save(StatePath), LaunchLog));
+                foreach (var n in soundNotes) Say("note: " + n);
+            }
+            catch (Exception e) { Say("note: the new sounds could not all be put in: " + Explain(e)); }
             state.Save(StatePath);
             Say(plan.Touches == 0 ? "Already up to date." : $"Updated {plan.Touches} file(s).");
             await Task.Run(() => LiveStart(gamePath!, prep));
@@ -915,8 +1201,11 @@ public sealed class Api
         int liveTextureMods = 0;
         // each mod cut down to the skins of it that are worn (the Inventory)
         List<string> toBuild = [.. modPaths ?? []];
-        try { Wardrobe.Game = gamePath!; toBuild = await Task.Run(() => Wardrobe.ForLaunch(toBuild)); }
-        catch (Exception e) { Say("note: the skins could not be looked up (" + e.Message + "); using the mods whole."); }
+        // (Vanilla wears none: the Inventory's own skins are mods of their own here. Vanilla++ wears them, and of the
+        // mods only their worn pieces)
+        if (_mode != "vanilla")
+            try { Wardrobe.Game = gamePath!; toBuild = await Task.Run(() => Wardrobe.ForLaunch(toBuild, skinsOnly: _mode == "vanillapp")); }
+            catch (Exception e) { Say("note: the skins could not be looked up (" + e.Message + "); using the mods whole."); }
         foreach (var mp in toBuild)
         {
             if (!File.Exists(mp)) continue;
@@ -950,6 +1239,15 @@ public sealed class Api
         if (atLaunch && liveTextureMods > 0)
             Say($"{liveTextureMods} texture pack(s) will be applied live — no files to patch.");
 
+        // VANILLA ENHANCED and the Flask of Speed's own model, the launcher's own: first, so that a mod's changes to the same
+        // files go over them; one "mod" for both (the same five files of every level)
+        int ownPotions = (EnhancedOn ? OwnItems.EnhancedBits : 0) | (FlaskSpeedOn ? OwnItems.FlaskSpeed : 0);
+        if (ownPotions != 0)
+        {
+            string what = EnhancedOn ? Potions.ModId : "Flask of Speed";
+            try { compiled.Insert(0, await Task.Run(() => Potions.Overrides(inv, ownPotions, what))); }
+            catch (Exception e) { Say($"note: {what} could not be put in ({e.Message})."); }
+        }
         Say("Working out what changed…");
         var composed = Composer.Compose(compiled);
         if (atLaunch)
@@ -1141,6 +1439,8 @@ public sealed class Api
     /// <summary>Tell the in-game console which crosshair each ninja aims with (<see cref="Skins.Crosshairs.Write"/>). Also while the game runs.</summary>
     public void WriteCrosshairs()
     {
+        // (Vanilla: the game's own crosshair. Without the file the console changes none. Vanilla++ has the Inventory's)
+        if (_mode == "vanilla") { try { File.Delete(Path.Combine(ModdedGame, "overlay_crosshair.txt")); } catch { } return; }
         try { Wardrobe.Crosshairs.Write(ModdedGame); }
         catch (Exception e) { LaunchLog("the crosshairs could not be written: " + e.Message); }
     }
@@ -1161,10 +1461,12 @@ public sealed class Api
     {
         try
         {
-            var enabled = (LoadConfig()["enabled_mods"] as JsonArray)?
+            HashSet<string> enabled = _mode == "vanilla" ? [] : (LoadConfig()["enabled_mods"] as JsonArray)?
                 .Select(n => n?.ToString() ?? "").Where(n => n.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase)
                 ?? [];
-            var paths = ModFiles().Where(p => IsTpf(p) && enabled.Contains(Path.GetFileName(p))).ToList();
+            // (Vanilla++: only the packs the Inventory wears as skins)
+            if (_mode == "vanillapp") enabled.RemoveWhere(n => !Wardrobe.WornPack(n));
+            var paths = ModFiles().Where(p => IsTpf(p) && enabled.Contains(ModId(p))).ToList();
             Directory.CreateDirectory(ModdedGame);
             File.WriteAllLines(Path.Combine(ModdedGame, "overlay_tpf.txt"), paths);
         }
@@ -1428,7 +1730,7 @@ public sealed class Api
             EndLaunch();
             if (!known) return null;
             var text = BlockedText(new DateTime(ticks, DateTimeKind.Utc));
-            return text.Length == 0 ? null : "The last launch did not finish." + text + WhatToDo;
+            return text.Length == 0 ? null : "The last launch did not finish." + text + WhatNow(text);
         }
         catch { return null; }
     }
@@ -1439,14 +1741,34 @@ public sealed class Api
         bool popups = AchvPopupOn();
         var sound = popups ? AchvSoundFile() : null;
         string looks = "";
-        // a ninja dressed as another character: the other players are to see them so too
-        try { looks = string.Join(",", Skins.CharacterSkins.All.Where(l => Wardrobe.Worn(l.Part).Id == l.Id).Select(l => l.Who + ":" + l.Key)); }
-        catch { }
+        // a ninja dressed as another character: the other players are to see them so too (Vanilla: nobody is)
+        if (_mode != "vanilla")
+            try { looks = string.Join(",", Skins.CharacterSkins.All.Where(l => !l.Mobile && Wardrobe.Worn(l.Part).Id == l.Id).Select(l => l.Who + ":" + l.Key)); }
+            catch { }
         if (looks.Length == 0) return popups ? sound ?? "-" : "-nopopup";
         return (!popups ? "nopopup" : sound is null ? "popups" : "snd=" + sound) + ";as=" + looks;
     }
 
     const string WhatToDo = "\n\nPress Copy and send this text as a report, so it can be fixed in the launcher.";
+
+    /// <summary>
+    /// The end of a box about something Windows blocked. ⚠ Smart App Control is NOT something a report gets fixed in the
+    /// launcher (the author's laptop, 2026-12-15: the box said so): it refuses unsigned files it doesn't know, and Windows has no
+    /// way to let in one app. Only says what it is; never tells anyone to turn their protection off.
+    /// </summary>
+    internal static string WhatNow(string blocked) =>
+        !blocked.Contains("Smart App Control", StringComparison.Ordinal) ? WhatToDo
+        : "\n\nThis PC has Windows Smart App Control on. It only lets in files that are signed or that Microsoft already knows, " +
+          "and the launcher's files are not signed yet. It has no way to let in just one app, so the in-game console can't " +
+          "load while Smart App Control blocks it. Nothing is wrong with your game or your mods.";
+
+    /// <summary>
+    /// Did Windows refuse our dinput8.dll? The game can't start without it, so then the game NEVER RAN, however long its
+    /// process was there: Windows' own message can keep it open for as long as nobody closes it (70 s on the laptop, which a
+    /// "closed within 30 s" test took for a game that had been running).
+    /// </summary>
+    internal static bool ConsoleRefused(bool overlay, bool came, uint code, string blocked) =>
+        overlay && !came && (code is 0xC0E90002 or 0xC0000428 || blocked.Contains(@"\dinput8.dll", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>This launch's mods with code the player allowed, and what went wrong with any of them.</summary>
     List<CodeMods.Unpacked> _code = [];
@@ -1456,7 +1778,7 @@ public sealed class Api
     public object allow_code(string? filename, bool allow)
     {
         if (string.IsNullOrWhiteSpace(filename)) return Fail("no mod");
-        try { CodeMods.SetAllowed(AppDir, Path.GetFileName(filename), allow); return new { ok = true }; }
+        try { CodeMods.SetAllowed(AppDir, ModPath(filename) is { } p ? ModId(p) : Path.GetFileName(filename), allow); return new { ok = true }; }
         catch (Exception e) { return Fail(e.Message); }
     }
 
@@ -1496,17 +1818,40 @@ public sealed class Api
         WriteTpfList();
         WriteCrosshairs();
 
+        // ⚠ another build of the game would die of the add-on's hooks (GameExe): it starts plain
+        _exe = GameExe.Look(exe);
+        LaunchLog("ninja.exe is " + _exe.What);
+
         // the add-on: our dinput8.dll beside the game, which the game loads itself (src/proxy)
         var dll = Path.Combine(AppDir, "tools", "MiniNinjasOverlay.dll");
         var proxy = Path.Combine(AppDir, "tools", "mn_dinput8.dll");
-        string? without = !File.Exists(dll) ? "tools\\MiniNinjasOverlay.dll is missing"
+        string? without = !_exe.Ours ? "your ninja.exe is not the one the console is made for (the one from Steam), and the console would crash it. Mods and skins still work"
+                        : !File.Exists(dll) ? "tools\\MiniNinjasOverlay.dll is missing"
                         : !File.Exists(proxy) ? "tools\\mn_dinput8.dll is missing"
                         : GameStart.PlaceProxy(proxy, ModdedGame, LaunchLog);
         if (without is not null) LaunchLog("starting without the in-game console: " + without);
 
         // the game's connection for mods with code (overlay Console/ModApi.cs, docs/code_mods.md)
         int apiPort = 0; string apiToken = "";
-        var env = new Dictionary<string, string>();
+        var env = new Dictionary<string, string>
+        {
+            // the built-in Snowballs mod (overlay Options.SnowballsOn): Vanilla++ has it, Vanilla never, Modded as Mods says
+            ["MN_SNOWBALLS"] = _mode == "vanillapp" || (_mode == "modded" && SnowballsMod()) ? "1" : "0",
+            // Vanilla Enhanced: in the game too, a potion is drunk from its own model (overlay Console/PotionInHand.cs)
+            ["MN_ENHANCED"] = EnhancedOn ? "1" : "0",
+            // the built-in Flask of Strength and Flask of Speed mods (overlay Console/FlaskItems.cs): as the Snowballs mod
+            // (the four still being tested: never in a release, TestItems)
+            ["MN_FLASK_STRENGTH"] = TestItems && (_mode == "vanillapp" || (_mode == "modded" && FlaskStrengthMod())) ? "1" : "0",
+            ["MN_FLASK_SPEED"] = FlaskSpeedOn ? "1" : "0",
+            ["MN_FLASK_KI"] = TestItems && (_mode == "vanillapp" || (_mode == "modded" && FlaskKiMod())) ? "1" : "0",
+            ["MN_FLASK_IRON"] = TestItems && (_mode == "vanillapp" || (_mode == "modded" && FlaskIronMod())) ? "1" : "0",
+            ["MN_SHADOW_STEP"] = TestItems && (_mode == "vanillapp" || (_mode == "modded" && ShadowStepMod())) ? "1" : "0",
+            // `screenshot` in the console writes here (overlay Console/Screenshot.cs)
+            ["MN_SCREENSHOTS"] = ScreenshotsDir,
+        };
+        try { Directory.CreateDirectory(ScreenshotsDir); } catch { }
+        // Vanilla++'s settings, run in the console as the game starts (never saved: the next launch is without them)
+        if (_mode == "vanillapp") env["MN_START_COMMANDS"] = VanillaPlusCommands;
         try
         {
             apiPort = CodeMods.FreePort();
@@ -1555,7 +1900,7 @@ public sealed class Api
         if (without is not null)
             Host?.Problem("The game started without the console",
                 $"The in-game console, menus and multiplayer are not in this time, and the window may take ~40 seconds to appear.\n\nWhy: {without}."
-                + BlockedText(_launchUtc) + WhatToDo);
+                + (BlockedText(_launchUtc) is var why ? why + (_exe.Ours ? WhatNow(why) : WhatToDo + Details()) : ""));
         bool overlay = without is null;
         var since = _launchUtc;
         _watching = Task.Run(() => WatchStart(game, since, overlay));
@@ -1572,12 +1917,13 @@ public sealed class Api
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             bool ended = false, asked = false;
+            var log = Path.Combine(ModdedGame, "overlay.log");
+            bool Came() => File.Exists(log) && File.GetLastWriteTimeUtc(log) >= since;
             while (sw.Elapsed < TimeSpan.FromSeconds(120) && !(ended = game.WaitForExit(1000)))
             {
                 if (!overlay || asked || sw.Elapsed < TimeSpan.FromSeconds(20)) continue;
                 asked = true;
-                var log = Path.Combine(ModdedGame, "overlay.log");
-                bool came = File.Exists(log) && File.GetLastWriteTimeUtc(log) >= since;
+                bool came = Came();
                 LaunchLog(came ? "the in-game console is in" : "the game is running but the in-game console did NOT load");
                 if (!came) Host?.Status("The game is running, but the in-game console did not load into it.");
             }
@@ -1597,8 +1943,8 @@ public sealed class Api
             // ⚠ WINDOWS REFUSED OUR dinput8.dll. The game imports it, so a refused dll is a game that
             // never starts (0xC0E90002 from Smart App Control, 0xC0000428 unsigned). Better the plain
             // game than nothing: take ours away and start it without the console.
-            if (ended && overlay && ran < 30 &&
-                (code is 0xC0E90002 or 0xC0000428 || blocked.Contains("dinput8.dll", StringComparison.OrdinalIgnoreCase)))
+            bool refused = ConsoleRefused(overlay, Came(), code, blocked);
+            if (ended && refused)
             {
                 LaunchLog("Windows refused the in-game console; starting the plain game");
                 bool plain = false;
@@ -1613,20 +1959,44 @@ public sealed class Api
                 Host?.Problem(plain ? "The game started without the console" : "Windows stopped the game",
                     (plain ? "Windows would not load the launcher's in-game console, so the game was started without it: no console, no LAN or multiplayer, and the window may take ~40 seconds to appear."
                            : "Windows would not load the launcher's in-game console, and the game did not start without it either.")
-                    + (WindowsBlocks.SmartAppControlOn()
-                        ? "\n\nThis PC has Windows Smart App Control on. It only lets in files that are signed or that Microsoft already knows, and the launcher's are not signed."
-                        : "") + blocked + WhatToDo);
+                    + blocked + WhatNow(blocked.Length > 0 || !WindowsBlocks.SmartAppControlOn() ? blocked : "Smart App Control"));
                 return;
             }
             if (blocked.Length > 0)
                 Host?.Problem(ended ? "Windows stopped the game" : "Windows blocked something", (ended
                     ? $"The game was closed {ran} seconds after it started."
-                    : "The game is running, but Windows blocked part of it.") + blocked + WhatToDo);
+                    : refused ? "The game could not start: Windows would not load the launcher's in-game console."
+                    : "The game is running, but Windows blocked part of it.") + blocked + WhatNow(blocked));
             else if (ended && (ran < 8 || code >= 0x80000000))
-                Host?.Problem("The game closed by itself", ExitReason(code, ran) + WhatToDo);
+                Host?.Problem("The game closed by itself", ExitReason(code, ran) + WhatToDo + Details(overlay && Came() ? log : null));
         }
         catch (Exception e) { LaunchLog("watching the game failed: " + e.Message); EndLaunch(); }
         finally { game.Dispose(); }
+    }
+
+    GameExe.Answer _exe = new(true, "not looked at");
+
+    /// <summary>
+    /// What a report needs to be of use: versions, which ninja.exe it is, and the last thing the console did in the
+    /// game. (2026-12-17: a report said only "0xC0000096", and nothing in it told whose game was different, or how.)
+    /// </summary>
+    string Details(string? overlayLog = null)
+    {
+        string last = "";
+        try
+        {
+            if (overlayLog is not null)
+            {
+                using var f = new FileStream(overlayLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                f.Seek(-Math.Min(f.Length, 4096), SeekOrigin.End);
+                last = new StreamReader(f).ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
+                // (a folder of theirs can have their name in it)
+                last = last.Replace(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "(home)", StringComparison.OrdinalIgnoreCase);
+                if (last.Length > 160) last = last[..160];
+            }
+        }
+        catch { }
+        return $"\n\nLauncher {CurrentVersion}, {Environment.OSVersion.VersionString}\nninja.exe: {_exe.What}" + (last.Length > 0 ? $"\nLast in the game: {last}" : "");
     }
 
     static string ExitReason(uint code, int ran) => code switch
@@ -2232,11 +2602,12 @@ public sealed class Api
             // nothing.
             var installedById = new Dictionary<int, string>();
             foreach (var kv in LoadGbLinks())
-                if (kv.Value.id > 0 && File.Exists(Path.Combine(ModsDir, kv.Key)))
+                if (kv.Value.id > 0 && ModPath(kv.Key) is { } ip && (File.Exists(ip) || Directory.Exists(ip)))
                     installedById[kv.Value.id] = kv.Key;
 
             // the same question for a shading pack, which lives in the presets store instead
             var presetsById = PresetsByGbId();
+            var updates = ReadUpdates();
             var items = new List<GbItem>();
             foreach (var rec in records.EnumerateArray())
             {
@@ -2268,6 +2639,7 @@ public sealed class Api
                     has_files = rec.TryGetProperty("_bHasFiles", out var hf) && hf.ValueKind == JsonValueKind.True,
                     date_added = Num(rec, "_tsDateAdded"),
                     installed_filename = installedById.GetValueOrDefault(id),
+                    update = installedById.GetValueOrDefault(id) is { } inst && updates["updates"]?[inst] is not null,
                     installed_presets = presetsById.GetValueOrDefault(id)?.ToArray() ?? [],
                 });
             }
@@ -2528,6 +2900,8 @@ public sealed class Api
         public bool has_files { get; set; }
         public int? date_added { get; set; }
         public string? installed_filename { get; set; }
+        /// <summary>Installed, and GameBanana has a newer file of it (ApiUpdates).</summary>
+        public bool update { get; set; }
         public string[] installed_presets { get; set; } = [];
         public int? likes { get; set; }
         public int? submitter_subscribers { get; set; }
@@ -2582,37 +2956,11 @@ public sealed class Api
                     profile_url = profile,
                 };
 
-            byte[] raw;
-            try
-            {
-                var dreq = new HttpRequestMessage(HttpMethod.Get, S(pick, "_sDownloadUrl"));
-                dreq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
-                using var dresp = await Http.SendAsync(dreq);
-                dresp.EnsureSuccessStatusCode();
-                raw = await dresp.Content.ReadAsByteArrayAsync();
-            }
-            catch (Exception e) { return new { ok = false, error = "download failed: " + e.Message }; }
-
-            if (raw.Length == 0) return new { ok = false, error = "the download was empty" };
-
-            // ⚠ A PRESET PACK IS NOT A MOD. It has nothing to install into the game, so dropping it
-            // in mods/ leaves a file that can never be enabled and the presets never appear. The
-            // page already handles kind="presets" and sends the user to the Shaders tab.
-            var pack = PresetsFromBytes(raw);
-            if (pack is not null)
-            {
-                var (added, renamed) = ImportPresets(pack, modId);
-                return new
-                {
-                    ok = true,
-                    kind = "presets",
-                    added,
-                    renamed,
-                    name = root.TryGetProperty("_sName", out var pn) && pn.ValueKind == JsonValueKind.String
-                        ? pn.GetString() ?? "" : "",
-                    author = root.TryGetProperty("_aSubmitter", out var pa) ? S(pa, "_sName") ?? "" : "",
-                };
-            }
+            var gbName = root.TryGetProperty("_sName", out var nm) && nm.ValueKind == JsonValueKind.String ? nm.GetString() ?? "" : "";
+            var gbAuthor = root.TryGetProperty("_aSubmitter", out var sb) ? S(sb, "_sName") ?? "" : "";
+            var gbAuthorUrl = root.TryGetProperty("_aSubmitter", out var sb2) ? S(sb2, "_sProfileUrl") ?? "" : "";
+            long fileId = pick.TryGetProperty("_idRow", out var fr) && fr.ValueKind == JsonValueKind.Number && fr.TryGetInt64(out var fl) ? fl : 0;
+            long fileDate = pick.TryGetProperty("_tsDateAdded", out var fd) && fd.ValueKind == JsonValueKind.Number && fd.TryGetInt64(out var fdl) ? fdl : 0;
 
             // ⚠ TAKE ONLY THE FILE NAME. This string comes from the internet, and a name carrying
             // a path would otherwise write outside the mods folder.
@@ -2620,8 +2968,69 @@ public sealed class Api
             foreach (var bad in Path.GetInvalidFileNameChars()) safe = safe.Replace(bad, '_');
             if (safe.Length == 0) safe = $"gb{modId}.zip";
 
+            // ⚠ TO A FILE, NOT INTO MEMORY, AND WITH NO 15 s CAP. The shared HttpClient gives up after 15 s, which a 180 MB
+            // pack (GameBanana 760871) never makes: "the launcher wont let me download it". The temporary file is a .zip so
+            // ModPacks can read it; it lives in cache/, never in mods/, so a half download is never taken for a mod.
+            var downloads = Path.Combine(AppDir, "cache", "downloads");
+            Directory.CreateDirectory(downloads);
+            var tmp = Path.Combine(downloads, $"gb{modId}-{Guid.NewGuid().ToString("N")[..8]}{(safe.EndsWith(".tpf", StringComparison.OrdinalIgnoreCase) ? ".tpf" : ".zip")}");
             try
             {
+                long got;
+                try { got = await DownloadTo(S(pick, "_sDownloadUrl")!, tmp, gbName.Length > 0 ? gbName : safe); }
+                catch (OperationCanceledException) { return new { ok = false, error = "download failed: GameBanana stopped sending it for 30 seconds" }; }
+                catch (Exception e) { return new { ok = false, error = "download failed: " + e.Message }; }
+
+                if (got == 0) return new { ok = false, error = "the download was empty" };
+
+                // ⚠ A PRESET PACK IS NOT A MOD. It has nothing to install into the game, so dropping it
+                // in mods/ leaves a file that can never be enabled and the presets never appear. The
+                // page already handles kind="presets" and sends the user to the Shaders tab.
+                // (presets are a few KB: a big download is never read into memory to ask)
+                var pack = got < 32 << 20 ? PresetsFromBytes(await File.ReadAllBytesAsync(tmp)) : null;
+                if (pack is not null)
+                {
+                    var (added, renamed) = ImportPresets(pack, modId);
+                    return new { ok = true, kind = "presets", added, renamed, name = gbName, author = gbAuthor };
+                }
+
+                var link = new GbLink
+                {
+                    id = modId, profile_url = profile ?? "", name = gbName, author = gbAuthor, submitter_url = gbAuthorUrl,
+                    file_id = fileId, file_date = fileDate,
+                };
+                var shot = (await FetchGbThumb(root)).Shot;
+
+                // ── a PACK of mods (or a zip round one mod): unpacked, never put in mods/ as a zip (ModPacks) ──────────
+                if (safe.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && ModPacks.Waits(tmp))
+                {
+                    var about = new JsonObject
+                    {
+                        ["author"] = gbAuthor,
+                        ["unpacked_from"] = safe,
+                        ["gamebanana"] = new JsonObject
+                        {
+                            ["id"] = modId, ["file_id"] = fileId, ["file"] = safe, ["file_date"] = fileDate,
+                            ["profile_url"] = profile ?? "", ["submitter_url"] = gbAuthorUrl,
+                        },
+                    };
+                    if (gbName.Length > 0) about["name"] = gbName;
+                    var made = await Task.Run(() => ModPacks.Unpack(tmp, ModsDir, gbName.Length > 0 ? gbName : Path.GetFileNameWithoutExtension(safe), about, s => Host?.Status(s)));
+                    if (shot is { } ps)
+                        try
+                        {
+                            if (made.Pack) File.WriteAllBytes(Path.Combine(ModsDir, made.Id.TrimEnd('/'), GbThumbPrefix + ps.Ext), ps.Raw);
+                            else PutThumb(Path.Combine(ModsDir, made.Id), ps);
+                        }
+                        catch { }   // a missing picture is not a failed install
+                    var mlinks = LoadGbLinks();
+                    mlinks[made.Id] = link;
+                    SaveGbLinks(mlinks);
+                    _gbLinks = mlinks;
+                    int adopted = made.Pack ? AdoptLoose(made.Id) : 0;
+                    return new { ok = true, kind = made.Pack ? "pack" : "mod", filename = made.Id, mods = made.Mods, name = made.Name, adopted };
+                }
+
                 Directory.CreateDirectory(ModsDir);
                 var dest = Path.Combine(ModsDir, safe);
                 if (File.Exists(dest))
@@ -2631,46 +3040,74 @@ public sealed class Api
                     safe = $"{stem}_gb{modId}{ext}";
                     dest = Path.Combine(ModsDir, safe);
                 }
-                await File.WriteAllBytesAsync(dest, raw);
+                File.Move(tmp, dest, overwrite: true);
 
                 // ── keep the submission's own thumbnail with the mod ────────────────────────
                 //
                 // The Mods tab shows it beside the mod's name. Storing it inside the zip now means
                 // the list never waits on the network to draw itself.
-                if (dest.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                    (await FetchGbThumb(root)).Shot is { } shot)
-                {
-                    try
-                    {
-                        using var zw = ZipFile.Open(dest, ZipArchiveMode.Update);
-                        if (ThumbEntry(zw) is null)
-                        {
-                            var e = zw.CreateEntry(GbThumbPrefix + shot.Ext);
-                            using var st = e.Open();
-                            st.Write(shot.Raw, 0, shot.Raw.Length);
-                        }
-                    }
-                    catch { }   // a missing picture is not a failed install
-                }
+                if (dest.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && shot is { } one) PutThumb(dest, one);
 
                 // remember where it came from, so Browse can show it as installed and the Mods tab
                 // can credit the author
                 var links = LoadGbLinks();
-                links[safe] = new GbLink
-                {
-                    id = modId,
-                    profile_url = profile ?? "",
-                    name = root.TryGetProperty("_sName", out var nm) && nm.ValueKind == JsonValueKind.String
-                        ? nm.GetString() ?? "" : "",
-                    author = root.TryGetProperty("_aSubmitter", out var sb) ? S(sb, "_sName") ?? "" : "",
-                    submitter_url = root.TryGetProperty("_aSubmitter", out var sb2) ? S(sb2, "_sProfileUrl") ?? "" : "",
-                };
+                links[safe] = link;
                 SaveGbLinks(links);
 
                 return new { ok = true, filename = safe };
             }
             catch (Exception e) { return new { ok = false, error = e.Message }; }
+            finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
         }
+    }
+
+    /// <summary>A downloaded mod's picture, put inside its zip (once).</summary>
+    static void PutThumb(string zip, (string Ext, byte[] Raw) shot)
+    {
+        try
+        {
+            using var zw = ZipFile.Open(zip, ZipArchiveMode.Update);
+            if (ThumbEntry(zw) is null)
+            {
+                var e = zw.CreateEntry(GbThumbPrefix + shot.Ext);
+                using var st = e.Open();
+                st.Write(shot.Raw, 0, shot.Raw.Length);
+            }
+        }
+        catch { }   // a missing picture is not a failed install
+    }
+
+    /// <summary>For downloads: no time limit on the whole (a pack is hundreds of MB), only on a stall (<see cref="DownloadTo"/>).</summary>
+    static readonly HttpClient Downloads = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+    /// <summary>
+    /// Download to a file, saying how far it is. Gives up only when nothing arrives for 30 seconds.
+    /// </summary>
+    async Task<long> DownloadTo(string url, string to, string what)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+        using var stall = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var resp = await Downloads.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stall.Token);
+        resp.EnsureSuccessStatusCode();
+        long total = resp.Content.Headers.ContentLength ?? 0;
+        await using var src = await resp.Content.ReadAsStreamAsync(stall.Token);
+        await using var dst = File.Create(to);
+        var buf = new byte[1 << 16];
+        long done = 0;
+        var said = Stopwatch.StartNew();
+        for (int n; (n = await src.ReadAsync(buf, stall.Token)) > 0;)
+        {
+            stall.CancelAfter(TimeSpan.FromSeconds(30));
+            await dst.WriteAsync(buf.AsMemory(0, n));
+            done += n;
+            if (said.ElapsedMilliseconds < 400) continue;
+            said.Restart();
+            Host?.Status(total > 0
+                ? $"Downloading {what}: {done / 1048576.0:n0} of {total / 1048576.0:n0} MB ({100 * done / total}%)"
+                : $"Downloading {what}: {done / 1048576.0:n0} MB");
+        }
+        return done;
     }
 
     /// <summary>
@@ -2689,7 +3126,7 @@ public sealed class Api
             // nothing were enabled, which REMOVES the Custom levels button from the game — a
             // diagnostic must not change what it is looking at.
             var on = (LoadConfig()["enabled_mods"] as JsonArray)?
-                     .Select(m => Path.Combine(ModsDir, m?.ToString() ?? ""))
+                     .Select(m => ModPath(m?.ToString()) ?? "")
                      .Where(File.Exists) ?? [];
             var shc = LoadConfig()["shader"] as JsonObject;
             bool On(string key) => shc?[key] is not JsonValue v || !v.TryGetValue<bool>(out var b) || b;

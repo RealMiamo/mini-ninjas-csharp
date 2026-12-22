@@ -12,9 +12,8 @@ namespace MiniNinjas.Studio.IO;
 /// <remarks>
 /// The RECIPE (embedded, recipes/subjects_recipe.json, the Python studio's own file) says, per part,
 /// which level PRM chunks it is, the affine that places it, its bones; the geometry and pictures
-/// come out of the player's level archives. A handful of parts the game does not hold as plain
-/// chunks are stored in the recipe whole ("geom") -- only the holster now, a strip hand-made on the
-/// sword piece's mesh layout that no level holds. A cut-out part ("idx") is points picked from
+/// come out of the player's level archives. A part the game does not hold as plain chunks can be
+/// stored in the recipe whole ("geom"): none is since the holster was found (chunk 1036). A cut-out part ("idx") is points picked from
 /// chunks, at its "stride", through its "affine" when it has one.
 /// <para>
 /// ⚠ MATCHES PYTHON EXACTLY: same rounding (round-half-even on the exact double), the same
@@ -27,7 +26,25 @@ public static class SubjectsBuild
 {
     public const string FileName = "subjects.json";
 
-    static JsonObject Recipe()
+    /// <summary>Goes up when the recipe or the way it is read changes, so that a file made before is made again (2: the rope on
+    /// Hiro's back and the knot behind his head, which had two of their axes swapped; 3: his sword and its holster where the game
+    /// puts them; 4: the rope and the head ribbon where the level file hangs them -- they are cloth, each in a group of its own with
+    /// an offset, and not straight on the bone).</summary>
+    const int Made = 4;
+
+    /// <summary>Is the file here, and made by this version?</summary>
+    public static bool Current(string assetsDir)
+    {
+        try
+        {
+            using var s = File.OpenRead(Path.Combine(assetsDir, FileName));
+            var head = new byte[32];
+            return Encoding.ASCII.GetString(head, 0, s.ReadAtLeast(head, head.Length, false)).StartsWith($"{{\"made\":{Made},", StringComparison.Ordinal);
+        }
+        catch (IOException) { return false; }
+    }
+
+    internal static JsonObject Recipe()
     {
         using var s = typeof(SubjectsBuild).Assembly.GetManifestResourceStream("recipes/subjects_recipe.json")
                       ?? throw new FileNotFoundException("subjects_recipe.json is not built into this studio");
@@ -192,8 +209,9 @@ public static class SubjectsBuild
                         for (int i = 0; i < r.N; i++)
                         {
                             int p = r.Off + i * stride;
+                            // (only a 52-byte point has weights and bones; a 40-byte one, the sword and the holster, is stiff)
                             BN.Add([prm[p + 24], prm[p + 25], prm[p + 26], prm[p + 27]]);
-                            WT.Add([LE32.F(prm, p + 12), LE32.F(prm, p + 16), LE32.F(prm, p + 20), 0.0]);
+                            WT.Add(stride == 52 ? [LE32.F(prm, p + 12), LE32.F(prm, p + 16), LE32.F(prm, p + 20), 0.0] : [1.0, 0.0, 0.0, 0.0]);
                         }
                     }
                     var M = pr["affine"]!.AsArray().Select(row => row!.AsArray().Select(x => x!.GetValue<double>()).ToArray()).ToArray();
@@ -217,7 +235,7 @@ public static class SubjectsBuild
                         int Slot(int raw, int or) => bm[raw.ToString()] is JsonNode n ? n.GetValue<int>() : or;
                         part["bones"] = new JsonArray(BN.Select((b, v) =>
                         {
-                            int first = Slot(b[0], b[0]);
+                            int first = stride == 52 ? Slot(b[0], b[0]) : bm.First().Value!.GetValue<int>();
                             int More(int j) => stride == 52 && WT[v][j] > 0 ? Slot(b[j], first) : 0;
                             return (JsonNode)new JsonArray(first, More(1), More(2), 0);
                         }).ToArray());
@@ -247,7 +265,7 @@ public static class SubjectsBuild
         foreach (var (slot, name) in want)
             if (found.TryGetValue(name, out var uri)) textures[slot] = uri;
 
-        var doc = new JsonObject { ["model"] = new JsonObject { ["parts"] = parts }, ["textures"] = textures };
+        var doc = new JsonObject { ["made"] = Made, ["model"] = new JsonObject { ["parts"] = parts }, ["textures"] = textures };
         Directory.CreateDirectory(assetsDir);
         var dst = Path.Combine(assetsDir, FileName);
         var tmp = dst + ".part";

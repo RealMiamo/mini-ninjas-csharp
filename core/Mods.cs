@@ -52,9 +52,25 @@ public sealed class ModChanges
     public Dictionary<string, string>? characters { get; set; }
     /// <summary>A ninja's weapon -> the one they carry instead ("hammer" -> "tengu_staff"): see <see cref="WeaponSkin"/>.</summary>
     public Dictionary<string, string>? weapons { get; set; }
+    /// <summary>The game's sounds this mod has new ones for: see <see cref="SoundChange"/>.</summary>
+    public List<SoundChange>? sounds { get; set; }
+    /// <summary>Ninjas whose two sides each have their own half of the picture ("hiro", "futo"...): see <see cref="Unmirror"/>.</summary>
+#if SHIP_BUILD
+    // ⚠ STILL A TEST (the author 2026-12-23: "non mirrored version is only a test"): a release build reads none, so nothing uses it
+    [JsonIgnore] public List<string>? unmirror { get => null; set { } }
+#else
+    public List<string>? unmirror { get; set; }
+#endif
 }
 
 public sealed record TextureChange(string slot, string file);
+
+/// <summary>
+/// A new sound for one of the game's (<see cref="SoundSwap"/>): <paramref name="name"/> is the game's name for it
+/// ("SFX/Movement/Whoosh/Whoosh_001.wav"), <paramref name="file"/> the .wav in the mod, <paramref name="from"/> the name of the
+/// file it was made from (only to be shown).
+/// </summary>
+public sealed record SoundChange(string name, string file, string? from = null);
 
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(ModManifest))]
@@ -346,6 +362,9 @@ public sealed class ModCompiler : IModCompiler
         if (texes.Count > 0)
             CompileTextures(mod, inv, texes, items, log);
 
+        if (ch?.unmirror is { Count: > 0 } sides)
+            CompileUnmirror(mod, inv, sides, texes, ch.characters, items, log);
+
         if (ch?.meshes is { Count: > 0 } meshes)
             CompileMeshes(mod, inv, meshes, items, log);
 
@@ -355,7 +374,34 @@ public sealed class ModCompiler : IModCompiler
         foreach (var (weapon, look) in ch?.weapons ?? [])
             CompileWeapon(mod, inv, weapon, look, items, log);
 
+        CompileSounds(mod, ch?.sounds, items, log);
+
         return new ModOverrides { ModId = mod.Id, Items = items };
+    }
+
+    /// <summary>
+    /// New sounds: each as a plain .wav of 16 bits at most at the game's fastest rate (so that this is done once, here), to be
+    /// put into the game copy by <see cref="SoundSwap"/>. One that cannot be read is left out and said, not the whole mod.
+    /// </summary>
+    static void CompileSounds(ModPackage mod, List<SoundChange>? sounds, Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        int n = 0;
+        foreach (var s in sounds ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(s.name) || string.IsNullOrWhiteSpace(s.file)) continue;
+            try
+            {
+                var p = Wav.Read(mod.Read(s.file));
+                if (p.Rate > Wav.MaxRate) p = Wav.Resample(p, Wav.MaxRate);
+                items[SoundSwap.Key(s.name)] = new Ovr(Wav.Write(p), mod.Id);
+                n++;
+            }
+            catch (Exception e) when (e is InvalidDataException or NotSupportedException or FileNotFoundException)
+            {
+                log?.Invoke($"  {mod.Id}: the new sound for {s.name} was left out: {e.Message}");
+            }
+        }
+        if (n > 0) log?.Invoke($"  {mod.Id}: {n} new sound(s)");
     }
 
     /// <summary>One more change to a file of a level: on top of those the mod already makes to it.</summary>
@@ -524,8 +570,20 @@ public sealed class ModCompiler : IModCompiler
     static void CompileCharacter(ModPackage mod, ArchiveInventory inv, string who, string look,
                                  Dictionary<OverrideKey, Ovr> items, Action<string>? log)
     {
-        if (CharacterSkins is null) throw new InvalidOperationException($"{mod.Id}: this launcher cannot dress {who} as {look}");
-        var skin = CharacterSkins(who, look, inv.Root);
+        CharacterSkin skin;
+        // a look the mod brings itself (Mod Studio: a model of the maker's own as Hiro's body)
+        if (look.StartsWith("file:", StringComparison.Ordinal))
+        {
+            var arc = look[5..];
+            if (!mod.Entries.Contains(arc)) throw new InvalidDataException($"{mod.Id}: {who}'s look {arc} is not in the mod");
+            skin = CharacterSkin.Load(mod.Read(arc));
+            look = $"the mod's own model ({arc})";
+        }
+        else
+        {
+            if (CharacterSkins is null) throw new InvalidOperationException($"{mod.Id}: this launcher cannot dress {who} as {look}");
+            skin = CharacterSkins(who, look, inv.Root);
+        }
         var mips = new System.Collections.Concurrent.ConcurrentDictionary<(bool, int, int), byte[]>();
         var dull = new Rgba(4, 4);
         var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
@@ -561,6 +619,57 @@ public sealed class ModCompiler : IModCompiler
         });
         foreach (var (k, v) in found) Put(items, k, v);
         log?.Invoke($"  {mod.Id}: {who} -> {look} in {found.Count(f => f.Item1.Entry.EndsWith(".prm", StringComparison.OrdinalIgnoreCase))} level(s)");
+    }
+
+    /// <summary>
+    /// Ninjas whose two sides each have their own half of the picture (<see cref="Unmirror"/>), in every level they are in: their
+    /// meshes cut down the middle, and the level's pictures of them laid out as the sheet (where they shine always; their colours
+    /// when the mod brings none, so that they look as they did).
+    /// </summary>
+    static void CompileUnmirror(ModPackage mod, ArchiveInventory inv, List<string> who, List<TextureChange> texes,
+                                Dictionary<string, string>? characters, Dictionary<OverrideKey, Ovr> items, Action<string>? log)
+    {
+        var want = new List<(string Who, string Picture, bool Colours)>();
+        foreach (var w in who.Distinct(StringComparer.Ordinal))
+        {
+            if (!Unmirror.Slots.TryGetValue(w, out var slot)) { log?.Invoke($"  {mod.Id}: \"{w}\" is no ninja whose picture can be made two-sided"); continue; }
+            // (a ninja who wears another character's model wears its picture too)
+            if (characters?.ContainsKey(w) == true) { log?.Invoke($"  {mod.Id}: {w} wears another model in this mod, kept as it is"); continue; }
+            want.Add((w, SlotTex[slot], !texes.Any(t => t.slot == slot)));
+        }
+        if (want.Count == 0) return;
+        var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
+        Parallel.ForEach(inv.Archives, rel =>
+        {
+            try
+            {
+                using var zip = ZipFile.OpenRead(Path.Combine(inv.Root, rel.Replace('/', Path.DirectorySeparatorChar)));
+                ZipArchiveEntry? One(string ext) => zip.Entries.FirstOrDefault(e => e.FullName.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+                byte[] Bytes(ZipArchiveEntry e)
+                {
+                    using var s = e.Open(); using var ms = new MemoryStream((int)e.Length);
+                    s.CopyTo(ms); return ms.ToArray();
+                }
+                var (pe, me, te) = (One(".prm"), One(".mat"), One(".tex"));
+                if (pe is null || me is null || te is null) return;
+                byte[] prm = Bytes(pe), mat = Bytes(me), tex = Bytes(te);
+                var chunks = new List<ChunkEdit>();
+                var edits = new List<Edit>();
+                foreach (var (w, picture, colours) in want)
+                {
+                    var c = Unmirror.Patch(prm, mat, tex, picture, s => log?.Invoke($"    {rel} :: {s}"));
+                    if (c.Length == 0) continue;
+                    chunks.AddRange(c);
+                    edits.AddRange(Unmirror.Pictures(tex, picture, colours));
+                    log?.Invoke($"    {rel} :: {w}: a side of the picture each, {c.Length} chunk(s)");
+                }
+                if (chunks.Count > 0) found.Add((new OverrideKey(rel, pe.FullName), new Ovr([.. chunks], mod.Id)));
+                if (edits.Count > 0) found.Add((new OverrideKey(rel, te.FullName), new Ovr([.. edits], mod.Id)));
+            }
+            catch (Exception ex) { log?.Invoke($"    {rel} :: {string.Join(", ", want.Select(w => w.Who))} kept mirrored ({ex.Message})"); }
+        });
+        foreach (var (k, v) in found) Put(items, k, v);
+        log?.Invoke($"  {mod.Id}: {string.Join(", ", want.Select(w => w.Who))} two-sided in {found.Count(f => f.Item1.Entry.EndsWith(".prm", StringComparison.OrdinalIgnoreCase))} level(s)");
     }
 
     /// <summary>One ninja's weapon made into one somebody else in the game carries, in every level.</summary>
@@ -703,6 +812,7 @@ public sealed class ModCompiler : IModCompiler
             if (!SlotTex.TryGetValue(t.slot, out var resource))
                 throw new NotPortedException($"{mod.Id}: unknown reskin slot \"{t.slot}\"");
             var img = Png.Decode(mod.Read(t.file));
+            if (CutOutSlots.Contains(t.slot)) img = img.CutOut();
             if (OwnItems.Bit(t.slot) is var bit and not 0) { mine[t.slot] = img; which |= bit; }
             else wanted.Add((resource, img, t.slot));
         }
@@ -713,7 +823,7 @@ public sealed class ModCompiler : IModCompiler
         // every level archive, and thread-safe because the archives are done in parallel.
         var mips = new System.Collections.Concurrent.ConcurrentDictionary<(string, int, int), byte[]>();
         byte[] Mip(string slot, Rgba img, int w, int h) =>
-            mips.GetOrAdd((slot, w, h), _ => Tex.EncodeDxt1(img.Resize(w, h)));
+            mips.GetOrAdd((slot, w, h), _ => Apart(slot, Tex.EncodeDxt1(img.Resize(w, h), clear: CutOutSlots.Contains(slot))));
 
         var found = new System.Collections.Concurrent.ConcurrentBag<(OverrideKey, Ovr)>();
         int scanned = 0;
@@ -776,6 +886,29 @@ public sealed class ModCompiler : IModCompiler
                     $"(of {scanned} scanned), {mips.Count} distinct mip(s) encoded, " +
                     $"{found.Sum(f => f.Item2.Weight) / 1024} KB of edits");
     }
+
+    /// <summary>
+    /// Hiro's holster's picture, never quite his sword's: one dot of it is another. ⚠ A picture in the running game is known by
+    /// what is in it (<see cref="LiveLooksFile.Picture"/>), and a sword and its holster mostly come in the same one: the two are
+    /// picked apart in the Inventory, so changing one would change the other.
+    /// </summary>
+    static byte[] Apart(string slot, byte[] dxt1)
+    {
+        // (the first dot's two bits: the other of the block's two colours)
+        if (slot == "Holster" && dxt1.Length >= 8) dxt1[4] = (byte)(dxt1[4] & ~3 | ((dxt1[4] & 1) == 0 ? 1 : 0));
+        return dxt1;
+    }
+
+    /// <summary>
+    /// The pictures the game draws see-through (clear texels, the way DXT1 has them): a mod's is cut out (<see cref="Rgba.CutOut"/>)
+    /// and written with its clear texels (the author 2026-12-21: Suzume's sign had a "black outline where it should be transparent").
+    /// </summary>
+    /// <remarks>
+    /// Measured in the game's own (C12): Hat_Sign_01 is 79% clear. Club_Samurai_Large_02_WPN (Hammer2) is 39% "clear" but EVERY
+    /// block of it is written that way, which reads as where it shines rather than holes, so it is left solid; the ninjas'
+    /// own pictures are 0-4% (stray texels).
+    /// </remarks>
+    public static readonly HashSet<string> CutOutSlots = new(StringComparer.Ordinal) { "HatSign" };
 
     /// <summary>Entry name meaning "this override replaces the whole file, not an entry in it".</summary>
     public const string WholeFile = "*";
@@ -843,7 +976,15 @@ public sealed class CompileCache(string dir, IModCompiler compiler)
     // "o": what else in the game looks like the ninjas' things no longer changes with them (OwnItems)
     string Key(ModPackage m, ArchiveInventory inv) =>
         $"{m.Id}.{m.ContentHash}.{inv.Fingerprint}.v{compiler.Version}" + (m.Manifest?.changes?.meshes is { Count: > 0 } ? WithModels : "")
-        + (m.Manifest?.changes is { } c && (c.meshes is { Count: > 0 } || c.textures is { Count: > 0 }) ? WithOwn : "");
+        + (m.Manifest?.changes is { } c && (c.meshes is { Count: > 0 } || c.textures is { Count: > 0 }) ? WithOwn : "")
+        // "h1": the holster's picture is told from the sword's (ModCompiler.Apart)
+        + (m.Manifest?.changes?.textures?.Any(t => t.slot == "Holster") == true ? "h1" : "")
+        // "s1": new sounds (a launcher from before them kept this mod without them)
+        + (m.Manifest?.changes?.sounds is { Count: > 0 } ? "s1" : "")
+        // "c1": the hat sign is see-through where it should be (ModCompiler.CutOutSlots)
+        + (m.Manifest?.changes?.textures?.Any(t => ModCompiler.CutOutSlots.Contains(t.slot)) == true ? "c1" : "")
+        // "u": ninjas with a side of their picture each (Unmirror)
+        + (m.Manifest?.changes?.unmirror is { Count: > 0 } ? $"u{Unmirror.Version}" : "");
 
     const string WithModels = "m3";
     static readonly string WithOwn = $"o{OwnItems.Version}";

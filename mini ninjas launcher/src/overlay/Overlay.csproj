@@ -39,16 +39,31 @@
          dependencies, so it compiles into the native build unchanged. -->
     <Compile Include="../shared/ServersPage.cs" />
     <Compile Include="../shared/ZipWrite.cs" />
+    <!-- is this the ninja.exe all our addresses are for? The launcher asks the same before it starts the game -->
+    <Compile Include="../shared/GameExe.cs" />
     <Compile Include="../shared/LanFinder.cs" />
+    <!-- what the launcher leaves for the game so the Servers page has the online servers -->
+    <Compile Include="../shared/GamePass.cs" />
     <!-- the crosshairs made in the launcher: drawn by the same code there and here -->
     <Compile Include="../shared/Skins/Crosshair.cs" />
     <!-- what the Inventory changes in the running game: the launcher writes it, this reads it (Tpf/LiveDraw) -->
     <Compile Include="../../../core/LiveLooksFile.cs" />
+    <!-- the snow pile's models, pictures and shader (made by assets/3d models/snow pile/pack_for_overlay.py) -->
+    <EmbeddedResource Include="Assets/snow.bin" LogicalName="snow.bin" />
+    <EmbeddedResource Include="Assets/snowball_icon.png" LogicalName="snowball_icon.png" />
+    <EmbeddedResource Include="Assets/flask_strength_icon.png" LogicalName="flask_strength_icon.png" />
+    <EmbeddedResource Include="Assets/flask_speed_icon.png" LogicalName="flask_speed_icon.png" />
+    <EmbeddedResource Include="Assets/flask_ki_icon.png" LogicalName="flask_ki_icon.png" />
+    <EmbeddedResource Include="Assets/flask_iron_icon.png" LogicalName="flask_iron_icon.png" />
+    <EmbeddedResource Include="Assets/shadow_step_icon.png" LogicalName="shadow_step_icon.png" />
   </ItemGroup>
 
   <!-- a RELEASE overlay: `dotnet publish -c Release -p:ShipBuild=true` drops the dev-only diagnostic hooks -->
   <PropertyGroup Condition="'$(ShipBuild)'=='true'">
     <DefineConstants>$(DefineConstants);SHIP_BUILD</DefineConstants>
   </PropertyGroup>
+
+  <!-- the part that is C++ (native/): built on its own and linked into the same dll -->
+  <Import Project="native/Native.targets" />
 
 </Project>

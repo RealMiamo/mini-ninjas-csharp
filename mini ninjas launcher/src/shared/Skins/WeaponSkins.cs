@@ -20,8 +20,9 @@ namespace MiniNinjas.Launcher.Skins;
 /// <param name="DrawnLike">What its picture is found by in every level, if its own meshes are only in a few (<see cref="WeaponSkin.Donor"/>).</param>
 /// <param name="Retint">Is <paramref name="DrawnLike"/> another picture than its own (only a few levels have that)? Then its
 /// points take on the colour its own picture has, and that one is drawn with the colours of the one it gets.</param>
+/// <param name="Mobile">Not from this game: one of <see cref="MobileOutfits"/>, with a picture of its own.</param>
 public sealed record WeaponLook(string Key, string Part, string Weapon, string Name, string Level, (string Material, int Count)[] Meshes, float Tall, bool OwnPicture, float Size, Vector3 Move, int? Fittings = null,
-                                Upright? Stand = null, (string Material, int Count)[]? DrawnLike = null, bool Retint = false)
+                                Upright? Stand = null, (string Material, int Count)[]? DrawnLike = null, bool Retint = false, bool Mobile = false)
 {
     public string Id => $"game|{Key}|{Part}";
     public SkinRow Row => new(Id, Part, Name, "", "", "held", default, Id);
@@ -83,10 +84,14 @@ public static class WeaponSkins
         new("hat_paddle", "futo.weapon", "hammer", "Hat Boat Paddle", "C01", HatPaddle, 84, true, 2, new(10.8f, 16, 0.45f), Stand: PaddleStands),
         new("boat_oar", "hiro.weapon", "sword", "Boat Oar", "C06", Oar, 162, true, 0.5f, new(7.8f, 0, 0.07f), Stand: OarStands, DrawnLike: HatPaddle, Retint: true),
         new("boat_oar", "futo.weapon", "hammer", "Boat Oar", "C06", Oar, 162, true, 1, new(8f, 0, 0.45f), Stand: OarStands, DrawnLike: HatPaddle, Retint: true),
+        // the holster (the author 2026-12-16): none at all -- the paddles and most of the phone game's swords never had one --
+        // and the phone game's
+        new(MobileOutfits.NoHolster, "hiro.holster", "holster", "No Holster", "", [], 0, false, 1, Vector3.Zero),
+        .. MobileOutfits.Weapons(),
     ];
 
 
-    const string Made = "2";          // goes up when they would come out different
+    const string Made = "3";          // goes up when they would come out different
 
     static string FileOf(string appDir, WeaponLook look) => Path.Combine(appDir, "cache", "ninjas", $"{look.Weapon} as {look.Key} {Made}.weapon");
     static readonly object Gate = new();
@@ -94,6 +99,8 @@ public static class WeaponSkins
     public static WeaponSkin Get(string appDir, string gamePath, string weapon, string key)
     {
         var look = All.FirstOrDefault(l => l.Weapon == weapon && l.Key == key) ?? throw new InvalidDataException($"nothing called \"{key}\" to carry");
+        if (look.Mobile) return MobileOutfits.Weapon(appDir, look);          // (nothing to work out, nothing to keep)
+        if (key == MobileOutfits.NoHolster) return new WeaponSkin { Donor = [], Points = [], Triangles = [], Picture = new Rgba(4, 4) };
         var file = FileOf(appDir, look);
         lock (Gate)
         {
@@ -148,7 +155,7 @@ public static class WeaponSkins
                 if (look.Stand is { } stand) points = WeaponSkin.Turned(points, stand.Axis, stand.Grip);
                 points = WeaponSkin.Fit(points, look.Size, look.Move);
                 if (look.Fittings is { } metal) points = WeaponSkin.Coloured(points, points.Length / 40, metal);
-                best = new WeaponSkin { Donor = skin.Donor, Points = points, Triangles = tris, Picture = img, Fittings = look.Fittings };
+                best = new WeaponSkin { Donor = skin.Donor, Points = points, Triangles = tris, Picture = img };
             }
             if (best is not null) return best;
         }
@@ -191,7 +198,7 @@ public static class WeaponSkins
     }
 
     /// <summary>A mod that does nothing but put this in its ninja's hand, for the launch to build like any other.</summary>
-    public static string ModFile(string appDir, WeaponLook look) =>
+    public static string ModFile(string appDir, WeaponLook look) => look.Mobile ? MobileOutfits.ModFile(appDir, look) :
         // (one name for two ninjas' is two mods)
         CharacterSkins.ModFile(appDir, $"{look.Name}{(All.Count(l => l.Name == look.Name) > 1 ? " " + look.Part.Split('.')[0] : "")} {Made}", new JsonObject { ["weapons"] = new JsonObject { [look.Weapon] = look.Key } }, look.Name);
 }

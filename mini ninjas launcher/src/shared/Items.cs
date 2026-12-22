@@ -71,6 +71,21 @@ public sealed partial class Accounts
         return null;
     }
 
+    /// <summary>Every account on this PC, A to Z (the same rules as the server's list: apps/cloud/worker.js allPlayers).</summary>
+    public (PlayersPage? Page, string? Problem) AllPlayers(string letter = "", string search = "", string? after = null)
+    {
+        if (!AmAdmin) return (null, "Only an admin can do that.");
+        search = search.Trim().TrimStart('@');
+        static string First(AccountRow a) => char.ToLowerInvariant(a.Name[0]) is >= 'a' and <= 'z' and var c ? c.ToString() : "0";
+        var all = _accounts.All().Where(a => a.Name.Length > 0).OrderBy(a => a.Name.ToLowerInvariant(), StringComparer.Ordinal)
+            .Select(a => (Account: a, Profile: ProfileOf(a.Key))).Where(x => x.Profile is not null).ToList();
+        var list = all.Where(x => search.Length > 0
+            ? x.Account.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || x.Profile!.Display.Contains(search, StringComparison.OrdinalIgnoreCase)
+            : letter.Length == 0 || First(x.Account) == letter).ToList();
+        return (new PlayersPage([.. list.Select(x => new PlayerRow(x.Account, x.Profile!, IsAdmin(x.Account.Key), false))], null, list.Count, all.Count,
+            all.GroupBy(x => First(x.Account)).ToDictionary(g => g.Key, g => g.Count())), null);
+    }
+
     // ── items ───────────────────────────────────────────────────────────────────────────────
 
     public bool Owns(string account, string item) => Owned.Get(account + "|" + item) is not null;

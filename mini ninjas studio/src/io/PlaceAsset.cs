@@ -94,6 +94,41 @@ static class PlaceAsset
         return null;
     }
 
+    /// <summary>
+    /// The colour the game multiplies a material's picture by (COLO "v4DiffuseColor"), or null for none:
+    /// the grey and brown rabbits share the white one's picture, the four bombs share one grey ball.
+    /// </summary>
+    internal static (float R, float G, float B)? Tint(byte[] mat, int idx)
+    {
+        try
+        {
+            if (Material(mat, idx) is not { } m) return null;
+            for (int k = 0; k < m.Count; k++)
+            {
+                int at = m.Block + k * 12;
+                if (Tag(LE32.U(mat, at)) != "COLO") continue;
+                int v = (int)LE32.U(mat, at + 4), n = (int)(LE32.U(mat, at + 8) & 0xffff), val = -1; bool on = true; string name = "";
+                for (int j = 0; j < n; j++)
+                {
+                    int w = (int)LE32.U(mat, v + j * 12 + 4);
+                    switch (Tag(LE32.U(mat, v + j * 12)))
+                    {
+                        case "NAME": name = CStr(mat, w); break;
+                        case "ENAB": on = w != 0; break;
+                        case "VALU": if ((LE32.U(mat, v + j * 12 + 8) & 0xffff) >= 3) val = w; break;
+                    }
+                }
+                if (name != "v4DiffuseColor") continue;
+                if (!on || val < 0) return null;
+                float r = LE32.F(mat, val), g = LE32.F(mat, val + 4), b = LE32.F(mat, val + 8);
+                if (!(r >= 0 && g >= 0 && b >= 0 && r <= 8 && g <= 8 && b <= 8)) return null;
+                return Math.Abs(r - 1) + Math.Abs(g - 1) + Math.Abs(b - 1) < 0.01f ? null : (r, g, b);
+            }
+        }
+        catch { }
+        return null;
+    }
+
     static bool IsSkinned(byte[]? mat, int idx)
     {
         if (mat is null || idx == 0) return false;

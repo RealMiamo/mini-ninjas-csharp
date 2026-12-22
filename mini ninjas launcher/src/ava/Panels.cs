@@ -34,6 +34,7 @@ internal static class Panels
         "UPDATES" => Updates(w),
         "SOCIALS" => Socials(w),
         "PROFILE" => ProfilePage.Build(w),
+        "ADMIN" => AdminPage.Build(w),
         _ => Mods(w),
     };
 
@@ -116,6 +117,8 @@ internal static class Panels
 
     // ── MODS ────────────────────────────────────────────────────────────────────────────────
     static string _modFilter = "All";
+    /// <summary>The launcher's own mods are shown under All and Local (they never come from GameBanana, nor update).</summary>
+    static bool BuiltInsShown => _modFilter is not ("Community" or "Updates");
     static string _modSearch = Program.StartFind;
 
     static Control Mods(MainWindow w)
@@ -123,11 +126,77 @@ internal static class Panels
         var list = new StackPanel();
         var enabled = w.EnabledMods();
         int shown = 0;
+        // (the Updates filter with nothing left to update: back to All)
+        if (_modFilter == "Updates" && !w.Mods.OfType<JsonObject>().Any(m => (m["update"]?.ToString() ?? "").Length > 0)
+                                    && !w.Packs.OfType<JsonObject>().Any(p => (p["update"]?.ToString() ?? "").Length > 0))
+            _modFilter = "All";
 
+        // ⚠ THE LAUNCHER'S OWN MOD, first (the author 2026-12-21: "make the snowball a mod just called snowballs. Its gonna be native
+        // too the launcher"): no file, nothing to move or take out; a tick that says whether the game has snowballs
+        bool snowOn = MiniNinjas.Launcher.Api.SnowballsMod();
+        if (BuiltInsShown && (_modSearch.Length == 0 || SnowballsWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(SnowballsRow(w, snowOn));
+        }
+        bool enhOn = MiniNinjas.Launcher.Api.EnhancedMod();
+        if (BuiltInsShown && (_modSearch.Length == 0 || EnhancedWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(EnhancedRow(w, enhOn));
+        }
+        // the two flasks, each a mod of its own (the author 2026-12-22: "make sure the flasks are 2 seperate mods", "built in mods")
+        if (MiniNinjas.Launcher.Api.TestItems && BuiltInsShown && (_modSearch.Length == 0 || StrengthWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(BuiltInRow(w, MiniNinjas.Launcher.Api.FlaskStrengthMod(), "⚔", "Flask of Strength",
+                "A new potion: your weapons do 10% more damage for 20 seconds, and burn with red flames. In the console: set flaskofstrength 5 to get some, flaskofstrengthdamage to change the 10%.",
+                "flask_strength_mod", MiniNinjas.Launcher.Api.FlaskStrengthMod));
+        }
+        if (BuiltInsShown && (_modSearch.Length == 0 || SpeedWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(BuiltInRow(w, MiniNinjas.Launcher.Api.FlaskSpeedMod(), "⚡", "Flask of Speed",
+                "A new potion: you run, attack and aim your bow 10% faster for 20 seconds, and your weapon burns with blue flames. You can mix it yourself from Blue Petal + Horsetail: buy its recipe from the Tengu shop for 30 coins (once for each save slot). In the console: set flaskofspeed 5 to get some, flaskofspeedboost to change the 10%.",
+                "flask_speed_mod", MiniNinjas.Launcher.Api.FlaskSpeedMod));
+        }
+        // three more items (the author 2026-12-22: "add shadow step. add flask of ki. add flask of iron skin")
+        if (MiniNinjas.Launcher.Api.TestItems && BuiltInsShown && (_modSearch.Length == 0 || KiWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(BuiltInRow(w, MiniNinjas.Launcher.Api.FlaskKiMod(), "🍃", "Flask of Ki",
+                "A new potion: your Ki meter fills up by 10% every second for 20 seconds, and your weapon burns with green flames. In the console: set flaskofki 5 to get some, flaskofkirefill to change the 10%.",
+                "flask_ki_mod", MiniNinjas.Launcher.Api.FlaskKiMod));
+        }
+        if (MiniNinjas.Launcher.Api.TestItems && BuiltInsShown && (_modSearch.Length == 0 || IronWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(BuiltInRow(w, MiniNinjas.Launcher.Api.FlaskIronMod(), "🛡", "Flask of Iron Skin",
+                "A new potion: you take 50% less damage for 20 seconds, and your weapon burns with orange flames. In the console: set flaskofironskin 5 to get some, flaskofironskinarmor to change the 50%.",
+                "flask_iron_mod", MiniNinjas.Launcher.Api.FlaskIronMod));
+        }
+        if (MiniNinjas.Launcher.Api.TestItems && BuiltInsShown && (_modSearch.Length == 0 || StepWords.Contains(_modSearch, StringComparison.OrdinalIgnoreCase)))
+        {
+            shown++;
+            list.Children.Add(BuiltInRow(w, MiniNinjas.Launcher.Api.ShadowStepMod(), "👣", "Shadow Step",
+                "A new item: use it and you blink 6 meters ahead, the way you are going (not through walls). In the console: set shadowstep 5 to get some, shadowstepdistance to change the 6 meters.",
+                "shadow_step_mod", MiniNinjas.Launcher.Api.ShadowStepMod));
+        }
+
+        // ⚠ A PACK'S MODS GO UNDER THE PACK'S OWN ROW (ModPacks), drawn where the first of them is in the list
+        var packs = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pk in w.Packs.OfType<JsonObject>()) packs[pk["folder"]?.ToString() ?? ""] = pk;
+        var packsDrawn = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < w.Mods.Count; i++)
         {
             if (w.Mods[i] is not JsonObject mod) continue;
             var fn = mod["filename"]?.ToString() ?? "";
+            if (mod["pack"]?.ToString() is { Length: > 0 } inPack && packs.TryGetValue(inPack, out var pack))
+            {
+                if (packsDrawn.Add(inPack)) shown += PackSection(w, list, pack, inPack, enabled);
+                continue;
+            }
+            if (_modFilter == "Updates" && (mod["update"]?.ToString() ?? "").Length == 0) continue;
             var isCommunity = (mod["gb_profile_url"]?.ToString() ?? "").Length > 0;
             if (_modFilter == "Local" && isCommunity) continue;
             if (_modFilter == "Community" && !isCommunity) continue;
@@ -139,12 +208,18 @@ internal static class Panels
         if (shown == 0)
             list.Children.Add(Empty("No mods — drag a .zip here, or export one from Mod Studio."));
 
-        var filters = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,Auto,*,Auto,Auto") };
+        var filters = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,Auto,Auto,*,Auto,Auto") };
         var all = Pill("All", _modFilter == "All", () => { _modFilter = "All"; w.RefreshTab(); });
         var local = Pill("Local", _modFilter == "Local", () => { _modFilter = "Local"; w.RefreshTab(); });
         var comm = Pill("Community", _modFilter == "Community", () => { _modFilter = "Community"; w.RefreshTab(); });
         Grid.SetColumn(local, 1);
         Grid.SetColumn(comm, 2);
+        // the mods and packs GameBanana has a newer file of (ApiUpdates): a pill only while there are some
+        int updates = w.Mods.OfType<JsonObject>().Count(m => (m["pack"]?.ToString() ?? "").Length == 0 && (m["update"]?.ToString() ?? "").Length > 0)
+                    + w.Packs.OfType<JsonObject>().Count(p => (p["update"]?.ToString() ?? "").Length > 0);
+        var upd = Pill($"⬆ Updates ({updates})", _modFilter == "Updates", () => { _modFilter = "Updates"; w.RefreshTab(); });
+        upd.IsVisible = updates > 0;
+        Grid.SetColumn(upd, 3);
         // the page has a search box, and fourteen mods is already more than a glance
         var search = SearchBox(_modSearch, "Search", 160, 20);
         search.KeyUp += (_, _) =>
@@ -153,12 +228,12 @@ internal static class Panels
             _modSearch = search.Text ?? "";
             w.RefreshTab();
         };
-        Grid.SetColumn(search, 4);
+        Grid.SetColumn(search, 5);
 
-        var count = Dim($"{shown} shown, {enabled.Count} on");
+        var count = Dim($"{shown} shown, {enabled.Count + (snowOn ? 1 : 0) + (enhOn ? 1 : 0)} on");
         count.Margin = new Thickness(10, 0, 0, 0);
-        Grid.SetColumn(count, 5);
-        foreach (var c in new Control[] { all, local, comm, search, count }) filters.Children.Add(c);
+        Grid.SetColumn(count, 6);
+        foreach (var c in new Control[] { all, local, comm, upd, search, count }) filters.Children.Add(c);
 
         var filterStrip = new Border
         {
@@ -174,8 +249,407 @@ internal static class Panels
         body.Children.Add(Scroll(list));
 
         return Card("MODS", body,
+            Link("⬆ Check for updates", () => _ = w.CheckUpdates(true)),
             Link("↻ Refresh", () => { w.LoadState(); w.RefreshTab(); }),
             Link("Open mods/", () => Call(() => w.Api.open_mods_folder(), w, "open mods")));
+    }
+
+    // ── PACKS ───────────────────────────────────────────────────────────────────────────────
+    /// <summary>The packs whose mods are shown (Show N mods).</summary>
+    static readonly HashSet<string> _openPacks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// One pack (ModPacks): its own row, and under it, when it is open, a row for each of its mods.
+    /// </summary>
+    /// <remarks>
+    /// The author 2026-12-22: "on the mod itself we can have a button too show all mods under the mod". A search that finds mods
+    /// in a pack opens it to show just those. Each mod in it is an ordinary mod row: its own tick, menu and order.
+    /// </remarks>
+    /// <returns>How many of its mods it shows (0: the filter or the search left the pack out).</returns>
+    static int PackSection(MainWindow w, StackPanel list, JsonObject pack, string folder, HashSet<string> enabled)
+    {
+        var members = new List<int>();
+        for (int i = 0; i < w.Mods.Count; i++)
+            if (w.Mods[i] is JsonObject m && string.Equals(m["pack"]?.ToString(), folder, StringComparison.OrdinalIgnoreCase))
+                members.Add(i);
+        if (members.Count == 0) return 0;
+
+        var isCommunity = (pack["gb_profile_url"]?.ToString() ?? "").Length > 0;
+        if (_modFilter == "Updates" && (pack["update"]?.ToString() ?? "").Length == 0) return 0;
+        if (_modFilter == "Local" && isCommunity) return 0;
+        if (_modFilter == "Community" && !isCommunity) return 0;
+
+        // a search: the pack itself, or some of its mods
+        bool packHit = _modSearch.Length == 0 || Matches(pack, folder, _modSearch);
+        var hits = _modSearch.Length == 0 ? members
+                 : [.. members.Where(i => Matches((JsonObject)w.Mods[i]!, w.Mods[i]!["filename"]?.ToString() ?? "", _modSearch))];
+        if (!packHit && hits.Count == 0) return 0;
+        var showing = packHit ? members : hits;
+        bool open = _openPacks.Contains(folder) || (!packHit && hits.Count > 0);
+
+        var ids = members.Select(i => w.Mods[i]!["filename"]?.ToString() ?? "").Where(f => f.Length > 0).ToList();
+        list.Children.Add(PackRow(w, pack, folder, ids, enabled, open));
+        if (open)
+            for (int k = 0; k < showing.Count; k++)
+            {
+                int i = showing[k];
+                var mod = (JsonObject)w.Mods[i]!;
+                var fn = mod["filename"]?.ToString() ?? "";
+                // ▲ ▼ move it among the pack's own mods, not past whatever loose mod is next in the list
+                int up = k > 0 ? showing[k - 1] : -1, down = k < showing.Count - 1 ? showing[k + 1] : -1;
+                list.Children.Add(new Border
+                {
+                    Margin = new Thickness(26, 0, 0, 0),
+                    BorderBrush = Brush.Parse("#1AFFFFFF"),
+                    BorderThickness = new Thickness(2, 0, 0, 0),
+                    Child = ModRow(w, mod, fn, enabled.Contains(fn), i, up, down),
+                });
+            }
+        return showing.Count;
+    }
+
+    /// <summary>A pack's own row: its picture, a tick for all of it, its name and how many mods are on, and Show N mods.</summary>
+    static Control PackRow(MainWindow w, JsonObject pack, string folder, List<string> ids, HashSet<string> enabled, bool open)
+    {
+        var name = pack["name"]?.ToString() is { Length: > 0 } nm ? nm : folder;
+        int on = ids.Count(enabled.Contains);
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto,Auto,Auto") };
+
+        if (ShowThumbs(w))
+        {
+            var thumb = new Border
+            {
+                Width = 28, Height = 28, CornerRadius = new CornerRadius(5), Background = Brush.Parse("#0FFFFFFF"),
+                Margin = new Thickness(0, 0, 10, 0), ClipToBounds = true, VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = "📦", FontSize = 15, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            };
+            if (Flag(pack, "has_thumb")) _ = FillPackThumb(w, thumb, folder);
+            grid.Children.Add(thumb);
+        }
+
+        // all on: ticked; some on: the half tick; none: empty. A click turns all off when any is on, else all on.
+        var tick = new CheckBox
+        {
+            IsChecked = on == ids.Count ? true : on == 0 ? false : null,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0),
+        };
+        void Switch()
+        {
+            // (asked now, not when the row was drawn: a mod of it may have been ticked since)
+            var now = w.EnabledMods();
+            int nowOn = ids.Count(now.Contains);
+            tick.IsChecked = nowOn == ids.Count ? true : nowOn == 0 ? false : null;     // (the click flipped it: ours decides)
+            _ = SwitchPack(w, name, ids, nowOn == 0);
+        }
+        tick.Click += (_, _) => Switch();
+        Grid.SetColumn(tick, 1);
+        grid.Children.Add(tick);
+
+        var line = new WrapPanel { Orientation = Orientation.Horizontal };
+        var title = new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center };
+        title.Classes.Add("mname");
+        line.Children.Add(title);
+        if (pack["version"]?.ToString() is { Length: > 0 } ver) line.Children.Add(Mver("v" + ver));
+        if (pack["author"]?.ToString() is { Length: > 0 } auth) line.Children.Add(Mver("by " + auth));
+        line.Children.Add(Badge("pack", ""));
+        line.Children.Add(Mver($"{ids.Count} mods" + (on > 0 ? $", {on} on" : "")));
+        if (pack["update"]?.ToString() is { Length: > 0 } upd) line.Children.Add(UpdateButton(w, folder + "/", name, upd));
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(line);
+        if (OneLine(pack["desc"]?.ToString() ?? "") is { Length: > 0 } descText)
+        {
+            var desc = new TextBlock { Text = descText, Margin = new Thickness(0, 1, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            desc.Classes.Add("mdesc");
+            stack.Children.Add(desc);
+        }
+        if (GuessLine(w, pack, folder + "/") is { } guess) stack.Children.Add(guess);
+        Grid.SetColumn(stack, 2);
+        grid.Children.Add(stack);
+
+        if (pack["gb_profile_url"]?.ToString() is { Length: > 0 } gb)
+        {
+            var view = Link("View on GameBanana", () => Call(() => w.Api.open_url(gb), w, "open"));
+            view.Margin = new Thickness(10, 0, 4, 0);
+            view.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(view, 3);
+            grid.Children.Add(view);
+        }
+
+        void Toggle()
+        {
+            if (!_openPacks.Remove(folder)) _openPacks.Add(folder);
+            w.RefreshTab();
+        }
+        var show = Link(open ? "Hide mods ▴" : $"Show {ids.Count} mods ▾", Toggle);
+        show.Margin = new Thickness(10, 0, 6, 0);
+        show.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(show, 4);
+        grid.Children.Add(show);
+
+        var more = MarrButton("⋯");
+        more.VerticalAlignment = VerticalAlignment.Center;
+        more.Flyout = PackMenu(w, pack, folder, name, open, Toggle, on);
+        Grid.SetColumn(more, 5);
+        grid.Children.Add(more);
+
+        var border = new Border
+        {
+            Background = Brush.Parse("#06FFFFFF"),
+            BorderBrush = Brush.Parse("#0AFFFFFF"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(14, 8),
+            Child = grid,
+            ContextFlyout = PackMenu(w, pack, folder, name, open, Toggle, on),
+        };
+        // a click on the row opens or closes it (switching hundreds of mods on is for the tick, which asks first)
+        border.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton != MouseButton.Left || OverControl(e.Source)) return;
+            Toggle();
+        };
+        return border;
+    }
+
+    // ── UPDATES (ApiUpdates) ────────────────────────────────────────────────────────────────
+
+    /// <summary>The green Update button on a mod's or a pack's name line: "⬆ Update · v1.1, Dec 22, 3 MB".</summary>
+    static Control UpdateButton(MainWindow w, string id, string name, string what)
+    {
+        var b = new Button
+        {
+            Content = "⬆ Update · " + what,
+            FontSize = 11, Padding = new Thickness(8, 1), Margin = new Thickness(8, 0, 0, 0),
+            Background = Brush.Parse("#FF2E7D32"), Foreground = Brushes.White, BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTip.SetTip(b, "Download the newer file from GameBanana. What is on and worn of it stays so; the old one goes to the Recycle Bin.");
+        b.Click += async (_, _) => await UpdateMod(w, id, name, b);
+        return b;
+    }
+
+    /// <summary>One mod or pack to its newest file (Api.update_mod), from the Mods tab or Browse.</summary>
+    static async Task UpdateMod(MainWindow w, string id, string name, Button? b)
+    {
+        if (!_installing.Add("update:" + id)) { w.SetStatus("That one is still updating…"); return; }
+        if (b is not null) b.IsEnabled = false;
+        w.SetStatus($"Updating {name}…");
+        JsonObject? res;
+        try { res = Obj(await w.Api.update_mod(id)); }
+        finally { _installing.Remove("update:" + id); }
+        w.SetStatusLast(Ok(res)
+            ? $"{name} is the newest version now: what was on and worn of it still is, and the old one is in the Recycle Bin. Press Launch to play it."
+            : "The update did not work: " + (res?["error"]?.ToString() ?? "no answer"));
+        w.LoadState();
+        w.RefreshTab();
+    }
+
+    /// <summary>
+    /// A mod nobody linked that has the name of a GameBanana submission: "Is this the one?", asked once. Yes links it, so
+    /// its updates are checked from then on; No never asks about that one again.
+    /// </summary>
+    static Control? GuessLine(MainWindow w, JsonObject mod, string id)
+    {
+        var gb = mod["gb_guess_id"]?.ToString() ?? "";
+        if (gb.Length == 0) return null;
+        var line = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0) };
+        var by = mod["gb_guess_author"]?.ToString() is { Length: > 0 } a ? " by " + a : "";
+        line.Children.Add(new TextBlock
+        {
+            Text = $"Is this “{mod["gb_guess_name"]}”{by} on GameBanana?",
+            FontSize = 11.5, Foreground = Brush.Parse("#B3FFFFFF"), VerticalAlignment = VerticalAlignment.Center,
+        });
+        async Task Answer(bool yes)
+        {
+            var r = Obj(await w.Api.answer_gb_guess(id, gb, yes));
+            w.SetStatusLast(!Ok(r) ? r?["error"]?.ToString() ?? "That did not work."
+                : !yes ? "Noted: it won't be asked again."
+                : r?["update"]?.GetValue<bool>() == true ? "Linked to GameBanana, and it has a newer version: press Update on its row."
+                : "Linked to GameBanana: its updates are checked from now on.");
+            w.LoadState();
+            w.RefreshTab();
+        }
+        var yesLink = Link("Yes, that's it", () => _ = Answer(true));
+        yesLink.Margin = new Thickness(8, 0, 0, 0);
+        var noLink = Link("No", () => _ = Answer(false));
+        noLink.Margin = new Thickness(6, 0, 0, 0);
+        line.Children.Add(yesLink);
+        line.Children.Add(noLink);
+        return line;
+    }
+
+    /// <summary>
+    /// A whole pack on or off. On asks first: a pack of skins all going on at once dresses every ninja in all of them,
+    /// the last one winning (the Weapons and Skins pack's own readme: "Do not switch skin sets on in the MODS tab").
+    /// </summary>
+    static async Task SwitchPack(MainWindow w, string name, List<string> ids, bool on)
+    {
+        if (on && ids.Count > 1 && !await ConfirmDialog.Ask(w, $"Switch on all {ids.Count} mods in {name}?",
+                "Every mod in the pack goes on at once. Skins all go on together and the last one wins. To wear just one, "
+                + "pick it in the Inventory, or open the pack with Show mods and tick the ones you want.", "Switch all on"))
+        {
+            w.RefreshTab();
+            return;
+        }
+        w.SetEnabled(ids, on);
+        w.SetStatus($"{(on ? "On" : "Off")}: all {ids.Count} mods in {name}");
+        w.RefreshTab();
+    }
+
+    static MenuFlyout PackMenu(MainWindow w, JsonObject pack, string folder, string name, bool open, Action toggle, int on)
+    {
+        var menu = new MenuFlyout();
+        menu.Items.Add(new MenuItem { Header = name, IsEnabled = false });
+        menu.Items.Add(Item(open ? "Hide its mods" : "Show its mods", toggle));
+        menu.Items.Add(Item("Open its folder", () => Call(() => w.Api.open_pack_folder(folder), w, "open the folder")));
+        menu.Items.Add(Item("About", () => AboutPack(w, pack, folder, name)));
+        if (pack["gb_profile_url"]?.ToString() is { Length: > 0 } gb)
+            menu.Items.Add(Item("View on GameBanana", () => Call(() => w.Api.open_url(gb), w, "open")));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(Item("Delete pack…", async () =>
+        {
+            if (!await ConfirmDialog.Ask(w, "Delete this pack?",
+                    $"{name}\nmods/{folder}\n\nThe pack's folder, with all {pack["count"]} of its mods, goes to the Recycle Bin. The game itself is not touched."
+                    // ⚠ SAY WHAT GOES OFF WITH IT: deleting the pack that held 26 worn skins undressed every ninja (the author 2026-12-22)
+                    + (on > 0 ? $"\n\n{on} of its mods are on, and what you wear of them in the Inventory: they go off with it." : ""),
+                    "Delete"))
+                return;
+            var res = Obj(Call(() => w.Api.delete_mod(folder + "/"), w, "delete"));
+            w.SetStatus(Ok(res) ? $"Deleted {name} (it is in the Recycle Bin)." : res?["error"]?.ToString() ?? "That did not delete.");
+            _openPacks.Remove(folder);
+            w.LoadState();
+            w.RefreshTab();
+        }));
+        return menu;
+    }
+
+    static void AboutPack(MainWindow w, JsonObject pack, string folder, string name)
+    {
+        string Row(string key) => pack[key]?.ToString() is { Length: > 0 } v ? v : "—";
+        var body = new StackPanel { Spacing = 6 };
+        foreach (var (k, v) in new (string K, string V)[]
+                 {
+                     ("Pack", name), ("Folder", "mods/" + folder), ("Mods in it", Row("count")),
+                     ("Version", Row("version")), ("Author", Row("author")),
+                 })
+        {
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("110,*") };
+            var key = new TextBlock { Text = k, Foreground = Brush.Parse("#73FFFFFF"), FontSize = 12 };
+            var val = new TextBlock { Text = v, Foreground = Brush.Parse("#E6FFFFFF"), FontSize = 12, TextWrapping = TextWrapping.Wrap };
+            Grid.SetColumn(val, 1);
+            row.Children.Add(key);
+            row.Children.Add(val);
+            body.Children.Add(row);
+        }
+        if (pack["desc"]?.ToString() is { Length: > 0 } d)
+            body.Children.Add(new TextBlock { Text = d, Foreground = Brush.Parse("#A6FFFFFF"), FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) });
+        Box(w, name, body, 480, 300);
+    }
+
+    /// <summary>A pack's picture into its 28px frame (decoded small: a cover picture is often a big one).</summary>
+    static async Task FillPackThumb(MainWindow w, Border frame, string folder)
+    {
+        try
+        {
+            var res = await Task.Run(() => Obj(w.Api.get_pack_thumb(folder)));
+            if (Ok(res) && res?["data_uri"]?.ToString() is { Length: > 0 } uri)
+            {
+                var comma = uri.IndexOf(',');
+                var bytes = Convert.FromBase64String(comma >= 0 ? uri[(comma + 1)..] : uri);
+                frame.Child = new Image
+                {
+                    Stretch = Stretch.UniformToFill,
+                    Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(new MemoryStream(bytes), 56),
+                };
+            }
+        }
+        catch { }
+    }
+
+    const string SnowballsWords = "snowballs snowball snow pile built in";
+    const string EnhancedWords = "vanilla enhanced potion potions flask ginseng samurai healing brew gourd strange burp burping fish koi arrow shield unstable energy crystal flaming oil fire built in";
+    const string StrengthWords = "flask of strength potion damage stronger red flames set flaskofstrength built in";
+    const string SpeedWords = "flask of speed potion faster run attack aim bow shun blue flames set flaskofspeed recipe blue petal horsetail mix built in";
+    const string KiWords = "flask of ki potion ki meter refill fill magic green flames set flaskofki built in";
+    const string IronWords = "flask of iron skin potion armor armour less damage defense defence tank orange flames set flaskofironskin built in";
+    const string StepWords = "shadow step blink teleport dash jump ahead meters item set shadowstep built in";
+
+    /// <summary>
+    /// The built-in Snowballs mod's row: what the game's console does with snow piles and snowballs, on or off
+    /// (<c>snowballs_mod</c>; the game hears it as MN_SNOWBALLS). Only for Modded: Vanilla has none, Vanilla++ always has them.
+    /// </summary>
+    static Control SnowballsRow(MainWindow w, bool on) => BuiltInRow(w, on, "❄", "Snowballs",
+        "Snow piles and snowballs: type snowpile in the console, take snowballs from the pile and throw them at samurai.",
+        "snowballs_mod", MiniNinjas.Launcher.Api.SnowballsMod);
+
+    /// <summary>
+    /// The built-in Vanilla Enhanced mod's row (the author 2026-12-21): the game's own things looking a little better, made in
+    /// the level files at the Launch (<c>enhanced_mod</c>; MiniNinjas.Mods.Potions). Vanilla++ always has it.
+    /// </summary>
+    static Control EnhancedRow(MainWindow w, bool on) => BuiltInRow(w, on, "⚗", "Vanilla Enhanced",
+        "The game's own things, a little better: the Flask of Strong Ginseng is yellow, and seven potions have models of their own, on the ground and in the hand: a sake gourd, a toadstool bottle, a fizzing jug, a koi, a bottle with a shield, a caged crystal and a burning flask.",
+        "enhanced_mod", MiniNinjas.Launcher.Api.EnhancedMod);
+
+    /// <summary>A mod that is the launcher's own: no file, nothing to move or take out, a tick kept in the config.</summary>
+    static Control BuiltInRow(MainWindow w, bool on, string icon, string title, string what, string configKey, Func<bool> isOn)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*") };
+        if (ShowThumbs(w))
+        {
+            var thumb = new Border
+            {
+                Width = 28, Height = 28, CornerRadius = new CornerRadius(5), Background = Brush.Parse("#0FFFFFFF"),
+                Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = icon, FontSize = 16, Foreground = Brush.Parse("#E6FFFFFF"),
+                                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            };
+            grid.Children.Add(thumb);
+        }
+        var tick = new CheckBox { IsChecked = on, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        tick.IsCheckedChanged += (_, _) =>
+        {
+            bool want = tick.IsChecked == true;
+            if (isOn() == want) return;
+            w.Config[configKey] = want;
+            w.SaveConfig();
+            w.SetStatus($"{(want ? "On" : "Off")}: {title}" + (w.PlayModeKey == "modded" ? " (from the next Launch)" : " (for Modded: "
+                        + MainWindow.PlayModes.First(p => p.Key == w.PlayModeKey).Name + " decides by itself)"));
+            w.RefreshTab();
+        };
+        Grid.SetColumn(tick, 1);
+        grid.Children.Add(tick);
+
+        var line = new WrapPanel { Orientation = Orientation.Horizontal };
+        var name = new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center };
+        name.Classes.Add("mname");
+        line.Children.Add(name);
+        line.Children.Add(Badge("built in", ""));
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(line);
+        var desc = new TextBlock
+        {
+            Text = what,
+            Margin = new Thickness(0, 1, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        desc.Classes.Add("mdesc");
+        stack.Children.Add(desc);
+        Grid.SetColumn(stack, 2);
+        grid.Children.Add(stack);
+
+        var border = new Border
+        {
+            Background = Brushes.Transparent,
+            BorderBrush = Brush.Parse("#0AFFFFFF"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(14, 8),
+            Child = grid,
+        };
+        // click anywhere on the row to switch it (as the other rows)
+        border.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton != MouseButton.Left || OverControl(e.Source)) return;
+            tick.IsChecked = tick.IsChecked != true;
+        };
+        return border;
     }
 
     /// <summary>
@@ -187,7 +661,8 @@ internal static class Panels
     /// writes them as .mver spans straight after the name, and the badges follow them. Putting
     /// them in a separate column was my invention and read as a different interface.
     /// </remarks>
-    static Control ModRow(MainWindow w, JsonObject mod, string filename, bool on, int index)
+    /// <param name="up">Where ▲ moves it (a mod in a pack: the pack's mod before it); -2 = the one before in the list.</param>
+    static Control ModRow(MainWindow w, JsonObject mod, string filename, bool on, int index, int up = -2, int down = -2)
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto,Auto") };
 
@@ -245,6 +720,8 @@ internal static class Panels
         if (mod["version"]?.ToString() is { Length: > 0 } ver) line.Children.Add(Mver("v" + ver));
         if (mod["author"]?.ToString() is { Length: > 0 } auth) line.Children.Add(Mver("by " + auth));
         foreach (var b in Badges(mod)) line.Children.Add(b);
+        if (mod["update"]?.ToString() is { Length: > 0 } upd)
+            line.Children.Add(UpdateButton(w, filename, mod["name"]?.ToString() ?? filename, upd));
 
         var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         stack.Children.Add(line);
@@ -255,6 +732,7 @@ internal static class Panels
             desc.Classes.Add("mdesc");
             stack.Children.Add(desc);
         }
+        if (GuessLine(w, mod, filename) is { } guess) stack.Children.Add(guess);
         Grid.SetColumn(stack, 2);
         grid.Children.Add(stack);
 
@@ -276,10 +754,11 @@ internal static class Panels
         var more = MarrButton("⋯");
         more.Flyout = ModMenu(w, mod, filename);
         arrows.Children.Add(more);
-        foreach (var (glyph, target) in new[] { ("▲", index - 1), ("▼", index + 1) })
+        foreach (var (glyph, target) in new[] { ("▲", up == -2 ? index - 1 : up), ("▼", down == -2 ? index + 1 : down) })
         {
             int to = target;
             var a = MarrButton(glyph);
+            a.IsEnabled = to >= 0;
             a.Click += (_, _) => w.MoveMod(index, to);
             arrows.Children.Add(a);
         }
@@ -371,7 +850,7 @@ internal static class Panels
     /// knob is VerticalContentAlignment, and the height has to be fixed or centring has nothing
     /// to centre within.
     /// </remarks>
-    static TextBox SearchBox(string text, string watermark, double width, double radius)
+    internal static TextBox SearchBox(string text, string watermark, double width, double radius)
     {
         var box = new TextBox
         {
@@ -482,6 +961,10 @@ internal static class Panels
             else if (levelCount == 1) label = "1 level";
             outp.Add(Badge(label, ""));
         }
+
+        // the game's sounds it has new ones for (Mod Studio's Audio tab)
+        if (mod["sounds"] is JsonValue snv && snv.TryGetValue<int>(out var sn) && sn > 0)
+            outp.Add(Badge(sn == 1 ? "♪ 1 new sound" : $"♪ {sn} new sounds", ""));
 
         bool hasConsole = mod["has_console"] is JsonValue hv && hv.TryGetValue<bool>(out var h) && h;
         if (hasConsole)
@@ -1093,8 +1576,15 @@ internal static class Panels
     /// ⚠ A SHADING PACK NEVER REACHES THE MODS LIST. Saying "it is in your mods list" sent
     /// people looking in the wrong tab for something that had arrived perfectly well.
     /// </remarks>
+    /// <summary>The Browse downloads going now (their GameBanana ids).</summary>
+    static readonly HashSet<string> _installing = [];
+
     static string InstallSaid(JsonObject? res)
     {
+        if (res?["kind"]?.ToString() == "pack")
+            return $"Installed the pack {res["name"]}: {res["mods"]} mods, under one row in Mods. Press Show mods there to see them, or pick them in the Inventory."
+                 + (res["adopted"] is JsonValue av && av.TryGetValue<int>(out var ad) && ad > 0
+                     ? $" {ad} of them were in mods/ on their own already: those copies went to the Recycle Bin, and what was on or worn stays so." : "");
         if (res?["kind"]?.ToString() != "presets") return "Installed. It is in your mods list.";
         var added = (res["added"] as JsonArray)?.Count ?? 0;
         if (added == 0) return "That download had no shading presets in it.";
@@ -1199,6 +1689,7 @@ internal static class Panels
                 grid.Children.Add(page);
 
                 bool installed = (gb["installed_filename"]?.ToString() ?? "").Length > 0;
+                bool hasUpdate = installed && gb["update"] is JsonValue uv && uv.TryGetValue<bool>(out var ub) && ub;
                 // ⚠ A SHADING PACK IS NOT INSTALLED INTO mods/. It goes to the presets store, so
                 // it has no filename to be found by - and the row went on offering Install after
                 // every download, which looked like the download had done nothing.
@@ -1211,14 +1702,28 @@ internal static class Panels
                                installed || inShaders, async () =>
                 {
                     if (installed || inShaders) return;
+                    // ⚠ ONE DOWNLOAD PER MOD: a pack takes minutes, and a second click meant a second copy of it
+                    if (!_installing.Add(id)) { w.SetStatus("That one is still downloading…"); return; }
                     w.SetStatus("Installing…");
-                    var res = Obj(await w.Api.gamebanana_install(id));
-                    w.SetStatus(Ok(res) ? InstallSaid(res) : res?["error"]?.ToString() ?? "That did not install.");
+                    JsonObject? res;
+                    try { res = Obj(await w.Api.gamebanana_install(id)); }
+                    finally { _installing.Remove(id); }
+                    w.SetStatusLast(Ok(res) ? InstallSaid(res) : res?["error"]?.ToString() ?? "That did not install.");
                     w.LoadState();
                     w.RefreshTab();
                 });
                 get.Margin = new Thickness(8, 0, 0, 0);
                 actions.Children.Add(get);
+                // installed, and GameBanana has a newer file of it (ApiUpdates)
+                if (hasUpdate)
+                {
+                    var updName = gb["name"]?.ToString() ?? "it";
+                    var instId = gb["installed_filename"]?.ToString() ?? "";
+                    Button? upd = null;
+                    upd = Pill("⬆ Update", false, () => _ = UpdateMod(w, instId, updName, upd));
+                    upd.Margin = new Thickness(6, 0, 0, 0);
+                    actions.Children.Add(upd);
+                }
 
                 // the same Delete the page offers for a pack: it removes the presets it brought
                 if (inShaders)

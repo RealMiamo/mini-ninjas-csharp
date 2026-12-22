@@ -113,6 +113,7 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
                 // items and the multiplayer outfit as last heard (the check-in brings them fresh)
                 if (File.Exists(_itemsFile) && _me is { } m0) _mine = ThingsIn(JsonNode.Parse(File.ReadAllText(_itemsFile)), m0.Account.Key, mine: true);
             }
+            else GamePass.Forget();         // (nobody is logged in here: the game's online servers go with the login)
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
         _timer = new Timer(_ => CheckIn(), null, _token is null ? Timeout.Infinite : 0, 60_000);
@@ -220,6 +221,8 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
     void Forget()
     {
         _token = null;
+        GamePass.Forget();
+        _passAgain = DateTime.MinValue;
         _me = null;
         _players.Clear();
         _presence.Clear();
@@ -275,8 +278,32 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
             if (ApplyMine(body)) changed = true;
             if (!_mineLoaded && !NeedsSetup && LoadMine(token)) changed = true;
             if (changed) Changed?.Invoke();
+            KeepPass(token);
         }
         finally { Volatile.Write(ref _checking, 0); }
+    }
+
+    DateTime _passAgain = DateTime.MinValue;
+
+    /// <summary>
+    /// What the game needs for the online servers on its Servers page (<see cref="GamePass"/>): a new one every 12 hours,
+    /// while logged in. Never the login itself.
+    /// </summary>
+    void KeepPass(string token)
+    {
+        if (DateTime.UtcNow < _passAgain || NeedsSetup) return;
+        // the one from before the launcher was closed is still good
+        if (GamePass.Read() is { } have && have.Service == _base && DateTime.UtcNow - File.GetLastWriteTimeUtc(GamePass.File) < TimeSpan.FromHours(11))
+        {
+            _passAgain = DateTime.UtcNow.AddHours(1);
+            return;
+        }
+        var (status, body) = Call("POST", "/v1/game/pass", new JsonObject(), token);
+        // (404: the service doesn't have game servers yet)
+        _passAgain = DateTime.UtcNow + (status == 200 ? TimeSpan.FromHours(12) : status == 404 ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(5));
+        if (status != 200 || _token != token) return;
+        GamePass.Write(_base, S(body?["pass"]));
+        if (_token != token) GamePass.Forget();     // (logged out just now)
     }
 
     /// <summary>Is a Mini Ninjas running? (Only its name is looked at, as on the profile page.)</summary>
@@ -356,6 +383,13 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
         return null;
     }
 
+    public string? WaitForPicture(ProfileRow p)
+    {
+        if (p.Picture.Length == 0 || !PicturePattern().IsMatch(p.Picture)) return null;
+        var f = Path.Combine(_pictures, p.Picture + ".img");
+        return File.Exists(f) || _token is { } token && Download(p.Picture, token) ? f : null;
+    }
+
     void Fetch(string name)
     {
         var token = _token;
@@ -373,13 +407,33 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
         try
         {
             var bytes = Convert.FromBase64String(S(body?["data"]));
-            if (bytes.Length == 0) return false;
+            if (bytes.Length == 0 || !Small(bytes)) return false;
             Directory.CreateDirectory(_pictures);
             File.WriteAllBytes(Path.Combine(_pictures, name + ".img"), bytes);
             Tidy(name);
             return true;
         }
         catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>
+    /// A PNG or JPEG of at most 2048 x 2048, by its header. ⚠ Another player's picture is never opened unchecked: a file of
+    /// a few KB can say it is 30000 pixels wide, and opening it would take gigabytes (the launcher makes 256 x 256 ones).
+    /// </summary>
+    static bool Small(byte[] b)
+    {
+        const int Max = 2048;
+        int W(int at) => b[at] << 8 | b[at + 1];
+        if (b.Length > 24 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G')      // the size is in the first chunk, IHDR
+            return b[12] == 'I' && b[16] == 0 && b[17] == 0 && b[20] == 0 && b[21] == 0 && W(18) is > 0 and <= Max && W(22) is > 0 and <= Max;
+        if (b.Length < 4 || b[0] != 0xFF || b[1] != 0xD8) return false;
+        for (int i = 2; i + 9 < b.Length && b[i] == 0xFF;)                                    // JPEG: marker by marker to the frame
+        {
+            if (b[i + 1] == 0xFF) { i++; continue; }
+            if (b[i + 1] is >= 0xC0 and <= 0xCF and not 0xC4 and not 0xC8 and not 0xCC) return W(i + 5) is > 0 and <= Max && W(i + 7) is > 0 and <= Max;
+            i += 2 + W(i + 2);
+        }
+        return false;
     }
 
     /// <summary>A player's older pictures go once the new one is here.</summary>
@@ -739,6 +793,56 @@ public sealed partial class OnlineAccounts : IAccounts, IDisposable
         if (Me is null || _token is not { } token) return "Log in first.";
         var (status, body) = Call("PUT", "/v1/admin/server", new JsonObject { ["open"] = open }, token);
         return status == 200 ? null : Words(status, body);
+    }
+
+    public (PlayersPage? Page, string? Problem) AllPlayers(string letter = "", string search = "", string? after = null)
+    {
+        if (Me is null || _token is not { } token) return (null, "Log in first.");
+        var ask = search.Trim().Length > 0 ? "q=" + Uri.EscapeDataString(search.Trim()) : "letter=" + Uri.EscapeDataString(letter);
+        if (after is not null) ask += "&after=" + Uri.EscapeDataString(after);
+        var (status, body) = Call("GET", "/v1/admin/players?" + ask, token: token, seconds: 15);
+        if (status == 404) return (null, "The accounts server doesn't have the list of players yet. It comes with the server's next update.");
+        if (status != 200 || body?["players"] is not JsonArray players) return (null, Words(status, body));
+        int I(string k) => body[k] is JsonValue v && v.TryGetValue<int>(out var i) ? i : 0;
+        var rows = new List<PlayerRow>();
+        foreach (var x in players)
+            if (Read(x) is { } m)
+            {
+                if (m.Account.Name.Length > 0) _players[m.Account.Key] = m;      // (so a click opens their page at once)
+                rows.Add(new PlayerRow(m.Account, m.Profile, m.Admin, m.Banned));
+            }
+        var letters = new Dictionary<string, int>();
+        if (body["letters"] is JsonObject o)
+            foreach (var (k, v) in o) if (v is JsonValue n && n.TryGetValue<int>(out var i)) letters[k] = i;
+        return (new PlayersPage(rows, S(body["next"]) is { Length: > 0 } next ? next : null, I("total"), I("all"), letters), null);
+    }
+
+    // ── the online game servers (admins; the author 2026-12-16) ──
+    static GameServerRow ServerIn(JsonNode? x)
+    {
+        int I(string k) => x?[k] is JsonValue v && v.TryGetValue<int>(out var i) ? i : 0;
+        return new GameServerRow(S(x?["id"]), S(x?["name"]), S(x?["access"]) == "everyone", S(x?["level"]),
+            S(x?["wantLevel"]) is { Length: > 0 } want ? want : S(x?["level"]), I("players"), I("max"),
+            x?["up"] is JsonValue u && u.TryGetValue<bool>(out var up) && up, D(x?["beat"]));
+    }
+
+    public (List<GameServerRow>? Servers, string? Problem) GameServers()
+    {
+        if (Me is null || _token is not { } token) return (null, "Log in first.");
+        var (status, body) = Call("GET", "/v1/admin/game-servers", token: token);
+        if (status == 404) return ([], null);       // (the service doesn't have them yet)
+        if (status != 200 || body?["servers"] is not JsonArray all) return (null, Words(status, body));
+        return ([.. all.Select(ServerIn).Where(s => s.Id.Length > 0)], null);
+    }
+
+    public (GameServerRow? Server, string? Problem) ChangeGameServer(string id, bool? everyone = null, string? level = null)
+    {
+        if (Me is null || _token is not { } token) return (null, "Log in first.");
+        var b = new JsonObject();
+        if (everyone is { } e) b["access"] = e ? "everyone" : "admins";
+        if (level is not null) b["level"] = level;
+        var (status, body) = Call("PUT", "/v1/admin/game-servers/" + id, b, token);
+        return status == 200 && body?["server"] is { } s ? (ServerIn(s), null) : (null, Words(status, body));
     }
 
     // ── deleting the account (the author 2026-12-14: "let players delete their profile") ──

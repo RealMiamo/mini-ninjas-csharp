@@ -34,16 +34,35 @@ public static class Protocol
     public const int MaxPlayers = 100;
     public const int TickHz = 20;               // the DEFAULT; each session carries its own
     public const int MinTickHz = 5;
-    public const int MaxTickHz = 60;
+    public const int MaxTickHz = 64;            // The author 2026-12-16: "we would need 64 tick"
     public const double PlayerTimeout = 5.0;    // a crashed copy must not hold a slot
     public const double Heartbeat = 2.0;        // how often the registry entry is refreshed
     public const int DiscoveryPort = 27960;
     public static readonly byte[] DiscoveryMagic = Encoding.ASCII.GetBytes("MNMP?");
 }
 
+/// <summary>
+/// Who may join an ONLINE server (online/OnlineGate.cs). A server without one lets anybody in: this PC's and
+/// the home network's need no account, ever.
+/// </summary>
+public interface IJoinGate
+{
+    /// <summary>
+    /// Whose ticket is it? Answers once, at once or later from another thread; says nothing while the same ticket
+    /// is being asked about already. ⚠ Must not wait: it is called on the socket's thread.
+    /// </summary>
+    void Ask(IPEndPoint from, string ticket, Action<JoinVerdict> answer);
+}
+
+/// <param name="Why">What the player is told when they don't get in.</param>
+/// <param name="NewTicket">A new ticket may work (this one is unknown or used up).</param>
+public sealed record JoinVerdict(bool In, string Account = "", string Name = "", bool Admin = false, string Why = "", bool NewTicket = false);
+
 public sealed class Player
 {
     public required string Name { get; init; }
+    /// <summary>Their account, on an online server; "" everywhere else.</summary>
+    public string Account { get; init; } = "";
     public required string Key { get; init; }
     public IPEndPoint Addr { get; set; } = new(IPAddress.Any, 0);
     public double Seen { get; set; }
@@ -51,6 +70,15 @@ public sealed class Player
     public bool Brain { get; set; }
     /// <summary>Whatever the client sent in `pos` -- field names unknown to this server.</summary>
     public Dictionary<string, JsonNode?> State { get; } = new();
+    /// <summary>The hits this copy has told of ("ehit": its own number -> the health after, -1 = not counted).</summary>
+    public Dictionary<long, double> Hits { get; } = new();
+    private readonly Queue<long> _hitOrder = new();
+    public void RememberHit(long n, double hp)
+    {
+        if (!Hits.TryAdd(n, hp)) return;
+        _hitOrder.Enqueue(n);
+        while (_hitOrder.Count > 600) Hits.Remove(_hitOrder.Dequeue());
+    }
 }
 
 /// <summary>One server's whole state. Guarded by its own lock: the UI reads it while the socket
@@ -95,7 +123,7 @@ public sealed class Session
         return null;
     }
 
-    public int? Join(IPEndPoint addr, string? name)
+    public int? Join(IPEndPoint addr, string? name, string account = "")
     {
         // ⚠ A client that re-asks (its `joined` was lost, or two asks were in flight) must get the
         // SAME slot back. Handing it a second one locks the other copy out of the session.
@@ -111,11 +139,27 @@ public sealed class Session
             if (nm.Length > 24) nm = nm[..24];
             Players[pid] = new Player
             {
-                Name = nm, Key = Guid.NewGuid().ToString("N")[..8], Addr = addr, Seen = Now,
+                Name = nm, Key = Guid.NewGuid().ToString("N")[..8], Addr = addr, Seen = Now, Account = account,
             };
             return pid;
         }
         return null;
+    }
+
+    /// <summary>
+    /// Everything stands again: samurai, barrels, doors. For an always-on server once everybody has left, or the
+    /// next player walks into a level somebody else emptied yesterday.
+    /// </summary>
+    public void Fresh()
+    {
+        foreach (var lvl in EnemyLevels()) RespawnEnemies(lvl);     // (a new epoch: an old copy's reports don't count)
+        _breaks.Clear();
+        _doors.Clear();
+        _anims.Clear();
+        _animAt.Clear();
+        _owners.Clear();
+        _near.Clear();
+        Worlds.Clear();
     }
 
     public bool Holds(int pid, string? key) =>
@@ -167,6 +211,26 @@ public sealed class Session
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>
+    /// One hit a player landed ("ehit"): THE SERVER TAKES THE HEALTH OFF, whoever hits. Until 2026-12-16
+    /// every copy worked out the health by itself and the lowest number won, so two players hitting in
+    /// the same moment counted as one hit, and only the damage reached the others -- not the hit.
+    /// </summary>
+    /// <param name="before">Its health before the hit on the copy that landed it: used for the first hit only.</param>
+    /// <returns>Its health now, or null when there is nothing to hit (another epoch, or already dead).</returns>
+    public double? HitEnemy(int lvl, int ep, long id, long prim, double drop, double before)
+    {
+        if (id <= 0 || !double.IsFinite(drop) || !double.IsFinite(before) || drop < 0) return null;
+        if (!_enemies.TryGetValue(lvl, out var t)) _enemies[lvl] = t = (0, new());
+        if (ep != t.Ep) return null;
+        bool known = t.Hp.TryGetValue(id, out var had);
+        if (known && (had.Hp <= 0 || had.Prim != prim)) return null;
+        double hp = Math.Max(0, (known ? had.Hp : before) - drop);
+        // a hit that took nothing (a stun, a sneeze) leaves the table as it was
+        if (known || drop > 0) t.Hp[id] = (prim, hp);
+        return hp;
     }
 
     public int RespawnEnemies(int lvl)
@@ -344,6 +408,12 @@ public sealed class Session
 
     public IEnumerable<int> OwnerLevels() => _owners.Keys.ToList();
 
+    /// <summary>
+    /// A number a client sent, or NaN. ⚠ NEVER GetValue ON WHAT A CLIENT SENT: a word where a number belongs throws,
+    /// and here that is later, on the server's own round, where it ended the session for everybody.
+    /// </summary>
+    private static double Number(JsonNode? n) => n is JsonValue v && v.TryGetValue<double>(out var d) ? d : double.NaN;
+
     /// <summary>The (non-brain) players whose game is on level <paramref name="lvl"/> (their "gl"), and where.</summary>
     public List<(int Pid, double X, double Y, double Z)> PlayersOn(int lvl)
     {
@@ -351,9 +421,9 @@ public sealed class Session
         foreach (var (pid, pl) in Players)
         {
             if (pl.Brain) continue;
-            if (!pl.State.TryGetValue("gl", out var g) || g is null || (int)g.GetValue<double>() != lvl) continue;
+            if (!pl.State.TryGetValue("gl", out var g) || Number(g) is var gl && (!double.IsFinite(gl) || (int)gl != lvl)) continue;
             if (!pl.State.TryGetValue("p", out var p) || p is not JsonArray a || a.Count < 3) continue;
-            double x = a[0]?.GetValue<double>() ?? double.NaN, y = a[1]?.GetValue<double>() ?? double.NaN, z = a[2]?.GetValue<double>() ?? double.NaN;
+            double x = Number(a[0]), y = Number(a[1]), z = Number(a[2]);
             if (double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(z)) l.Add((pid, x, y, z));
         }
         return l;
@@ -369,7 +439,7 @@ public sealed class Session
         foreach (var (pid, pl) in Players)
         {
             if (pl.Brain) continue;
-            if (!pl.State.TryGetValue("gl", out var g) || g is null || (int)g.GetValue<double>() != lvl) continue;
+            if (!pl.State.TryGetValue("gl", out var g) || Number(g) is var gl && (!double.IsFinite(gl) || (int)gl != lvl)) continue;
             if (pl.State.TryGetValue("hid", out var hv) && hv is JsonValue v && v.TryGetValue<double>(out var d) && d != 0) h.Add(pid);
         }
         return h;
@@ -490,10 +560,42 @@ public sealed class LocalRegistry
     }
 }
 
+/// <summary>
+/// A 1 ms sleep that takes 1 ms, on Windows (Linux does that by itself).
+/// </summary>
+/// <remarks>
+/// ⚠ WITHOUT IT Thread.Sleep(1) TAKES UP TO 16 ms, so the server's rounds came 64 times a second at most and a session at
+/// 60 sent every second one: 32 updates a second. And ⚠ asking is not enough on Windows 11: it ignores the wish of a
+/// program whose window is minimized or covered, which is the server window behind a game, so that is switched off too.
+/// </remarks>
+static class FineTimer
+{
+    [System.Runtime.InteropServices.DllImport("winmm.dll")]
+    static extern uint timeBeginPeriod(uint ms);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool SetProcessInformation(IntPtr process, int what, uint[] info, int size);
+
+    static int _asked;
+
+    public static void Ask()
+    {
+        if (!OperatingSystem.IsWindows() || Interlocked.Exchange(ref _asked, 1) == 1) return;
+        try
+        {
+            timeBeginPeriod(1);
+            // ProcessPowerThrottling {version 1, control: IGNORE_TIMER_RESOLUTION, state: off}
+            SetProcessInformation(GetCurrentProcess(), 4, [1, 4, 0], 12);
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { }
+    }
+}
+
 /// <summary>The socket loop. Start it, stop it, change its level; it reports what happens.</summary>
 public sealed class SessionServer : IDisposable
 {
-    private readonly LocalRegistry _registry = new();
+    private readonly LocalRegistry? _registry;
     private Socket? _sock, _disc;
     private Thread? _thread;
     private volatile bool _running;
@@ -502,7 +604,12 @@ public sealed class SessionServer : IDisposable
     public Session Session { get; }
     public int Port { get; private set; }
     public bool Running => _running;
-    public string RegistryDir => _registry.Dir;
+    public string RegistryDir => _registry?.Dir ?? "";
+
+    /// <summary>Set on an online server: nobody joins without a ticket it accepts.</summary>
+    public IJoinGate? JoinGate { get; init; }
+    /// <summary>Online: when the last player left; -1 while somebody is in, 0 when it is as new.</summary>
+    private double _emptySince;
 
     // ---- the tap -------------------------------------------------------------------------
     //
@@ -616,7 +723,17 @@ public sealed class SessionServer : IDisposable
     /// <summary>Log lines, for the window or the console. Raised from the socket thread.</summary>
     public event Action<string>? Log;
 
-    public SessionServer(Session session) => Session = session;
+    /// <param name="listed">
+    /// Show it in this computer's own list and answer the home network. Not for an online server: its list is the
+    /// launcher's service, and the machine it runs on has no game.
+    /// </param>
+    public SessionServer(Session session, bool listed = true)
+    {
+        Session = session;
+        if (listed) _registry = new LocalRegistry();
+    }
+
+    private void Publish() => _registry?.Publish(Session.Entry(_host, Port));
 
     private void Say(string s) { Log?.Invoke(s); FileLog(s); }
 
@@ -624,16 +741,25 @@ public sealed class SessionServer : IDisposable
     /// <summary>
     /// server.log next to the exe: what the window shows, plus the samurai brain's state every 5 s.
     /// ⚠ The window alone could not be read after a test -- a 47 s silence on 2026-11-24 had no record.
+    /// An always-on server writes for months: past 20 MB the file starts over, and the one before is kept.
     /// </summary>
     public static void FileLog(string s)
     {
         try
         {
             lock (_fileGate)
-                File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "server.log"), $"{DateTime.Now:HH:mm:ss.fff}  {s}{Environment.NewLine}");
+            {
+                var path = Path.Combine(LogDir, "server.log");
+                if (++_fileLines % 500 == 0 && new FileInfo(path) is { Exists: true, Length: > 20_000_000 })
+                    File.Move(path, Path.Combine(LogDir, "server.old.log"), overwrite: true);
+                File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff}  {s}{Environment.NewLine}");
+            }
         }
         catch { }
     }
+    static long _fileLines;
+    /// <summary>Where server.log goes: next to the exe unless told otherwise.</summary>
+    public static string LogDir { get; set; } = AppContext.BaseDirectory;
 
     public void Start(int port)
     {
@@ -644,7 +770,7 @@ public sealed class SessionServer : IDisposable
 
         // the discovery responder is a second, shared socket, so several servers on one machine
         // can all answer a LAN broadcast
-        try
+        if (_registry is not null) try
         {
             _disc = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             _disc.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
@@ -656,14 +782,15 @@ public sealed class SessionServer : IDisposable
         }
 
         _host = LocalHost();
+        FineTimer.Ask();
         _running = true;
         _thread = new Thread(Loop) { IsBackground = true, Name = "mp-session" };
         _thread.Start();
 
         Say($"id {Session.Id}");
         Say($"'{Session.Name}' up on port {Port}, {Session.Max} slots, level '{Session.Level}'." +
-            (_disc is null ? "  (no LAN discovery: port busy)" : ""));
-        lock (Session.Gate) _registry.Publish(Session.Entry(_host, Port));
+            (_registry is null ? "  (online)" : _disc is null ? "  (no LAN discovery: port busy)" : ""));
+        lock (Session.Gate) Publish();
     }
 
     public void Stop()
@@ -680,7 +807,27 @@ public sealed class SessionServer : IDisposable
     }
 
     /// <summary>Remove this server from the browser's list without waiting for it to go stale.</summary>
-    public void Forget() => _registry.Forget(Session.Id);
+    public void Forget() => _registry?.Forget(Session.Id);
+
+    /// <summary>These accounts may not be in here (any more): out, with the reason. (Online servers.)</summary>
+    public void Kick(IEnumerable<string> accounts, string why)
+    {
+        var gone = accounts.Where(a => a.Length > 0).ToHashSet();
+        if (gone.Count == 0) return;
+        lock (Session.Gate)
+            foreach (var (pid, pl) in Session.Players.Where(kv => gone.Contains(kv.Value.Account)).ToList())
+            {
+                Send(new JsonObject { ["t"] = "no", ["why"] = why }, pl.Addr);
+                Session.Players.Remove(pid);
+                Say($"{pl.Name} was sent out: {why}");
+            }
+    }
+
+    /// <summary>The accounts of everybody in it. (Online servers.)</summary>
+    public List<string> Accounts()
+    {
+        lock (Session.Gate) return Session.Players.Values.Select(p => p.Account).Where(a => a.Length > 0).Distinct().ToList();
+    }
 
     /// <summary>Move the session to another level and tell everyone who is in it.</summary>
     public void SetLevel(string level, string who = "the window")
@@ -692,7 +839,7 @@ public sealed class SessionServer : IDisposable
             if (!Session.Levels.Contains(Session.Level)) Session.Levels.Add(Session.Level);
             foreach (var pl in Session.Players.Values)
                 Send(new JsonObject { ["t"] = "level", ["level"] = Session.Level }, pl.Addr);
-            if (_running) _registry.Publish(Session.Entry(_host, Port));
+            if (_running) Publish();
         }
         Say($"the session moved to '{Session.Level}' ({who}).");
     }
@@ -728,7 +875,7 @@ public sealed class SessionServer : IDisposable
             Session.TickHz = hz;
             foreach (var pl in Session.Players.Values)
                 Send(new JsonObject { ["t"] = "tick", ["tick"] = hz }, pl.Addr);
-            if (_running) _registry.Publish(Session.Entry(_host, Port));
+            if (_running) Publish();
         }
         Say($"tick rate is now {hz}/s.");
     }
@@ -750,9 +897,23 @@ public sealed class SessionServer : IDisposable
         var buf = ArrayPool<byte>.Shared.Rent(Protocol.MaxPacket);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         double nextTick = 0, nextBeat = 0, nextEnemies = 0, nextBrain = 0, nextOrders = 0, nextDescribe = 0;
+        int failedInARow = 0;
         try
         {
             while (_running)
+            {
+                // ⚠ ONE FAILED ROUND IS NOT THE END. The rounds work on what the players sent, and a fault there used
+                // to stop the session for everybody in it; it is written down and the next round goes on. Only when
+                // every round fails is the session really broken.
+                try { Round(); failedInARow = 0; }
+                catch (Exception e) when (++failedInARow < 200)
+                {
+                    if (failedInARow == 1 && _failedRounds++ < 50) Say($"a round failed: {e.GetType().Name} {e.Message} {e.StackTrace?.Split('\n')[0].Trim()}");
+                    Thread.Sleep(5);
+                }
+            }
+
+            void Round()
             {
                 Drain(_sock, buf, false);
                 Drain(_disc, buf, true);
@@ -761,8 +922,12 @@ public sealed class SessionServer : IDisposable
                 if (now >= nextTick)
                 {
                     // read every pass: changing the rate takes effect on the next snapshot
-                    nextTick = now + 1000.0 / Math.Clamp(Session.TickHz, Protocol.MinTickHz,
-                                                         Protocol.MaxTickHz);
+                    // ⚠ FROM WHEN IT WAS DUE, NOT FROM NOW: every round is a little late, and counting from now
+                    // added that up -- a server asked for 60 sent 32 (measured 2026-12-16, with the coarse timer
+                    // FineTimer is about). Far behind (the PC slept), it starts over instead of catching up.
+                    double every = 1000.0 / Math.Clamp(Session.TickHz, Protocol.MinTickHz,
+                                                       Protocol.MaxTickHz);
+                    nextTick = now - nextTick > 4 * every ? now + every : nextTick + every;
                     lock (Session.Gate)
                     {
                         Session.Tick++;
@@ -794,7 +959,7 @@ public sealed class SessionServer : IDisposable
                             {
                                 var where = string.Join("; ", Session.Players.Select(kv =>
                                     $"p{kv.Key} gl={(kv.Value.State.TryGetValue("gl", out var g) ? g?.ToJsonString() : "none")} p={(kv.Value.State.TryGetValue("p", out var pp) ? pp?.ToJsonString() : "none")}{(kv.Value.State.TryGetValue("hid", out var hh) && hh?.ToJsonString() == "1" ? " HIDDEN" : "")}"));
-                                FileLog($"samurai {w.Describe()}; on this level [{string.Join(", ", on.Select(p => p.Pid))}]; all players: {where}");
+                                FileLog($"samurai {w.Describe()}; hits taken {HitsTaken}; on this level [{string.Join(", ", on.Select(p => p.Pid))}]; all players: {where}");
                             }
                             if (!w.Changed && !all) continue;
                             w.Changed = false;
@@ -829,7 +994,11 @@ public sealed class SessionServer : IDisposable
                 if (now >= nextBeat)
                 {
                     nextBeat = now + Protocol.Heartbeat * 1000.0;
-                    lock (Session.Gate) _registry.Publish(Session.Entry(_host, Port));
+                    lock (Session.Gate)
+                    {
+                        Publish();
+                        if (JoinGate is not null) FreshWhenEmpty();
+                    }
                 }
                 Thread.Sleep(1);
             }
@@ -844,6 +1013,23 @@ public sealed class SessionServer : IDisposable
             ArrayPool<byte>.Shared.Return(buf);
         }
     }
+
+    /// <summary>Half a minute with nobody in it, and an online server's level is as new. (Gate held.)</summary>
+    private void FreshWhenEmpty()
+    {
+        if (Session.Players.Count > 0) { _emptySince = -1; return; }        // (-1: there is something to clean up)
+        if (_emptySince == 0) return;
+        if (_emptySince < 0) { _emptySince = Session.Now; return; }
+        if (Session.Now - _emptySince < EmptyFor) return;
+        _emptySince = 0;
+        Session.Fresh();
+        Say("everybody has left: the level starts over for the next player.");
+    }
+
+    /// <summary>Seconds an online server stays as it was after the last player left.</summary>
+    public double EmptyFor { get; set; } = 30;
+
+    private long _badPackets, _failedRounds;
 
     private void Drain(Socket? sock, byte[] buf, bool isDiscovery)
     {
@@ -874,7 +1060,15 @@ public sealed class SessionServer : IDisposable
                 }
                 continue;
             }
-            Handle(buf.AsSpan(0, n), addr);
+            // ⚠ ONE BAD PACKET MUST NOT STOP THE SERVER. A field of the wrong kind, or the same name twice,
+            // throws where it is read, and Loop ends the session on any exception: online, anybody can
+            // send anything.
+            try { Handle(buf.AsSpan(0, n), addr); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or FormatException
+                                      or OverflowException or KeyNotFoundException)
+            {
+                if (_badPackets++ < 20) FileLog($"a packet from {addr} made no sense: {e.GetType().Name} {e.Message}");
+            }
         }
     }
 
@@ -896,39 +1090,31 @@ public sealed class SessionServer : IDisposable
         switch (kind)
         {
             case "hello":
+                // ⚠ ONLINE, NEVER ANSWER WITH MORE THAN WAS SENT: the sender's address can be a lie, and a server
+                // that turns 13 bytes into 300 is useful for flooding whoever really has it. The game pads it.
+                if (JoinGate is not null && raw < 600) break;
                 lock (Session.Gate) Send(Session.Info(Port), addr);
                 break;
 
             case "join":
-                lock (Session.Gate)
+                bool inAlready;
+                lock (Session.Gate) inAlready = Session.SlotOf(addr) is not null;
+                if (JoinGate is null || inAlready)
                 {
-                    var again = Session.SlotOf(addr) is not null;
-                    var pid = Session.Join(addr, msg["name"]?.ToString());
-                    if (pid is null)
-                    {
-                        Send(new JsonObject { ["t"] = "full", ["max"] = Session.Max }, addr);
-                        break;
-                    }
-                    var pl = Session.Players[pid.Value];
                     // ⚠ HEAVY AI IS GONE (the author 2026-11-24: "i dont want that option anymore i just want the
                     // server sided version"): a copy still asking to be the "brain" is an ordinary player
                     if (msg["brain"]?.ToString() is "true" or "True")
-                        Say($"player {pid} asked to be the samurai copy (heavy AI) -- that is gone; it is an ordinary player");
-                    Send(new JsonObject
-                    {
-                        ["t"] = "joined", ["pid"] = pid.Value, ["key"] = pl.Key,
-                        ["level"] = Session.Level, ["mod"] = Session.Mod, ["max"] = Session.Max,
-                        ["levels"] = new JsonArray(Session.Levels.Select(l => (JsonNode)l!).ToArray()),
-                        ["tick"] = Session.TickHz,
-                        ["rules"] = Session.Rules,
-                    }, addr);
-                    if (!again)
-                    {
-                        Say($"{pl.Name} joined as player {pid} " +
-                            $"({Session.Players.Count}/{Session.Max}), level '{Session.Level}'.");
-                        _registry.Publish(Session.Entry(_host, Port));
-                    }
+                        Say($"{addr} asked to be the samurai copy (heavy AI) -- that is gone; it is an ordinary player");
+                    LetIn(addr, msg["name"]?.ToString(), "");
+                    break;
                 }
+                // online: the ticket says who they are, so the name is their account's, never the one sent along
+                JoinGate.Ask(addr, msg["ticket"]?.ToString() ?? "", v =>
+                {
+                    if (v.In) { LetIn(addr, v.Name, v.Account); return; }
+                    lock (Session.Gate)
+                        Send(new JsonObject { ["t"] = "no", ["why"] = v.Why, ["again"] = v.NewTicket }, addr);
+                });
                 break;
 
             case "pos":
@@ -956,7 +1142,7 @@ public sealed class SessionServer : IDisposable
                     var nm = Session.Players[pid].Name;
                     Session.Players.Remove(pid);
                     Say($"{nm} left ({Session.Players.Count}/{Session.Max}).");
-                    _registry.Publish(Session.Entry(_host, Port));
+                    Publish();
                 }
                 break;
 
@@ -969,6 +1155,47 @@ public sealed class SessionServer : IDisposable
                     if (msg["e"] is not JsonArray e) break;
                     var vals = e.Select(v => v?.GetValue<double>() ?? double.NaN).ToList();
                     if (Session.MergeEnemies(lvl, ep, vals)) BroadcastEnemies(lvl);
+                }
+                break;
+
+            case "ehit":
+                // a hit one player landed on a samurai: the server takes the health off and tells
+                // EVERY copy of the hit -- what kind, from where, how much -- so it is the same hit on
+                // every screen: [n, id, prim, type, dx, dy, dz, drop, before, ...]
+                lock (Session.Gate)
+                {
+                    if (!HeldBy(msg, out _)) break;
+                    var from = int.Parse(msg["pid"]!.ToString());
+                    var lvl = msg["lvl"]?.GetValue<int>() ?? int.MinValue;
+                    var ep = msg["ep"]?.GetValue<int>() ?? 0;
+                    if (msg["h"] is not JsonArray hits) break;
+                    var v = hits.Select(x => x?.GetValue<double>() ?? double.NaN).ToList();
+                    var rows = new List<double>();
+                    Session.Worlds.TryGetValue(lvl, out var w);
+                    for (int i = 0; i + 8 < v.Count; i += 9)
+                    {
+                        if (!v.Skip(i).Take(9).All(double.IsFinite)) continue;
+                        // ⚠ SENT AGAIN UNTIL ANSWERED (a datagram can be lost): counted once, answered each time
+                        var pl = Session.Players[from];
+                        if (!pl.Hits.TryGetValue((long)v[i], out double hp))
+                        {
+                            if (Session.HitEnemy(lvl, ep, (long)v[i + 1], (long)v[i + 2], v[i + 7], v[i + 8]) is not double now)
+                                hp = -1;                         // nothing to hit: answered, not passed on
+                            else
+                            {
+                                hp = now;
+                                HitsTaken++;
+                                // being hit is noticing who did it (a hidden ninja stays unseen)
+                                w?.Sees(from, new[] { v[i + 1] }, Session.Now);
+                            }
+                            pl.RememberHit((long)v[i], hp);
+                            if (hp >= 0) BroadcastHits(lvl, ep, new() { from, v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], hp }, from);
+                        }
+                        rows.AddRange(new[] { from, v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], hp });
+                    }
+                    if (rows.Count > 0) SendHits(lvl, ep, rows, addr);                    // its own answer
+                    // ⚠ the health itself too, for a copy from before "ehits"
+                    if (rows.Count > 0) BroadcastEnemies(lvl);
                 }
                 break;
 
@@ -992,6 +1219,17 @@ public sealed class SessionServer : IDisposable
                     var lvl = msg["lvl"]?.GetValue<int>() ?? int.MinValue;
                     if (!Session.Worlds.TryGetValue(lvl, out var w)) Session.Worlds[lvl] = w = new SamuraiWorld(lvl);
                     if (w.Add(msg)) Say($"samurai: {who} reported a squad -- {w.Describe()}");
+                }
+                break;
+
+            case "esee":
+                // samurai at peace whose own eyes have this copy's player: they notice them
+                lock (Session.Gate)
+                {
+                    if (!HeldBy(msg, out _)) break;
+                    var lvl = msg["lvl"]?.GetValue<int>() ?? int.MinValue;
+                    if (msg["s"] is not JsonArray seen || !Session.Worlds.TryGetValue(lvl, out var w)) break;
+                    w.Sees(int.Parse(msg["pid"]!.ToString()), seen.Select(v => v?.GetValue<double>() ?? double.NaN), Session.Now);
                 }
                 break;
 
@@ -1122,7 +1360,7 @@ public sealed class SessionServer : IDisposable
                     var (ep, rows) = Session.EnemiesOf(lvl);
                     var e = new JsonArray();
                     foreach (var (id, prim, hp) in rows) { e.Add((JsonNode)id); e.Add((JsonNode)prim); e.Add((JsonNode)Math.Round(hp, 3)); }
-                    Send(new JsonObject { ["t"] = "ehps", ["lvl"] = lvl, ["ep"] = ep, ["e"] = e }, addr);
+                    Send(new JsonObject { ["t"] = "ehps", ["lvl"] = lvl, ["ep"] = ep, ["e"] = e, ["hits"] = 1 }, addr);
                 }
                 break;
 
@@ -1145,9 +1383,38 @@ public sealed class SessionServer : IDisposable
                 // had changed away from, and this was the only path by which that could happen
                 // without anyone touching the window. Logged rather than silently dropped, so if
                 // something IS sending it, it has a name and an address.
+                lock (Session.Gate) if (JoinGate is not null && !HeldBy(msg, out _)) break;
                 Say($"refused a level change to '{msg["level"]?.ToString() ?? "?"}' from {addr} " +
                     "-- only this window sets the level.");
                 break;
+        }
+    }
+
+    /// <summary>A slot for them (the one they have, when they ask again), and the "joined" that says so.</summary>
+    private void LetIn(IPEndPoint addr, string? name, string account)
+    {
+        lock (Session.Gate)
+        {
+            var again = Session.SlotOf(addr) is not null;
+            var pid = Session.Join(addr, name, account);
+            if (pid is null)
+            {
+                Send(new JsonObject { ["t"] = "full", ["max"] = Session.Max }, addr);
+                return;
+            }
+            var pl = Session.Players[pid.Value];
+            Send(new JsonObject
+            {
+                ["t"] = "joined", ["pid"] = pid.Value, ["key"] = pl.Key,
+                ["level"] = Session.Level, ["mod"] = Session.Mod, ["max"] = Session.Max,
+                ["levels"] = new JsonArray(Session.Levels.Select(l => (JsonNode)l!).ToArray()),
+                ["tick"] = Session.TickHz,
+                ["rules"] = Session.Rules,
+            }, addr);
+            if (again) return;
+            Say($"{pl.Name} joined as player {pid} " +
+                $"({Session.Players.Count}/{Session.Max}), level '{Session.Level}'.");
+            Publish();
         }
     }
 
@@ -1159,6 +1426,26 @@ public sealed class SessionServer : IDisposable
         if (!Session.Holds(pid, msg["key"]?.ToString())) return false;
         name = Session.Players[pid].Name;
         return true;
+    }
+
+    /// <summary>Hits players landed on samurai since the server started.</summary>
+    public int HitsTaken;
+
+    /// <summary>One hit to everyone but the player who landed it. (Gate held.)</summary>
+    private void BroadcastHits(int lvl, int ep, List<double> row, int from)
+    {
+        foreach (var (pid, pl) in Session.Players) if (pid != from) SendHits(lvl, ep, row, pl.Addr);
+    }
+
+    /// <summary>"ehits" {lvl, ep, h:[by, n, id, prim, type, dx, dy, dz, drop, hp, ...]}, at most 10 a packet.</summary>
+    private void SendHits(int lvl, int ep, List<double> rows, System.Net.IPEndPoint to)
+    {
+        for (int at = 0; at < rows.Count; at += 100)
+        {
+            var h = new JsonArray();
+            foreach (var x in rows.Skip(at).Take(100)) h.Add((JsonNode)Math.Round(x, 3));
+            Send(new JsonObject { ["t"] = "ehits", ["lvl"] = lvl, ["ep"] = ep, ["h"] = h }, to);
+        }
     }
 
     /// <summary>One level's samurai health to every player, split to fit a datagram. (Gate held.)</summary>
@@ -1173,7 +1460,8 @@ public sealed class SessionServer : IDisposable
             {
                 e.Add((JsonNode)id); e.Add((JsonNode)prim); e.Add((JsonNode)Math.Round(hp, 3));
             }
-            var o = new JsonObject { ["t"] = "ehps", ["lvl"] = lvl, ["ep"] = ep, ["e"] = e };
+            // "hits": this server takes the hits themselves ("ehit"), not only each copy's numbers
+            var o = new JsonObject { ["t"] = "ehps", ["lvl"] = lvl, ["ep"] = ep, ["e"] = e, ["hits"] = 1 };
             foreach (var (_, pl) in Session.Players) Send(o, pl.Addr);
             if (rows.Count == 0) break;
         }

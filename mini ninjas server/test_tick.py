@@ -80,7 +80,7 @@ def measure(port, hz):
 
 
 def main() -> int:
-    for hz, port in ((20, 27981), (10, 27982), (40, 27983)):
+    for hz, port in ((20, 27981), (10, 27982), (40, 27983), (64, 27985)):
         proc = subprocess.Popen([EXE, "--name", "rate %d" % hz, "--port", str(port),
                                  "--tick", str(hz), "--levels", "x"],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -90,9 +90,9 @@ def main() -> int:
             check("hello reports the rate (%d/s)" % hz, bool(info) and info.get("tick") == hz,
                   "info tick=%s" % (info or {}).get("tick"))
             got = measure(port, hz)
-            # ⚠ A SCHEDULER IS NOT A CLOCK. Sleep(1) in the loop means the real rate wobbles by a
-            # tick or two; what matters is that 10, 20 and 40 are actually different and near.
-            ok = abs(got - hz) <= max(3, hz * 0.2)
+            # A tick or two of wobble is normal. ⚠ This used to allow 20% off, and so let "40" pass at 33:
+            # the server never sent more than 32 (2026-12-16: FineTimer, and counting from when it was due).
+            ok = abs(got - hz) <= 3
             check("it sends about %d snapshots a second" % hz, ok,
                   "counted %d" % got)
         finally:
@@ -139,7 +139,7 @@ def main() -> int:
         try:
             with open(os.path.join(reg, f), encoding="utf-8-sig") as fh:
                 entry = json.load(fh)
-            if int(entry.get("port") or 0) in (27981, 27982, 27983, 27984):
+            if int(entry.get("port") or 0) in (27981, 27982, 27983, 27984, 27985):
                 os.remove(os.path.join(reg, f))
                 swept += 1
         except (OSError, ValueError):

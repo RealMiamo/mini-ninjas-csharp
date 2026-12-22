@@ -56,14 +56,14 @@ internal static unsafe class InputBlock
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     static short AsyncDetour(int vk)
     {
-        if (DevConsole.Open) return 0;
+        if (DevConsole.Open || (vk == 0x20 && SnowPile.HoldSpace)) return 0;
         return ((delegate* unmanaged[Stdcall]<int, short>)_origAsync)(vk);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     static short KeyStateDetour(int vk)
     {
-        if (DevConsole.Open) return 0;
+        if (DevConsole.Open || (vk == 0x20 && SnowPile.HoldSpace)) return 0;
         return ((delegate* unmanaged[Stdcall]<int, short>)_origKeyState)(vk);
     }
 
@@ -79,6 +79,7 @@ internal static unsafe class InputBlock
         int ok = ((delegate* unmanaged[Stdcall]<IntPtr, int>)_origKeyboardState)(buf);
         if (DevConsole.Open && ok != 0 && buf != IntPtr.Zero)
             try { new Span<byte>((void*)buf, 256).Clear(); } catch { }
+        else if (SnowPile.HoldSpace && ok != 0 && buf != IntPtr.Zero) ((byte*)buf)[0x20] = 0;
         return ok;
     }
 
@@ -208,6 +209,7 @@ internal static unsafe class InputBlock
     ];
 
     static IntPtr _kbdDevice;
+    static IntPtr _mouseDevice;     // GUID_SysMouse's: its wheel can turn the inventory's pages (InventoryPages)
     static int _kbdFlush;
 
     /// <summary>
@@ -382,7 +384,11 @@ internal static unsafe class InputBlock
                     _diDevices.Add(dev);
                     // GUID_SysKeyboard is {6F1D2B61-...}: it differs from GUID_SysMouse only in
                     // its first byte (0x61 against 0x60), so that byte identifies the keyboard.
-                    try { if (guid != IntPtr.Zero && *(byte*)guid == 0x61) _kbdDevice = dev; }
+                    try
+                    {
+                        if (guid != IntPtr.Zero && *(byte*)guid == 0x61) _kbdDevice = dev;
+                        else if (guid != IntPtr.Zero && *(uint*)guid == 0x6F1D2B60) _mouseDevice = dev;
+                    }
                     catch { }
                     var vt = *(IntPtr**)dev;
                     if (_origDiState == IntPtr.Zero) _origDiState = vt[9];     // GetDeviceState
@@ -428,6 +434,12 @@ internal static unsafe class InputBlock
             }
             catch { }
         }
+        // the wheel over a scroll of the inventory turns its page; the game does not see it (DIMOUSESTATE's lZ)
+        else if (hr >= 0 && self == _mouseDevice && data != IntPtr.Zero && size is >= 12 and <= 20 && ((int*)data)[2] != 0
+                 && InventoryPages.Wheel(((int*)data)[2], 1))
+            ((int*)data)[2] = 0;
+        // beside a snow pile Space takes a ball; the game would jump (the keyboard's 256 keys, by scancode)
+        else if (SnowPile.HoldSpace && hr >= 0 && data != IntPtr.Zero && size == 256) ((byte*)data)[0x39] = 0;
         return hr;
     }
 
@@ -441,7 +453,36 @@ internal static unsafe class InputBlock
 
         int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint*, uint, int>)_origDiData)
                  (self, objSize, data, count, flags);
-        if (!Muted || hr < 0 || count == null) return hr;
+        bool muted = Muted;
+        if (!muted && hr >= 0 && count != null && SnowPile.HoldSpace && self == _kbdDevice && data != IntPtr.Zero && objSize >= 16)
+        {
+            // (only the going down: a coming up without one does nothing, a missing one would leave it held)
+            uint kept = 0;
+            for (uint i = 0; i < *count; i++)
+            {
+                var o = (byte*)data + i * objSize;
+                if (*(uint*)o == 0x39 && (*(uint*)(o + 4) & 0x80) != 0) continue;
+                if (kept != i) System.Buffer.MemoryCopy(o, (byte*)data + kept * objSize, objSize, objSize);
+                kept++;
+            }
+            *count = kept;
+            return hr;
+        }
+        if (!muted && hr >= 0 && count != null && self == _mouseDevice && data != IntPtr.Zero && objSize >= 16)
+        {
+            // the wheel over a scroll of the inventory turns its page (DIMOFS_Z = 8); the game does not see it
+            uint kept = 0;
+            for (uint i = 0; i < *count; i++)
+            {
+                var o = (byte*)data + i * objSize;
+                if (*(uint*)o == 8 && *(int*)(o + 4) != 0 && InventoryPages.Wheel(*(int*)(o + 4), 2)) continue;
+                if (kept != i) System.Buffer.MemoryCopy(o, (byte*)data + kept * objSize, objSize, objSize);
+                kept++;
+            }
+            *count = kept;
+            return hr;
+        }
+        if (!muted || hr < 0 || count == null) return hr;
 
         if (self == _kbdDevice && _kbdFlush > 0 && data != IntPtr.Zero
             && capacity > 0 && objSize >= 16)

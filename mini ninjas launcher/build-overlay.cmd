@@ -1,5 +1,6 @@
 @echo off
-REM Builds the in-game overlay and its starter: both are 32-bit NATIVE binaries compiled from C#,
+REM Builds the in-game overlay and its starter: both are 32-bit NATIVE binaries compiled from C#
+REM (new in-game code is C++: src\overlay\native, built by its own build.cmd and linked into the same dll),
 REM plus tools\mn_dinput8.dll (src\proxy, plain C) -- the dll the GAME loads, which brings the
 REM overlay in. mninject only starts the game now; see src\injector\Program.cs for why (Defender).
 REM
@@ -28,6 +29,10 @@ echo BUILD FAILED & popd & exit /b 1
 
 REM -- the dinput8 proxy: MSVC x86, no C runtime (kernel32 only), so it needs nothing installed --
 :proxy
+REM Kept as it is while its source is the same: every compile gives other bytes (a time stamp), and to Windows
+REM other bytes are a new, unknown file each release (Smart App Control, 2026-12-15). Delete it to force a build.
+powershell -NoProfile -Command "$d = Get-Item 'src\proxy\bin\mn_dinput8.dll' -ErrorAction SilentlyContinue; if ($d -and -not (Get-ChildItem 'src\proxy' -File | Where-Object { $_.LastWriteTime -gt $d.LastWriteTime })) { exit 0 } else { exit 1 }"
+if not errorlevel 1 (echo dinput8 proxy: source unchanged, kept & exit /b 0)
 setlocal
 set "VSDIR="
 for /f "usebackq delims=" %%i in (`vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"

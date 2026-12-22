@@ -8,8 +8,14 @@ namespace MiniNinjas.Studio.IO;
 /// <summary>An imported model replacing a target's mesh, ready to write (vertices already placed).</summary>
 public sealed record MeshExport(string Target, string Source, string ObjText, bool HasUvs, byte[]? TexPng);
 
+/// <summary>A model of the maker's own as a ninja's whole body (<see cref="HiroBody"/>): who wears it, what it was made from, the packed look.</summary>
+public sealed record BodyExport(string Who, string Source, byte[] Skin);
+
 /// <summary>A level going into a mod: its source kit (<see cref="LevelMod.Kit"/>) and, when baked and current, the built zip.</summary>
 public sealed record LevelExport(string Name, string Code, string Stem, IReadOnlyDictionary<string, byte[]> Kit, string Hash, string? BakedZip);
+
+/// <summary>A new sound for one of the game's (the Audio tab): its game name, the file it was made from, and the .wav (16 bits) that goes in.</summary>
+public sealed record SoundExport(string Name, string From, byte[] Wav);
 
 /// <summary>
 /// Writes a launcher mod: the Python studio's DECLARATIVE format ("studio-declarative-1") -- mod.json
@@ -70,11 +76,17 @@ public static class ModExport
     }
 
     /// <summary>Write the zip; returns a one-line summary of what it carries.</summary>
+    /// <param name="unmirror">Ninjas drawn non-mirrored (<see cref="MiniNinjas.Mods.Unmirror"/>, by its names: hiro, futo, ...): their
+    /// slot's picture, if any, is a sheet (top their left, bottom their right turned over).</param>
     public static string Write(string zipPath, string name, string version, string author, string description,
                                IReadOnlyDictionary<string, byte[]> slotTextures, IReadOnlyList<MeshExport> meshes,
-                               IReadOnlyList<LevelExport>? levels = null, (string Name, byte[] Text)? project = null)
+                               IReadOnlyList<LevelExport>? levels = null, (string Name, byte[] Text)? project = null,
+                               IReadOnlyList<SoundExport>? sounds = null, IReadOnlyList<BodyExport>? bodies = null,
+                               IReadOnlyCollection<string>? unmirror = null)
     {
         levels ??= [];
+        sounds ??= [];
+        bodies ??= [];
         var textures = new Dictionary<string, byte[]>(slotTextures);
         var what = new List<string>();
         var meshObj = new JsonObject();
@@ -94,6 +106,15 @@ public static class ModExport
             meshObj[m.Target] = new JsonObject { ["source"] = m.Source, ["has_uvs"] = m.HasUvs, ["obj"] = objArc, ["layer_tex"] = texArc };
             what.Add($"{m.Target} model ← {m.Source}");
         }
+        // A NINJA'S WHOLE BODY: the look, packed as the launcher puts one on (launcher 2.8 and later; an older one says it can't)
+        var charObj = new JsonObject();
+        foreach (var b in bodies)
+        {
+            var arc = b.Who == HiroBody.Who ? HiroBody.Arc : $"assets/characters/{b.Who}.skin";
+            files.Add((arc, b.Skin));
+            charObj[b.Who] = "file:" + arc;
+            what.Add($"{char.ToUpperInvariant(b.Who[0])}{b.Who[1..]}'s body ← {b.Source}");
+        }
         var texArr = new JsonArray();
         foreach (var (slot, png) in textures.OrderBy(k => k.Key, StringComparer.Ordinal))
         {
@@ -103,6 +124,11 @@ public static class ModExport
             texArr.Add(new JsonObject { ["slot"] = slot, ["file"] = arc });
         }
         if (texArr.Count > 0) what.Add("reskinned: " + string.Join(", ", texArr.Select(t => t!["slot"]!.ToString())));
+        // NON-MIRRORED NINJAS: the launcher cuts their models down the middle to wear a sheet (2.8 and later; ⚠ an older one would put
+        // the sheet on the mirrored model, so it is asked for)
+        var unArr = new JsonArray();
+        foreach (var who in (unmirror ?? []).Where(MiniNinjas.Mods.Unmirror.Slots.ContainsKey).Distinct().Order(StringComparer.Ordinal)) unArr.Add(who);
+        if (unArr.Count > 0) what.Add("non-mirrored: " + string.Join(", ", unArr.Select(u => MiniNinjas.Mods.Unmirror.Slots[u!.ToString()])));
         // LEVELS: each as its source (the launcher builds it from the player's game when played),
         // and prebaked as well when the studio's Bake built it from this very source
         var lvArr = new JsonArray();
@@ -117,7 +143,20 @@ public static class ModExport
             lvArr.Add(LevelMod.Record(l.Name, l.Code, l.Stem, l.Hash, baked, StudioVersion));
             what.Add($"level '{l.Name}' ({(baked ? "prebaked" : "built by the launcher when played")})");
         }
-        if (files.Count == 0) throw new InvalidOperationException("nothing to export yet — reskin a texture slot, import a model onto a target, or make a level first");
+        // NEW SOUNDS: each as a .wav the launcher puts into the game copy (MiniNinjas.Mods.SoundSwap). Launchers before 2.8 skip them.
+        var soundArr = new JsonArray();
+        var soundFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var snd in sounds.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            var title = snd.Name[(snd.Name.LastIndexOf('/') + 1)..];
+            if (title.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) title = title[..^4];
+            var arc = $"assets/sounds/{FileStem(title)}.wav";
+            for (int k = 2; !soundFiles.Add(arc); k++) arc = $"assets/sounds/{FileStem(title)}_{k}.wav";
+            files.Add((arc, snd.Wav));
+            soundArr.Add(new JsonObject { ["name"] = snd.Name, ["file"] = arc, ["from"] = snd.From });
+        }
+        if (soundArr.Count > 0) what.Add(soundArr.Count == 1 ? "1 new sound" : $"{soundArr.Count} new sounds");
+        if (files.Count == 0 && unArr.Count == 0) throw new InvalidOperationException("nothing to export yet — reskin a texture slot, import a model onto a target, drop a new sound on one in Audio, or make a level first");
         // the project itself rides along, so the mod can be opened in Mod Studio again
         if (project is { } pj && levels.Count > 0) files.Add(($"studio/{FileStem(pj.Name)}.mnstudio", pj.Text));
 
@@ -128,12 +167,12 @@ public static class ModExport
             ["description"] = description.Length > 0 ? description : "Mod Studio export: " + string.Join("; ", what) + ".",
             ["author"] = author,
             ["studio_version"] = StudioVersion,
-            ["min_launcher"] = sourceOnly ? "2.5" : levels.Count > 0 ? "2.4" : "1.9",
+            ["min_launcher"] = soundArr.Count > 0 || charObj.Count > 0 || unArr.Count > 0 ? "2.8" : sourceOnly ? "2.5" : levels.Count > 0 ? "2.4" : "1.9",
             ["format"] = "studio-declarative-1",
             ["level_template"] = levels.Count > 0 ? LevelTemplate.RecipeVersion : null,
             ["level_builder"] = levels.Count > 0 ? LevelMod.Builder : null,
             ["generated"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-            ["changes"] = new JsonObject { ["meshes"] = meshObj, ["textures"] = texArr, ["console_script"] = null, ["levels"] = lvArr },
+            ["changes"] = new JsonObject { ["meshes"] = meshObj, ["textures"] = texArr, ["console_script"] = null, ["levels"] = lvArr, ["sounds"] = soundArr, ["characters"] = charObj.Count > 0 ? charObj : null, ["unmirror"] = unArr.Count > 0 ? unArr : null },
         };
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(zipPath))!);

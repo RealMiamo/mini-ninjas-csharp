@@ -135,7 +135,7 @@ internal static unsafe class LiveDraw
         catch (Exception e) { Win32.Log("live: hooks threw " + e.Message); }
     }
 
-    static IntPtr HookFn(IntPtr fn, IntPtr detour, string name)
+    internal static IntPtr HookFn(IntPtr fn, IntPtr detour, string name)
     {
         // a function that is only a jump to the real one: the real one
         var f = fn;
@@ -215,6 +215,15 @@ internal static unsafe class LiveDraw
             var m = piece.Mesh;
             var setStream = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, uint, int>)vt[VT_SET_STREAM];
             var setIndices = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vt[VT_SET_INDICES];
+            if (m.Moving)
+            {
+                // a cloth: the game's own points, where it has just moved them, with our triangles
+                setIndices(dev, piece.Ib);
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, int, int, uint, uint, uint, uint, int>)_origDip)
+                     (dev, TRIANGLE_LIST, baseVertex, 0, (uint)m.Count, 0, (uint)(m.Indices.Length / 3));
+                setIndices(dev, ib);
+                return true;
+            }
             setStream(dev, 0, piece.Vb, 0, (uint)m.Stride);
             setIndices(dev, piece.Ib);
             hr = ((delegate* unmanaged[Stdcall]<IntPtr, int, int, uint, uint, uint, uint, int>)_origDip)
@@ -255,6 +264,7 @@ internal static unsafe class LiveDraw
             {
                 if (c.Mesh.IndexKey != ik || c.Mesh.Stride != stride) continue;
                 int n = c.Mesh.Count;
+                if (c.Mesh.Moving) { if (numVertices <= n) { found = c; break; } continue; }
                 if (at < 0 || n <= 0) continue;
                 if (!read.TryGetValue(n, out vk))
                     read[n] = vk = Peek(vb, (uint)at, (uint)(n * stride)) is { } vbytes ? LiveLooksFile.Fnv(vbytes) : 0;
@@ -281,13 +291,13 @@ internal static unsafe class LiveDraw
             found.Said = true;
             var m = found.Mesh;
             Win32.Log($"live: found a piece that changes ({m.Count} points, {triangles} triangles; the draw says {numVertices} points) -> " +
-                      (m.Hidden ? "hidden" : $"{m.Vertices.Length / m.Stride} points, {m.Indices.Length / 3} triangles"));
+                      (m.Hidden ? "hidden" : $"{(m.Moving ? "the game's" : m.Vertices.Length / m.Stride)} points, {m.Indices.Length / 3} triangles"));
         }
         return found;
     }
 
     /// <summary>Bytes of a vertex or index buffer, read without changing anything.</summary>
-    static byte[]? Peek(IntPtr buf, uint at, uint size)
+    internal static byte[]? Peek(IntPtr buf, uint at, uint size)
     {
         if (size == 0) return null;
         var vt = *(IntPtr**)buf;
@@ -305,19 +315,19 @@ internal static unsafe class LiveDraw
     /// <summary>Our buffers for the piece, made the first time it is drawn (of the kind that lasts through a Reset).</summary>
     static bool Ready(IntPtr dev, Piece p)
     {
-        if (p.Vb != IntPtr.Zero && p.Ib != IntPtr.Zero && p.Dev == dev) return true;
+        if ((p.Vb != IntPtr.Zero || p.Mesh.Moving) && p.Ib != IntPtr.Zero && p.Dev == dev) return true;
         // made on a device the game has let go of: ⚠ left as they are (letting go of them could touch a device that is gone)
         p.Vb = p.Ib = IntPtr.Zero;
         if (p.Failed) return false;
         var m = p.Mesh;
         var vt = *(IntPtr**)dev;
         IntPtr vb = IntPtr.Zero, ib = IntPtr.Zero;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, IntPtr*, IntPtr, int>)vt[VT_CREATE_VB])
+        int hr = m.Moving ? 0 : ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, IntPtr*, IntPtr, int>)vt[VT_CREATE_VB])
                  (dev, (uint)m.Vertices.Length, WRITEONLY, 0, MANAGED, &vb, IntPtr.Zero);
-        if (hr >= 0 && vb != IntPtr.Zero)
+        if (hr >= 0 && (vb != IntPtr.Zero || m.Moving))
             hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, IntPtr*, IntPtr, int>)vt[VT_CREATE_IB])
                  (dev, (uint)(m.Indices.Length * 2), WRITEONLY, INDEX16, MANAGED, &ib, IntPtr.Zero);
-        if (hr < 0 || vb == IntPtr.Zero || ib == IntPtr.Zero || !Fill(vb, m.Vertices) || !Fill(ib, MemoryMarshal.AsBytes(m.Indices.AsSpan())))
+        if (hr < 0 || (vb == IntPtr.Zero && !m.Moving) || ib == IntPtr.Zero || (!m.Moving && !Fill(vb, m.Vertices)) || !Fill(ib, MemoryMarshal.AsBytes(m.Indices.AsSpan())))
         {
             Win32.Log($"live: the new piece could not be made (0x{(uint)hr:x8})");
             if (vb != IntPtr.Zero) Release(vb);
@@ -329,7 +339,7 @@ internal static unsafe class LiveDraw
         return true;
     }
 
-    static bool Fill(IntPtr buf, ReadOnlySpan<byte> data)
+    internal static bool Fill(IntPtr buf, ReadOnlySpan<byte> data)
     {
         var vt = *(IntPtr**)buf;
         void* p = null;

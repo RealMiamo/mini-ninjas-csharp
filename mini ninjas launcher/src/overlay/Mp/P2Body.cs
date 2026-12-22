@@ -984,6 +984,7 @@ internal static unsafe class P2Body
             }
             catch { }
             EnemyHp.Install();
+            EnemyHits.Install();
             Breakables.Install();
             SamuraiAnimProbe.Install();
             SamuraiPlace.Install();          // followed samurai placed inside their own update (slot 317)

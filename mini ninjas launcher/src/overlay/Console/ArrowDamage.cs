@@ -101,7 +101,15 @@ static unsafe class ArrowDamage
                         DevConsole.Log($"aimed hit: {PartName(part)}{where}  -> {kind}  (damage {before:0.#} -> {*(float*)dmgAt:0.#})");
                 }
             }
-            else return;
+            else what = "";
+            // the Flask of Strength (a built-in mod, native/flask.cpp): every shot of the player's does more while it works
+            float strength = Native.FlaskStrength(pl);
+            if (strength != 1f && float.IsFinite(*(float*)dmgAt))
+            {
+                *(float*)dmgAt *= strength;
+                what = (what.Length == 0 ? weapon : what) + $", x{strength:0.##} (Flask of Strength)";
+            }
+            if (what.Length == 0) return;
             if (_dispatchLines < 40)
             {
                 _dispatchLines++;
@@ -338,6 +346,13 @@ static unsafe class ArrowDamage
     static IntPtr _watchTarget;
     static long _watchUntil;
 
+    /// <summary>A Flask of Strength works: the player's shots are made more here too (the scaling point is this one's).</summary>
+    public static void ForFlasks()
+    {
+        bool ok = Install();
+        Win32.Log(ok ? "flask: the player's shots do more too while a Flask of Strength works" : "flask: the shots' damage could not be hooked: only blows do more");
+    }
+
     static bool Install()
     {
         if (_installed) return true;
@@ -531,9 +546,15 @@ static unsafe class ArrowDamage
         {
             // ⚠ WATCH EVEN WITH NOTHING SET (the author): `show` must tell the game's own dart damage
             Install();
-            DevConsole.Log($"dartdamage {Amt(_dart)}" + (float.IsFinite(_lastDart)
-                ? $"   (the game's own damage for your last dart: {_lastDart:0.#})"
-                : "   (shoot a dart and run `dartdamage show` again to see the game's own damage)"));
+            // ⚠ A NUMBER EVEN WHEN NOTHING IS SET AND NO DART FLEW YET (the author 12-21): the blowpipe is asked
+            string own = GameDart() ?? (float.IsFinite(_lastDart) ? $"{_lastDart:0.#}" : "");
+            if (_dart is not null)
+                DevConsole.Log($"dartdamage = {_dart.Value:0.#} damage for Suzume's darts" + (own.Length > 0 ? $"   (the game's own: {own})" : ""));
+            else if (own.Length > 0)
+                DevConsole.Log($"dartdamage = {own} damage for Suzume's darts (the game's own)");
+            else
+                DevConsole.Log("dartdamage = the game's own damage (Suzume's blowpipe is not in this level, so it can't be asked;"
+                               + " shoot a dart and run `dartdamage show` again)");
             return;
         }
         if (w is "reset" or "off" or "default") { _dart = null; DevConsole.Log("dart damage back to normal"); return; }
@@ -543,6 +564,51 @@ static unsafe class ArrowDamage
         if (!Install()) { DevConsole.Log("dartdamage: could not hook the projectile damage (see the log)"); return; }
         _dart = pct;
         DevConsole.Log($"dartdamage = {pct:0.#} damage for Suzume's darts");
+    }
+
+    /// <summary>
+    /// The game's own dart damage, asked of the level's blowpipe the way OnProjectileHit asks it, or null.
+    /// </summary>
+    /// <remarks>
+    /// OnProjectileHit 0x5a8660: template = weapon-&gt;vt[0x228](); damage = template-&gt;vt[0x210](weapon, how far)
+    /// (ZItemTemplateWeapon::CalcDamage, 0x51e660 in ZFFItemTemplateWeapon): the ammo's near damage up to the near
+    /// range, its far damage past the far range, in between a blend; times the weapon's damage multiplier (+0xd0).
+    /// Only reads. Darts get nothing else (the aimed/stealth changes after it are for the bow).
+    /// </remarks>
+    static string? GameDart()
+    {
+        try
+        {
+            var item = Level("Blowpipe_Ninja_01");
+            if ((nint)item < 0x10000 || !Mem.Readable(item, 4) || Rtti.Name(*(uint*)item) != "ZFFItemWeapon") return null;
+            var vt = *(IntPtr*)item;
+            if (!Mem.Readable(vt + 0x228, 4)) return null;
+            var tpl = ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr>)(*(IntPtr*)(vt + 0x228)))(item);
+            if ((nint)tpl < 0x10000 || !Mem.Readable(tpl, 4) || !Rtti.Name(*(uint*)tpl).Contains("TemplateWeapon")) return null;
+            var tvt = *(IntPtr*)tpl;
+            if (!Mem.Readable(tvt + 0x210, 4)) return null;
+            var calc = (delegate* unmanaged[Thiscall]<IntPtr, IntPtr, float, float>)(*(IntPtr*)(tvt + 0x210));
+            float near = calc(tpl, item, 0f), far = calc(tpl, item, 1e9f);
+            if (!float.IsFinite(near) || !float.IsFinite(far)) return null;
+            return Math.Abs(near - far) < 0.05f ? $"{near:0.#}" : $"{near:0.#} up close, {far:0.#} far away";
+        }
+        catch { return null; }
+    }
+
+    static IntPtr _nameMem;
+    static string _nameFor = "";
+
+    /// <summary>A level object by name (0x422dc0 -> ref, 0x4f8f60 -> object), or zero. As Mp/RemoteFx.FindByName.</summary>
+    static IntPtr Level(string name)
+    {
+        var gm = (IntPtr)(*(uint*)Mem.Va(0x863810));
+        if ((nint)gm < 0x10000 || !Mem.Readable(gm + 0xa8, 4)) return IntPtr.Zero;
+        var w = (IntPtr)(*(uint*)(gm + 0xa8));
+        if ((nint)w < 0x10000 || !Mem.Readable(w + 0x1180, 4)) return IntPtr.Zero;
+        if (_nameFor != name) { _nameMem = Mem.AllocAnsi(name); _nameFor = name; }
+        uint refv = 0;
+        ((delegate* unmanaged[Thiscall]<IntPtr, IntPtr, uint*, IntPtr>)Mem.Va(0x422dc0))(w + 0x1180, _nameMem, &refv);
+        return refv == 0 ? IntPtr.Zero : Resolve(refv);
     }
 
     public static void Reset() { _head = null; _body = null; _zone = 55f; _size = 30f; _offset = 0f; }

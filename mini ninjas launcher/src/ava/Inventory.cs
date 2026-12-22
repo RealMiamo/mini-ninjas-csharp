@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -37,6 +38,7 @@ internal sealed class Inventory
     readonly MainWindow _w;
     readonly SkinInventory _inv;
     SkinRow _shown;                     // the skin in the big picture
+    TileBox? _clicked;                  // the tile the last click was on
     Scene? _scene;
     float _turn;
     bool _drawing, _again, _dragging;
@@ -62,6 +64,13 @@ internal sealed class Inventory
     Dictionary<string, string> _theirs = [];            // what they wear in multiplayer
     readonly Button _give = Green("Give"), _take = LinkButton("Take it away");
     HashSet<string> _unseen = [];                       // items given to you that you haven't looked at (NEW)
+
+    // the search over the tiles (the author 2026-12-21: "i also want too be able too search frouh the skins"): by name, maker or
+    // file; kept while moving between ninjas and things, and the other things with skins by that name are links under it
+    static string _find = "";
+    readonly TextBox _search = Panels.SearchBox(_find, "Search skins", 170, 15);
+    readonly WrapPanel _elsewhere = new() { Margin = new Thickness(16, 0, 16, 6), IsVisible = false };
+    readonly DispatcherTimer _findLater = new() { Interval = TimeSpan.FromMilliseconds(180) };
 
     // presets (their suits and more in any colour)
     readonly Button _add = Green("Add preset");
@@ -169,7 +178,9 @@ internal sealed class Inventory
     {
         if (_them is null) return _inv.For(part);
         var worn = WornOf(part);
-        return [_inv.Get("default|" + part)!, .. worn.Preset ? [worn] : Array.Empty<SkinRow>(), .. _inv.Items(part)];
+        var items = _inv.Items(part);
+        int custom = items.TakeWhile(s => s.Custom).Count();       // (the custom color right after Default, as in For)
+        return [_inv.Get("default|" + part)!, .. items.Take(custom), .. worn.Preset ? [worn] : Array.Empty<SkinRow>(), .. items.Skip(custom)];
     }
 
     static string ItemName(SkinRow s) =>
@@ -194,18 +205,40 @@ internal sealed class Inventory
         _tilesCount.Foreground = Dim; _tilesCount.FontSize = 11.5; _tilesCount.Margin = new Thickness(8, 2, 0, 0);
         _add.Click += (_, _) => Add();
         ToolTip.SetTip(_add, "Make a new one in your own color");
+        _search.Margin = new Thickness(8, 0, 8, 0);
+        ToolTip.SetTip(_search, "Find a skin by its name, who made it or its file. Esc clears it.");
+        ToolTip.SetShowDelay(_search, 900);
+        _search.TextChanged += (_, _) => { _findLater.Stop(); _findLater.Start(); };
+        _search.KeyUp += (_, e) => { if (e.Key == Key.Escape && (_search.Text ?? "").Length > 0) _search.Text = ""; };
+        _findLater.Tick += (_, _) =>
+        {
+            _findLater.Stop();
+            var find = (_search.Text ?? "").Trim();
+            if (find == _find) return;
+            _find = find;
+            Tiles();
+        };
         // (as tall with the button as without it)
-        var head = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), MinHeight = 28, Margin = new Thickness(16, 9, 16, 5), Children = { _tilesTitle, _tilesCount, _add } };
+        var head = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), MinHeight = 28, Margin = new Thickness(16, 9, 16, 5), Children = { _tilesTitle, _tilesCount, _search, _add } };
         _tilesTitle.VerticalAlignment = VerticalAlignment.Center; _tilesCount.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(_tilesCount, 1); Grid.SetColumn(_add, 2);
+        Grid.SetColumn(_tilesCount, 1); Grid.SetColumn(_search, 2); Grid.SetColumn(_add, 3);
         _tiles.Margin = new Thickness(12, 0, 4, 12);
         var left = new DockPanel();
         DockPanel.SetDock(head, Dock.Top);
         left.Children.Add(head);
+        DockPanel.SetDock(_elsewhere, Dock.Top);
+        left.Children.Add(_elsewhere);
         _editor.Child = Editor();
         DockPanel.SetDock(_editor, Dock.Bottom);
         left.Children.Add(_editor);
         left.Children.Add(Panels.Scroll(_tiles));
+        // ⚠ two clicks keep the skin the FIRST one was on: that one can move the list under the pointer (a preset's editor
+        // comes or goes), and the second then lands on another skin, or on a button of the editor
+        left.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
+        {
+            if (e.ClickCount >= 2 && _clicked is { } tile && e.GetCurrentPoint(left).Properties.IsLeftButtonPressed) { e.Handled = true; Keep(tile.Skin); }
+            else _clicked = null;
+        }, RoutingStrategies.Tunnel);
 
         // the skin being looked at, big
         _name.Foreground = Brushes.White; _name.FontSize = 16; _name.FontWeight = FontWeight.Bold; _name.TextTrimming = TextTrimming.CharacterEllipsis; _name.TextAlignment = TextAlignment.Center;
@@ -367,11 +400,42 @@ internal sealed class Inventory
     }
 
     // ── the skins ───────────────────────────────────────────────────────────────────────────
+
+    /// <summary>Is it one the search box asks for: by its name, who made it, its file (or, for a color, what it is)?</summary>
+    bool Found(SkinRow s) =>
+        s.Name.Contains(_find, StringComparison.OrdinalIgnoreCase) || s.Author.Contains(_find, StringComparison.OrdinalIgnoreCase) ||
+        s.File.Contains(_find, StringComparison.OrdinalIgnoreCase) ||
+        (s.Preset && (Presets.Of(s.Part)?.Custom ?? "").Contains(_find, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>While searching: the other things that have skins by that name, to go to with a click.</summary>
+    void Elsewhere()
+    {
+        _elsewhere.Children.Clear();
+        if (_find.Length > 0)
+            foreach (var n in NinjaParts.All)
+                foreach (var p in n.Parts)
+                {
+                    if (p.Key == _part) continue;
+                    int found;
+                    try { found = SkinsFor(p.Key).Count(Found); } catch { continue; }
+                    if (found == 0) continue;
+                    var go = LinkButton($"{(p.Kind == "ninja" ? n.Name : $"{n.Name}'s {p.Label.ToLowerInvariant()}")} ({found})");
+                    go.Margin = new Thickness(0, 0, 14, 0);
+                    go.Foreground = Text;
+                    var (ninja, part) = (n.Key, p.Key);
+                    go.Click += (_, _) => Go(ninja, part);
+                    _elsewhere.Children.Add(go);
+                }
+        if (_elsewhere.Children.Count > 0)
+            _elsewhere.Children.Insert(0, new TextBlock { Text = "Also found for:", Foreground = Dim, FontSize = 12, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
+        _elsewhere.IsVisible = _elsewhere.Children.Count > 0;
+    }
     void Tiles()
     {
         var part = NinjaParts.Part(_part)!;
         var ninja = NinjaParts.NinjaOf(_part);
         var skins = SkinsFor(_part);
+        List<SkinRow> shown = _find.Length == 0 ? skins : [.. skins.Where(Found)];
         int job = ++_job;
         var acc = _w.Api.Accounts;
         _unseen = _them is null && _inv.Multiplayer && acc.Me is { } me ? [.. acc.ItemsOf(me.Key).Where(o => !o.Seen).Select(o => o.Item)] : [];
@@ -381,6 +445,7 @@ internal sealed class Inventory
         _tilesCount.Text = claws && skins.Count == 1 ? "" : skins.Count == 1 ? (ItemsView ? "" : "no skins yet") : $"{skins.Count - 1} {(claws ? "weapon" : "skin")}{(skins.Count == 2 ? "" : "s")}";
         if (ItemsView && _inv.Items(_part) is { Count: > 0 } items)
             _tilesCount.Text = _them is null && acc.Me is null ? "Log in to use your multiplayer items" : $"{items.Count(s => !Locked(s))} of {items.Count} unlocked";
+        if (_find.Length > 0) _tilesCount.Text = shown.Count == 0 ? $"nothing called \"{_find}\" here" : $"{shown.Count} found";
         // presets are made from the custom color: not of someone else's, not while it is locked
         _add.IsVisible = Presets.Can(_part) && _them is null && !(ItemsView && skins.FirstOrDefault(x => x.Custom) is { } custom && Locked(custom));
         _tiles.Children.Clear(); _tileList.Clear();
@@ -389,14 +454,16 @@ internal sealed class Inventory
             _tiles.Children.Add(new TextBlock { Text = "Tora's claws are part of the outfit, so they change with it.", Foreground = Dim, FontSize = 12.5, Margin = new Thickness(6, 4), TextWrapping = TextWrapping.Wrap });
         else
         {
-            foreach (var s in skins) _tiles.Children.Add(Tile(s));
-            if (skins.Count == 1 && ItemsView)
+            foreach (var s in shown) _tiles.Children.Add(Tile(s));
+            if (_find.Length > 0) { }                  // (searching: the count says what was found)
+            else if (skins.Count == 1 && ItemsView)
                 _tiles.Children.Add(new TextBlock { Text = "Nothing to unlock for this yet.", Foreground = Dim, FontSize = 12, Margin = new Thickness(14, 60, 0, 0), MaxWidth = 220, TextWrapping = TextWrapping.Wrap });
             else if (skins.Count == 1)
                 _tiles.Children.Add(new TextBlock { Text = $"Add a mod with a skin for {(part.Kind == "ninja" ? ninja.Name : "this")} and it shows up here.", Foreground = Dim, FontSize = 12, Margin = new Thickness(14, 60, 0, 0), MaxWidth = 220, TextWrapping = TextWrapping.Wrap });
         }
         Mark();
         Show(skins.FirstOrDefault(x => x.Id == _shown.Id) ?? WornOf(_part));
+        Elsewhere();
 
         // one after another, so the first ones are there quickly
         var todo = _tileList.ToList();
@@ -445,7 +512,7 @@ internal sealed class Inventory
             } },
         };
         ToolTip.SetTip(box, locked ? (_them is not null ? $"{_theirName} doesn't have it" : _w.Api.Accounts.Me is null ? "Log in to use your multiplayer items" : "Locked in multiplayer. An admin can give it to you.") :
-            s.How == "game" ? "The game's own look" : s.Custom ? $"Pick your own color for {Presets.Of(s.Part)?.What}" : s.Preset ? "Your preset. Right-click it to delete it." : s.Borrowed ? $"{s.Name}, from the game" : $"{s.Name}{(s.Author.Length > 0 ? " by " + s.Author : "")}\n{s.File}");
+            s.How == "game" ? "The game's own look" : s.Custom ? $"Pick your own color for {Presets.Of(s.Part)?.What}" : s.Preset ? "Your preset. Right-click it to delete it." : s.Mobile ? $"{s.Name}, from Mini Ninjas Mobile" : s.Borrowed ? $"{s.Name}, from the game" : $"{s.Name}{(s.Author.Length > 0 ? " by " + s.Author : "")}\n{s.File}");
         ToolTip.SetShowDelay(box, 900);
         // ⚠ the tile says which skin: a preset's name and colour change while it is here
         var tile = new TileBox { Box = box, Tick = tick, Skin = s, Pic = pic, Label = label, Fresh = fresh };
@@ -459,7 +526,8 @@ internal sealed class Inventory
         {
             if (!e.GetCurrentPoint(box).Properties.IsLeftButtonPressed) return;
             // one click shows it, two keep it
-            if (e.ClickCount >= 2) Keep(tile.Skin); else Show(tile.Skin);
+            _clicked = tile;
+            Show(tile.Skin);
         };
         _tileList.Add(tile);
         return box;
@@ -478,7 +546,7 @@ internal sealed class Inventory
         bool on = _shown.Id == worn;
         var part = NinjaParts.Part(_part)!;
         _name.Text = part.Slots.Length == 0 && _shown.How == "game" ? part.Label : _shown.Name;
-        _by.Text = _shown.Author.Length > 0 ? "by " + _shown.Author : _shown.How == "game" ? "the game's own" : _shown.Custom ? "your own color" : _shown.Preset ? "your preset" : _shown.Borrowed ? "from the game" : "";
+        _by.Text = _shown.Author.Length > 0 ? "by " + _shown.Author : _shown.How == "game" ? "the game's own" : _shown.Custom ? "your own color" : _shown.Preset ? "your preset" : _shown.Mobile ? "from Mini Ninjas Mobile" : _shown.Borrowed ? "from the game" : "";
         _state.Text = on ? "✓ Selected" : "Double-click it to select it";
         _state.Foreground = on ? Brush.Parse("#8BD968") : Brush.Parse("#A6FFFFFF");
         bool locked = ItemsView && Locked(_shown);
@@ -622,7 +690,8 @@ internal sealed class Inventory
     {
         var back = new Button
         {
-            Content = $"←  Back to {_theirName.Replace("_", "__")}'s profile", FontSize = 12.5,     // "_" = shortcut mark in a button Foreground = Brush.Parse("#E6FFFFFF"), Background = Brush.Parse("#B3101317"),
+            Content = $"←  Back to {_theirName.Replace("_", "__")}'s profile", FontSize = 12.5,     // "_" = shortcut mark in a button
+            Foreground = Brush.Parse("#E6FFFFFF"), Background = Brush.Parse("#B3101317"),
             BorderBrush = Brush.Parse("#26FFFFFF"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 4),
             VerticalAlignment = VerticalAlignment.Center, Cursor = new Cursor(StandardCursorType.Hand),
         };

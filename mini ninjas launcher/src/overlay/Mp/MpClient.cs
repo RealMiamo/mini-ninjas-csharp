@@ -137,7 +137,7 @@ internal static class MpClient
     /// The session's update rate, as the server advertised it.
     /// </summary>
     /// <remarks>
-    /// The server carries its own per session (5..60, 20 by default) and announces it on join and
+    /// The server carries its own per session (5..64, 20 by default) and announces it on join and
     /// whenever it changes, so the send rate and the body's interpolation both follow it without
     /// reconnecting.
     /// </remarks>
@@ -163,8 +163,16 @@ internal static class MpClient
             })];
     }
 
+    /// <summary>Gets a ticket into an online server, or null and why not. ⚠ Waits on the internet.</summary>
+    public delegate string? TicketSource(out string why);
+
+    static TicketSource? _tickets;
+    static string _ticket = "";
+    static int _ticketsGot;
+
     /// <summary>Join a session. <paramref name="spec"/> is <c>host:port</c> or just a port.</summary>
-    public static bool Start(string spec, string name, Action<string> say)
+    /// <param name="tickets">For an online server: it lets nobody in without one (OnlineServers.Ticket).</param>
+    public static bool Start(string spec, string name, Action<string> say, TicketSource? tickets = null)
     {
         Stop();
         if (!Resolve(spec, out var ep, out var problem)) { say("join: " + problem); return false; }
@@ -175,6 +183,9 @@ internal static class MpClient
         _sent = _got = 0;
         _state = "joining";
         _rulesApplied = "";                 // a new session's rules run even if the text matches
+        _tickets = tickets;
+        _ticket = "";
+        _ticketsGot = 0;
         lock (_gate) _peers.Clear();
 
         try
@@ -186,6 +197,7 @@ internal static class MpClient
         }
         catch (Exception e) { say("join: no socket (" + e.Message + ")"); return false; }
 
+        Win32.BeginTimePeriod();            // (so the waits in the loop end when they should)
         _run = true;
         _thread = new Thread(Loop) { IsBackground = true, Name = "mn-mp" };
         _thread.Start();
@@ -250,26 +262,24 @@ internal static class MpClient
     /// Ask one server what it is, without joining. Used by the `servers` listing.
     /// </summary>
     /// <remarks>Its own short-lived socket, so it can be called while a session is running.</remarks>
-    public static string? Hello(IPEndPoint ep, int timeoutMs = 350)
+    public static string? Hello(IPEndPoint ep, int timeoutMs = 350) => OnlineServers.Hello(ep, timeoutMs);
+
+    /// <summary>Not in this session, and why: told in the console, and no more asking.</summary>
+    static void TurnedAway(string why)
     {
-        try
-        {
-            using var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
-            { ReceiveTimeout = timeoutMs };
-            var msg = Encoding.UTF8.GetBytes("{\"t\":\"hello\"}");
-            s.SendTo(msg, ep);
-            var buf = new byte[2048];
-            var from = (EndPoint)new IPEndPoint(IPAddress.Any, 0);
-            int n = s.ReceiveFrom(buf, ref from);
-            return n > 0 ? Encoding.UTF8.GetString(buf, 0, n) : null;
-        }
-        catch { return null; }
+        _state = "refused";
+        _pid = 0;
+        _run = false;
+        lock (_gate) _peers.Clear();
+        Win32.Log("mp: not let in: " + why);
+        DevConsole.Log("the server: " + why);
     }
 
     // ── the loop ────────────────────────────────────────────────────────────────────────────
     static void Loop()
     {
-        long nextJoin = 0, nextPos = 0;
+        long nextJoin = 0;
+        var pace = new SendClock();
         var buf = new byte[4096];
         while (_run)
         {
@@ -279,25 +289,32 @@ internal static class MpClient
 
                 if (_pid == 0 && now >= nextJoin)
                 {
-                    SendRaw($"{{\"t\":\"join\",\"name\":{Json.Quote(_name)}" + (Options.Brain ? ",\"brain\":true" : "") + "}");
-                    nextJoin = now + 1000;
+                    // an online server: a ticket first, got here so nothing of the game waits for it
+                    if (_tickets is not null && _ticket.Length == 0)
+                    {
+                        var t = _tickets(out var why);
+                        if (!_run) break;
+                        if (t is null) { TurnedAway(why); break; }
+                        _ticket = t;
+                        _ticketsGot++;
+                    }
+                    SendRaw($"{{\"t\":\"join\",\"name\":{Json.Quote(_name)}" + (Options.Brain ? ",\"brain\":true" : "")
+                            + (_ticket.Length > 0 ? $",\"ticket\":{Json.Quote(_ticket)}" : "") + "}");
+                    nextJoin = Environment.TickCount64 + 1000;
                 }
                 TryGoToLevel(now);
 
-                // drain whatever has arrived; the timeout is the loop's own pacing
-                while (_run)
-                {
-                    // Snapshots can arrive continuously at the advertised tick rate. Keep sending
-                    // while draining, or a busy socket can starve position updates indefinitely.
-                    SendPositionIfDue(ref nextPos);
-                    int n;
-                    var from = (EndPoint)new IPEndPoint(IPAddress.Any, 0);
-                    try { n = _sock!.ReceiveFrom(buf, ref from); }
-                    catch (SocketException) { break; }
-                    if (n <= 0) break;
-                    _got++;
-                    Handle(Encoding.UTF8.GetString(buf, 0, n));
-                }
+                // One message a round, and never waiting for one past the next position: a wait that only a message
+                // ended sent our position when the server's next snapshot came, not when it was due.
+                if (_pid > 0 && pace.Due(_tickHz)) SendPos();
+                if (!_sock!.Poll(_pid > 0 ? pace.Wait() : 50_000, SelectMode.SelectRead)) continue;
+                int n;
+                var from = (EndPoint)new IPEndPoint(IPAddress.Any, 0);
+                try { n = _sock.ReceiveFrom(buf, ref from); }
+                catch (SocketException) { continue; }
+                if (n <= 0) continue;
+                _got++;
+                Handle(Encoding.UTF8.GetString(buf, 0, n));
             }
             catch (Exception e)
             {
@@ -305,14 +322,6 @@ internal static class MpClient
                 Thread.Sleep(200);
             }
         }
-    }
-
-    static void SendPositionIfDue(ref long nextPos)
-    {
-        long now = Environment.TickCount64;
-        if (_pid <= 0 || now < nextPos) return;
-        nextPos = now + Math.Max(16, 1000 / Math.Clamp(_tickHz, 1, 60));
-        SendPos();
     }
 
     static string _rulesApplied = "";
@@ -409,10 +418,11 @@ internal static class MpClient
             case "joined":
                 _pid = Json.Int(msg, "pid");
                 _key = Json.Str(msg, "key") ?? "";
-                _tickHz = Math.Clamp(Json.Int(msg, "tick", 20), 5, 60);
+                _tickHz = Math.Clamp(Json.Int(msg, "tick", 20), 5, SendClock.MaxHz);
                 _level = Json.Str(msg, "level") ?? "";
                 _state = "in";
                 _joinedAt = Environment.TickCount64;
+                _ticketsGot = 0;
                 Win32.Log($"mp: joined as player {_pid}, level '{_level}', {_tickHz} Hz");
                 DevConsole.Log($"joined as player {_pid}" +
                                (_level.Length > 0 ? $" — the session is on '{_level}'" : ""));
@@ -436,13 +446,25 @@ internal static class MpClient
                 break;
 
             case "tick":
-                _tickHz = Math.Clamp(Json.Int(msg, "tick", _tickHz), 5, 60);
+                _tickHz = Math.Clamp(Json.Int(msg, "tick", _tickHz), 5, SendClock.MaxHz);
                 break;
 
             case "full":
                 _state = "full";
                 DevConsole.Log($"that session is full ({Json.Int(msg, "max")} players)");
                 _run = false;
+                break;
+
+            case "no":
+                // an online server doesn't let us in (or not any more). A ticket it doesn't know is used up or too
+                // old -- the server was started again, say: one more, but not for ever
+                if (_pid == 0 && _tickets is not null && Json.Bool(msg, "again") && _ticketsGot < 4)
+                {
+                    Win32.Log("mp: that ticket is used up -- getting another");
+                    _ticket = "";
+                    break;
+                }
+                TurnedAway(Json.Str(msg, "why") ?? "you can't be on this server");
                 break;
 
             case "bust":
@@ -457,7 +479,11 @@ internal static class MpClient
                 break;
 
             case "ehps":
-                EnemyHp.FromServer(Json.Int(msg, "lvl", int.MinValue), Json.Int(msg, "ep"), Json.Floats(msg, "e"));
+                EnemyHp.FromServer(Json.Int(msg, "lvl", int.MinValue), Json.Int(msg, "ep"), Json.Floats(msg, "e"), Json.Int(msg, "hits") == 1);
+                break;
+
+            case "ehits":
+                EnemyHp.FromServerHits(Json.Int(msg, "lvl", int.MinValue), Json.Int(msg, "ep"), Json.Doubles(msg, "h"));
                 break;
 
             case "anims":
@@ -481,7 +507,7 @@ internal static class MpClient
                 break;
 
             case "eord":
-                SamuraiOrders.FromServer(Json.Int(msg, "lvl", int.MinValue), Json.Doubles(msg, "o"), Json.Int(msg, "v", 1), Json.Doubles(msg, "pl"));
+                SamuraiOrders.FromServer(Json.Int(msg, "lvl", int.MinValue), Json.Doubles(msg, "o"), Json.Int(msg, "v", 1), Json.Doubles(msg, "pl"), Json.Int(msg, "see") == 1);
                 break;
 
             case "sanim":
@@ -599,6 +625,35 @@ internal static class MpClient
             sb.Append("]}");
             SendRaw(sb.ToString());
         }
+    }
+
+    /// <summary>Hits OUR player landed: "ehit" {lvl, ep, h:[n, id, prim, type, dx, dy, dz, drop, before, ...]}, 10 a packet.</summary>
+    public static void SendEnemyHits(int lvl, int ep, List<double> rows)
+    {
+        if (!InSession) return;
+        for (int at = 0; at < rows.Count; at += 90)
+        {
+            var sb = new StringBuilder(96 + 8 * 90);
+            sb.Append("{\"t\":\"ehit\",\"pid\":").Append(_pid).Append(",\"key\":").Append(Json.Quote(_key))
+              .Append(",\"lvl\":").Append(lvl).Append(",\"ep\":").Append(ep).Append(",\"h\":[");
+            for (int i = at; i < Math.Min(rows.Count, at + 90); i++)
+            {
+                if (i > at) sb.Append(',');
+                sb.Append(Math.Round(rows[i], 3).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            SendRaw(sb.Append("]}").ToString());
+        }
+    }
+
+    /// <summary>The samurai at peace whose own eyes have OUR player right now: "esee" {lvl, s:[id, ...]}. The server notices by it.</summary>
+    public static void SendSamuraiSees(int lvl, List<uint> ids)
+    {
+        if (!InSession) return;
+        var sb = new StringBuilder(96 + 8 * ids.Count);
+        sb.Append("{\"t\":\"esee\",\"pid\":").Append(_pid).Append(",\"key\":").Append(Json.Quote(_key))
+          .Append(",\"lvl\":").Append(lvl).Append(",\"s\":[");
+        for (int i = 0; i < Math.Min(ids.Count, 60); i++) { if (i > 0) sb.Append(','); sb.Append(ids[i]); }
+        SendRaw(sb.Append("]}").ToString());
     }
 
     /// <summary>Clip starts of the samurai this copy is the authority for: "sanim" {lvl, a:[id, key, i2, f3, f4, f5, ...]}.</summary>

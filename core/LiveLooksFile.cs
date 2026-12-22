@@ -14,6 +14,8 @@ namespace MiniNinjas.Mods;
 ///   begin alike but count his bones each their own way -- with a look on, keyed by the start, one version's body went
 ///   on another and came out spiky (2026-12-13). The overlay draws <see cref="Mesh.Vertices"/> /
 ///   <see cref="Mesh.Indices"/> instead (nothing, when hidden).</item>
+/// <item><b>Cloth</b> (Hiro's head ribbon): the game moves its points every frame, so it is known by its triangle list alone
+///   (<see cref="Mesh.Moving"/>: no vertex key) and drawn with the points the game has, only its triangles ours.</item>
 /// <item><b>Pictures:</b> known the way a texture pack knows them, by <see cref="TexmodHash"/> of the top mip as the game
 ///   loaded it. The overlay keeps hold of every <see cref="Data.Watch"/>ed one as it loads, and paints
 ///   <see cref="Picture.Chain"/> (every mip, the level file's order) into it when asked -- or back what it had.</item>
@@ -30,7 +32,9 @@ public static class LiveLooksFile
     /// triangle list (so a draw that cannot be it is passed by without looking).</param>
     public sealed record Mesh(ulong VertexKey, ulong IndexKey, int Count, int Numbers, int Stride, byte[] Vertices, ushort[] Indices)
     {
-        public bool Hidden => Vertices.Length == 0;
+        /// <summary>The game moves its points: only its triangles are known and changed.</summary>
+        public bool Moving => VertexKey == 0;
+        public bool Hidden => Moving ? Indices.Length == 0 : Vertices.Length == 0;
     }
 
     public sealed record Picture(uint Crc, byte[] Chain);

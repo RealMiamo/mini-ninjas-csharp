@@ -25,7 +25,8 @@ then `join 1`.
 * **Port** — `0` (shown as `any`) means it picks a free one. **Change port** moves a running server;
   anyone connected has to join again, because the game sends to the address it joined on.
 * **Updates/s** — how many snapshots a second the session sends: how often a remote player's
-  position changes at all, and therefore how much there is to smooth over. 20 is the default;
+  position changes at all, and therefore how much there is to smooth over. 5 to 64, 20 is the default
+  (the online server runs at 64; 8 players at 64 measured about 6 Mbit/s of upload and 1% of a core, samurai not counted);
   **Change rate** moves a running session and tells everyone in it. The clients follow it — each
   copy sends its own position at this rate and interpolates the other player across this interval,
   so there is one number rather than three that have to agree.
@@ -121,3 +122,10 @@ the terrain.
 
 Self-contained, single file, **never trimmed** (WinForms resolves controls reflectively; a trimmed
 build starts, shows nothing and exits).
+
+## The online server (`online/`)
+
+The same session code without the window, for a Linux machine that is always on. It is on the list the game's Servers
+page reads, and lets in only players with a ticket from the launcher's service (admins only, until one opens it on the
+launcher's Admin page). `online/put_server.py <address>` puts it on its machine; `python test_online.py <exe>` checks it.
+The plan is docs/hosting_plan.md, step 9. This window's own servers and LAN need no account, as before.

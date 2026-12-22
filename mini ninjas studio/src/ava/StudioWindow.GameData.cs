@@ -23,9 +23,9 @@ public partial class StudioWindow
     void EnsureGameData(bool force = false)
     {
         if (_gameDataTask is not null) return;
-        var game = _api.GamePath();
+        var game = _api.CleanGame();
         if (string.IsNullOrEmpty(game) || !Directory.Exists(Path.Combine(game, "Scenes", "Locations"))) { RefreshGameData(); return; }
-        bool ninjas = force || !PyStudio.HasSubjects(AssetsHere), palette = force || !PaletteBuild.Have(AssetsHere);
+        bool ninjas = force || !SubjectsBuild.Current(AssetsHere), palette = force || !PaletteBuild.Have(AssetsHere);
         if (!ninjas && !palette) { RefreshGameData(); return; }
         void Say(string s) => Dispatcher.UIThread.Post(() => SetHint(_gameDataState, s, ""));
         _gameDataRebuild.IsEnabled = false;
@@ -42,12 +42,26 @@ public partial class StudioWindow
             {
                 _gameDataTask = null;
                 _groundCat = null; _grassCat = null; _grassPicsTried = false;
+                if (ninjas) ForgetNinjas();
                 if (_mBrowse.SelectedIndex == 0) FillNamed();
                 RefreshGameData();
                 if (failed.Count > 0) SetHint(_gameDataState, "Could not read " + string.Join("; ", failed), "bad");
                 if (done.Count > 0) Toast("Read from the game — " + string.Join(" · ", done));
             });
         });
+    }
+
+    /// <summary>The ninjas were read again: let go of the ones already opened, and show the one in view anew.</summary>
+    void ForgetNinjas()
+    {
+        bool shown = _target is { } cur && _mView.HasMesh(TargetKey(cur));
+        foreach (var t in PyStudio.Targets) if (_mView.HasMesh(TargetKey(t.Key))) _mView.Forget(TargetKey(t.Key));
+        _targetBones.Clear();
+        if (shown) _ = SetTargetSafe(_target!);
+        bool animated = _rigged.Count > 0;
+        foreach (var k in _rigged.Keys) _aView.Forget("anim:" + k);
+        _rigged.Clear();
+        if (animated) _ = PickNinjaSafe(_aNinja);
     }
 
     /// <summary>The Settings section: what is here, and a rebuild.</summary>

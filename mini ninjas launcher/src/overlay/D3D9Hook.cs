@@ -299,6 +299,7 @@ internal static unsafe class D3D9Hook
         try { NoteShutdownIfWindowGone(GameWindow); } catch { }
         try { Tpf.CrosshairSwap.Tick(); } catch { }
         try { Tpf.LiveDraw.Tick(device); } catch { }
+        try { Tpf.WorldDraw.Tick(device); Console.SnowPile.Tick(); Console.FlaskItems.Tick(device); Console.PotionInHand.Tick(); } catch { }     // (nothing before the first `snowpile`)
         try { Renderer.Beat(); Renderer.Draw(device); } catch { }
         return ((delegate* unmanaged[Stdcall]<IntPtr, int>)_origEndScene)(device);
     }

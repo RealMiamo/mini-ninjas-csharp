@@ -53,8 +53,19 @@ internal static unsafe class SamuraiOrders
         public int Seq; public long At; public float Tx, Ty, Tz; public bool Released;
         // its own measured pace here, and the multiplier that makes it keep up with its authority
         public float LastPx, LastPz, Speed, Mult = 1f; public long LastPosAt;
+        // after OUR player: since when, when it was last told "you see them" and how often, since when it
+        // has been idle again, whether what it "sees" is only our word, and what it has done since
+        public long MineAt, AlertAt, IdleSince; public int Alerts; public bool Forced, PushedIn, Struck, LateSaid, WasFighting;
+        // at its post: since when its eyes have had our player, when it was last calmed, its eyes shut until
+        public long SeenAt, CalmedAt, EyesShutUntil;
     }
     static readonly Dictionary<IntPtr, Given> _given = [];
+    /// <summary>The server takes "this samurai sees my player" from the copies (orders with "see": 1).</summary>
+    static bool _serverEyes;
+    static readonly List<uint> _seesUs = [];
+    static long _nextSees;
+    static int _seenSaid, _alerts, _alertLogs, _seenLogs, _struck, _refusedSeen;
+    static long _struckSumMs;
     static int _issued, _waitingFight, _reportSquads, _behLogs;
     /// <summary>Samurai of squads the GAME runs here (a behaviour not decoded): orders 0/1 are not given.</summary>
     static readonly HashSet<uint> _gameRun = [];
@@ -85,7 +96,7 @@ internal static unsafe class SamuraiOrders
     {
         SamuraiPlace.Clear();
         _held.Clear(); _given.Clear(); _reportedSquads.Clear(); _quiet.Clear(); _gameRun.Clear(); _gameRunSquads.Clear(); _folHeld.Clear();
-        _behLogs = 0; _sped.Clear(); _placed.Clear(); _stopped.Clear(); _tooFarLogged.Clear(); _pst.Clear(); _lastSpdSet.Clear();
+        _behLogs = _alertLogs = _seenLogs = 0; _sped.Clear(); _placed.Clear(); _ownClip.Clear(); _stopped.Clear(); _tooFarLogged.Clear(); _pst.Clear(); _lastSpdSet.Clear();
     }
 
     /// <summary>
@@ -252,9 +263,10 @@ internal static unsafe class SamuraiOrders
     // ── the orders ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>From the network thread: "eord".</summary>
-    public static void FromServer(int lvl, double[]? o, int version, double[]? seen = null)
+    public static void FromServer(int lvl, double[]? o, int version, double[]? seen = null, bool eyes = false)
     {
         if (o == null) return;
+        _serverEyes = eyes;
         if (seen != null)
         {
             string pl = string.Join(", ", seen.Select(v => ((int)v).ToString()));
@@ -289,6 +301,11 @@ internal static unsafe class SamuraiOrders
     static readonly List<double> _animOut = [];
     static readonly List<(uint Id, uint Key, int I2, float F3, float F4, float F5)> _animIn = [];
     static bool _replayingClip;
+    /// <summary>The last clip a samurai shown here started by itself: OUR hit on it makes it flinch at once.</summary>
+    static readonly Dictionary<IntPtr, (uint Key, long At)> _ownClip = [];
+    static int _clipsSame;
+    /// <summary>Is this samurai run by another player's copy, and only shown on this one? (Game thread.)</summary>
+    public static bool ShownFromAnother(IntPtr a) => _placed.ContainsKey(a);
     static int _clipsSent, _clipsPlayed, _clipsMissing, _clipLogs;
     static int _ownStarts, _clipsSeenAt, _playedSeenAt, _missingSeenAt;
     static uint _ownLastKey;
@@ -305,7 +322,7 @@ internal static unsafe class SamuraiOrders
     {
         // RE (2026-12-09 "some animations dont align up all the way"): a samurai SHOWN here starting a
         // clip of its OWN (not one its authority started) -- its own script still runs on this copy
-        if (!_replayingClip && _placed.ContainsKey(a)) { _ownStarts++; _ownLastKey = key; }
+        if (!_replayingClip && _placed.ContainsKey(a)) { _ownStarts++; _ownLastKey = key; _ownClip[a] = (key, Environment.TickCount64); }
         if (_replayingClip || !_authActors.TryGetValue(a, out uint id)) return;
         if (!float.IsFinite(f3) || !float.IsFinite(f4) || !float.IsFinite(f5)) return;
         lock (_gate) { if (_animOut.Count < 600) _animOut.AddRange([id, key, i2, f3, f4, f5]); }
@@ -338,6 +355,9 @@ internal static unsafe class SamuraiOrders
         foreach (var (id, key, i2, f3, f4, f5) in play)
         {
             if (!byId.TryGetValue(id, out var a) || !_placed.ContainsKey(a)) continue;      // only ones we show
+            // ⚠ IT IS PLAYING THAT ALREADY: our own hit made it flinch here at once, and the copy that runs
+            // it now says the same flinch, a moment later -- starting it again would be a stutter
+            if (_ownClip.TryGetValue(a, out var mine) && mine.Key == key && Environment.TickCount64 - mine.At < 700) { _clipsSame++; _ownClip.Remove(a); continue; }
             var clip = EnemySync.ClipOf(key);
             if (clip == IntPtr.Zero) { _clipsMissing++; continue; }
             var fn = (IntPtr)U((IntPtr)U(a) + SLOT_ACTIVATE_SEGMENT * 4);
@@ -944,6 +964,19 @@ internal static unsafe class SamuraiOrders
     static long _matchLogAt;
     static int _orderLogs, _kindChanges, _moveLogs;
 
+    /// <summary>Is it busy with something a hit or a spell did to it, or dying?</summary>
+    static bool Reacting(IntPtr sc)
+    {
+        foreach (var t in Vec(sc + SC_TASKS, 16))
+        {
+            var c = Cls(t);
+            if (c.Contains("HitAnim") || c.Contains("Stunned") || c.Contains("Frozen") || c.Contains("Freeze") || c.Contains("Sneeze")
+                || c.Contains("Caltrops") || c.Contains("SunRay") || c.Contains("Vulnerable") || c.Contains("Dance")
+                || c.Contains("Tornado") || c.Contains("ActorDie") || c.Contains("ActorDead")) return true;
+        }
+        return false;
+    }
+
     /// <summary>Is this samurai in a fight HERE (its own AI has it until step 2)?</summary>
     static bool Fighting(IntPtr sc)
     {
@@ -958,24 +991,49 @@ internal static unsafe class SamuraiOrders
 
     // ── quieting: the server decides who a samurai notices ──────────────────────────────────
     const int SCRIPT_CAN_ATTACK = 0x13c, MODS_FROM = 0x8c, MODS_TO = 0xcc, MODS_SIGHT_A = 0x98, MODS_SIGHT_B = 0xa0, SC_CULLED = 0x45;
-    sealed class Quieted { public IntPtr Script; public byte[] Saved = []; public byte Attack; }
+    sealed class Quieted { public IntPtr Script; public byte[] Saved = []; public byte Attack; public bool EyesOpen; }
     static readonly Dictionary<IntPtr, Quieted> _quiet = [];
 
-    /// <summary>The EnemySync/MpBodies recipe: can-attack off, perception switches off, both sight ranges 0.</summary>
-    static void Quiet(IntPtr a, IntPtr sc)
+    /// <summary>
+    /// The EnemySync/MpBodies recipe: can-attack off, its switches off, both sight ranges 0 -- or, with
+    /// its eyes open, as far as they reach by themselves: it may see our player (the server is told),
+    /// but not strike until the server has said whose it is.
+    /// </summary>
+    static void Quiet(IntPtr a, IntPtr sc, bool eyes = false)
     {
-        if (_quiet.ContainsKey(a) || !Mem.Readable(sc + MODS_FROM, SCRIPT_CAN_ATTACK + 1 - MODS_FROM)) return;
+        if (_quiet.TryGetValue(a, out var had)) { if (had.EyesOpen != eyes && had.Script == sc) SetEyes(had, eyes); return; }
+        if (!Mem.Readable(sc + MODS_FROM, SCRIPT_CAN_ATTACK + 1 - MODS_FROM)) return;
         var q = new Quieted { Script = sc, Saved = new byte[MODS_TO - MODS_FROM], Attack = *(byte*)(sc + SCRIPT_CAN_ATTACK) };
         for (int o = MODS_FROM; o < MODS_TO; o++) q.Saved[o - MODS_FROM] = *(byte*)(sc + o);
         *(byte*)(sc + SCRIPT_CAN_ATTACK) = 0;
-        for (int o = MODS_FROM; o < MODS_TO; o++) { byte cur = *(byte*)(sc + o); if (cur is 0 or 1) *(byte*)(sc + o) = 0; }
-        *(float*)(sc + MODS_SIGHT_A) = 0f;
-        *(float*)(sc + MODS_SIGHT_B) = 0f;
+        for (int o = MODS_FROM; o < MODS_TO; o++)
+        {
+            // ⚠ NOT THE RED FLASH (+0xc2): our sword still hits one the other player is fighting, and it
+            // must turn red here like any other (it is only a switch for how a hit LOOKS)
+            if (o == EnemyHp.SCRIPT_FLASHES) continue;
+            byte cur = *(byte*)(sc + o);
+            if (cur is 0 or 1) *(byte*)(sc + o) = 0;
+        }
         _quiet[a] = q;
+        SetEyes(q, eyes);
+    }
+
+    /// <summary>⚠ The numbers AND the eyes themselves, which keep their own copy (see SamuraiSenses).</summary>
+    static void SetEyes(Quieted q, bool open)
+    {
+        if (!Mem.Readable(q.Script + MODS_SIGHT_A, MODS_SIGHT_B + 4 - MODS_SIGHT_A)) return;
+        q.EyesOpen = open;
+        for (int i = 0; i < 4; i++)
+        {
+            *(byte*)(q.Script + MODS_SIGHT_A + i) = open ? q.Saved[MODS_SIGHT_A - MODS_FROM + i] : (byte)0;
+            *(byte*)(q.Script + MODS_SIGHT_B + i) = open ? q.Saved[MODS_SIGHT_B - MODS_FROM + i] : (byte)0;
+        }
+        SamuraiSenses.Eyes(q.Script);
     }
 
     /// <summary>Its own AI back, exactly as it was (it fights the player of THIS copy now).</summary>
-    static void Unquiet(IntPtr a)
+    /// <param name="toFight">The server sends it at our player: it must be able to see.</param>
+    static void Unquiet(IntPtr a, bool toFight = false)
     {
         if (!_quiet.Remove(a, out var q)) return;
         try
@@ -983,8 +1041,85 @@ internal static unsafe class SamuraiOrders
             if (EnemyHp.ScriptOfPublic(a) != q.Script || !Mem.Readable(q.Script + MODS_FROM, SCRIPT_CAN_ATTACK + 1 - MODS_FROM)) return;
             for (int o = MODS_FROM; o < MODS_TO; o++) *(byte*)(q.Script + o) = q.Saved[o - MODS_FROM];
             *(byte*)(q.Script + SCRIPT_CAN_ATTACK) = q.Attack;
+            if (toFight) SamuraiSenses.MakeSighted(q.Script);
+            // ⚠ WITHOUT THIS IT STAYS BLIND: the numbers are only read when a goal starts. A samurai sent
+            // at us stood about or searched instead of attacking (the author 2026-12-16: "samurais act alot
+            // more passive before attacking the players")
+            SamuraiSenses.Eyes(q.Script);
         }
         catch { }
+    }
+
+    /// <summary>What it is busy with, for the log.</summary>
+    static string Busy(IntPtr sc)
+    {
+        var l = new List<string>();
+        foreach (var t in Vec(sc + SC_TASKS, 16)) { var c = Cls(t); if (c.Length > 0) l.Add(c.Replace("CPPScript::", "")); }
+        return l.Count > 0 ? string.Join(" > ", l) : "nothing";
+    }
+
+    /// <summary>
+    /// A samurai the server sent at OUR player: told that it sees them, so the game's own surprise and
+    /// fight follow at once -- and told again if it ever falls back to idling while it is still ours.
+    /// </summary>
+    static void Rouse(IntPtr a, uint id, IntPtr sc, Given g, IntPtr player, bool hidden, long now)
+    {
+        if (player == IntPtr.Zero) return;
+        // ⚠ NOT OUT OF A STUN, A SNEEZE, A KNOCK-BACK OR ITS OWN DEATH: it idles then because it has to
+        if (Reacting(sc)) { g.IdleSince = 0; return; }
+        int state = SamuraiSenses.State(sc);
+        bool sees = SamuraiSenses.Sees(a, player);
+        var (obj, visible) = SamuraiSenses.Target(sc);
+        bool onUs = visible && obj == (uint)(nint)player;
+
+        if (sees) g.Forced = false;                        // its own eyes have them: from here on the game's
+        if (g.Forced && (hidden || now - g.AlertAt > 10000))
+        {
+            // ⚠ our word is not for good: a ninja who hides from it is looked for, as in the game
+            SamuraiSenses.LostSight(sc, player);
+            g.Forced = false;
+        }
+        if (state != 0) g.IdleSince = 0; else if (g.IdleSince == 0) g.IdleSince = now;
+
+        bool first = g.Alerts == 0;
+        if (!hidden && (first || state == 0 && now - g.IdleSince > 1500 && now - g.AlertAt > 4000))
+        {
+            g.AlertAt = now; g.Alerts++; g.PushedIn = false;
+            bool did = onUs && state != 0;                 // already at it by itself
+            if (!did)
+            {
+                // it was after the other player a moment ago: into the fight, no second surprise
+                bool straight = first && g.WasFighting;
+                did = straight ? SamuraiSenses.IntoFight(a, sc, player) : SamuraiSenses.Alert(a, sc, player);
+                if (did) { g.Forced = !sees; g.PushedIn = straight; _alerts++; }
+            }
+            if (_alertLogs++ < 60)
+                Win32.Log($"samurai brain: samurai {id} {(onUs && state != 0 ? "had already seen us" : did ? "told that it sees us" : "could NOT be told that it sees us")}{(first ? "" : $" (again, {g.Alerts}x)")} "
+                          + $"-- its own eyes {(sees ? "have us" : "do not have us")}, reach {SamuraiSenses.Range(a):0}; state {state} -> {SamuraiSenses.State(sc)}, busy with {Busy(sc)}");
+        }
+        else if (!hidden && g.Alerts > 0 && !g.PushedIn && state == 0 && now - g.AlertAt > 1200)
+        {
+            g.PushedIn = true;                             // the alert did not take: straight into the fight
+            bool did = SamuraiSenses.IntoFight(a, sc, player);
+            if (did && !sees) g.Forced = true;
+            if (_alertLogs++ < 60) Win32.Log($"samurai brain: samurai {id} still idle after the alert -- sent straight into the fight{(did ? "" : " (refused)")}; busy with {Busy(sc)}");
+        }
+
+        if (!g.Struck)
+        {
+            foreach (var t in Vec(sc + SC_TASKS, 16))
+                if (Cls(t).Contains("Attack"))
+                {
+                    g.Struck = true; _struck++; _struckSumMs += now - g.MineAt;
+                    if (_alertLogs++ < 60) Win32.Log($"samurai brain: samurai {id} first strike {(now - g.MineAt) / 1000.0:0.0} s after it was sent at us");
+                    break;
+                }
+            if (!g.Struck && !g.LateSaid && now - g.MineAt > 15000)
+            {
+                g.LateSaid = true;
+                if (_alertLogs++ < 60) Win32.Log($"samurai brain: samurai {id} has not struck 15 s after it was sent at us -- state {state}, target {(obj == 0 ? "none" : onUs ? "us, seen" : visible ? "someone else" : "not seen")}, eyes {(sees ? "have us" : "do not have us")} (reach {SamuraiSenses.Range(a):0}), busy with {Busy(sc)}");
+            }
+        }
     }
 
     /// <summary>Keep it stepping far from OUR player (the engine culls those: script +0x45).</summary>
@@ -1034,6 +1169,9 @@ internal static unsafe class SamuraiOrders
         _placedNow.Clear();
         _authActors.Clear();
         _sqAuth.Clear(); _sqFollowed.Clear();
+        _seesUs.Clear();
+        var player = GameApi.Player();
+        bool hidden = GameApi.Hidden();
         var byId = new Dictionary<uint, IntPtr>();
         int known = 0, matched = 0;
         foreach (var (a, id, _) in EnemyHp.Known())
@@ -1079,12 +1217,19 @@ internal static unsafe class SamuraiOrders
             if (o.Kind is 2 or 3 && mine)
             {
                 // ⚠ THE FIGHT IS THE GAME'S: its own AI, fighting the player of this copy
-                if (!g.Released) { Unquiet(a); g.Released = true; _engagedHere++; if (_moveLogs++ < 30) Win32.Log($"samurai brain: samurai {id} is after us -- its own AI has it here"); }
-                // ⚠ AND STILL SENT AT US WHILE IT CHASES: its own AI had not noticed us yet, and stood
-                // with its locomotion off (21:44, samurai 7397 "chasing" 20 s with LC do 0) -- which
-                // every other copy then showed as a samurai crawling. The move order runs it at us
-                // until its own AI takes over (RE open: the game's own alert, to wake it directly).
-                if (o.Kind == 2 && now - g.At > 400 && PeerPos(me, out float cx, out float cy, out float cz))
+                if (!g.Released)
+                {
+                    Unquiet(a, toFight: true); g.Released = true; _engagedHere++;
+                    g.MineAt = now; g.AlertAt = g.IdleSince = g.SeenAt = 0; g.Alerts = 0; g.Forced = g.PushedIn = g.Struck = g.LateSaid = false;
+                    if (_moveLogs++ < 30) Win32.Log($"samurai brain: samurai {id} is after us -- its own AI has it here");
+                }
+                Rouse(a, id, sc, g, player, hidden, now);
+                g.WasFighting = true;
+                // ⚠ SENT AT US ONLY WHILE IT IDLES: a move order on top of its own surprise, fight or
+                // search pulled it out of them twice a second. It was given all through the chase while
+                // nothing woke its AI (21:44, samurai 7397 "chasing" 20 s with LC do 0).
+                if (o.Kind == 2 && !hidden && SamuraiSenses.State(sc) == 0 && !Reacting(sc) && now - g.MineAt > 1500
+                    && now - g.At > 400 && PeerPos(me, out float cx, out float cy, out float cz))
                 {
                     float ddx = cx - g.Tx, ddz = cz - g.Tz;
                     if (ddx * ddx + ddz * ddz > 40f * 40f || now - g.At > 1500)
@@ -1092,8 +1237,28 @@ internal static unsafe class SamuraiOrders
                 }
                 continue;
             }
-            if (g.Released) { g.Released = false; g.Seq = -1; }
-            Quiet(a, sc);
+            bool done = g.Released;                                  // no longer ours to fight
+            if (done) { g.Released = false; g.Seq = -1; g.EyesShutUntil = now + 2000; g.SeenAt = 0; }
+            g.WasFighting = o.Kind is 2 or 3;
+
+            // ⚠ AT PEACE ITS EYES STAY OPEN: the game's own senses (20 m, its cone, walls, grass) say when
+            // it sees OUR player, and the server is told -- the server alone noticed at 10 m at most
+            bool eyes = o.Kind is 0 or 1 && _serverEyes && now >= g.EyesShutUntil;
+            Quiet(a, sc, eyes);
+            if (eyes)
+            {
+                if (SamuraiSenses.Sees(a, player))
+                {
+                    _seesUs.Add(id);
+                    if (g.SeenAt == 0) { g.SeenAt = now; _seenSaid++; if (_seenLogs++ < 30) Win32.Log($"samurai brain: samurai {id} sees us by itself (its eyes reach {SamuraiSenses.Range(a):0}) -- the server is told"); }
+                }
+                else if (SamuraiSenses.Target(sc).Obj == 0) g.SeenAt = 0;
+                // the server keeps it at peace (it is on its way back, or nobody heard): then it is
+                if (g.SeenAt != 0 && now - g.SeenAt > 1500) { g.SeenAt = 0; g.EyesShutUntil = now + 5000; _refusedSeen++; }
+            }
+            // ⚠ AND NO FIGHT LEFT OVER: one that is not ours to fight here forgets our player -- it would
+            // circle us without striking, in a place round us that a samurai which IS after us needs
+            else if (done || (now - g.CalmedAt > 1000 && SamuraiSenses.Target(sc).Obj != 0)) { SamuraiSenses.Calm(sc); g.CalmedAt = now; }
 
             // ⚠ "POSITIONS EVERYWHERE": not ours to run -- shown exactly as its authority runs it.
             // (Far-off samurai "flying in the background" (21:2x) was the authority reporting ones it
@@ -1110,6 +1275,7 @@ internal static unsafe class SamuraiOrders
             // the way back after a chase (to where the chase began). Skipped, nothing took it back:
             // C08's patrol stayed "going back" -- deaf -- for good (the author 2026-12-09: "much more passive").
             if (_gameRun.Contains(id) && o.Kind == 0) continue;
+            if (g.SeenAt != 0) continue;                              // it has just seen us: its surprise, not a walk
 
             switch (o.Kind)
             {
@@ -1180,6 +1346,7 @@ internal static unsafe class SamuraiOrders
         if (m != _lastMatch && now - _matchLogAt > 3000 && _orderLogs++ < 40) { _lastMatch = m; _matchLogAt = now; Win32.Log("samurai brain: " + m); }
         // ten times a second (every step of this tick): the other copies show these from it
         if (_authRows.Count > 0 && now >= _nextReport) { _nextReport = now + 90; MpClient.SendSamuraiPositions(EnemyHp.LevelPublic, _authRows, _authSampleMs); }
+        if (_seesUs.Count > 0 && now >= _nextSees) { _nextSees = now + 90; MpClient.SendSamuraiSees(EnemyHp.LevelPublic, _seesUs); }
     }
 
     static double _authSampleMs;
@@ -1307,6 +1474,7 @@ internal static unsafe class SamuraiOrders
         lock (_gate) { n = _orders.Count; foreach (var o in _orders.Values) { if (o.Kind == 2) chase++; if (o.Kind == 3) fight++; } }
         return $"samurai brain: {n} samurai run by the server on level {_lvl} ({chase} chasing, {fight} fighting); reported {_reportSquads} squad(s); "
              + $"{_held.Count} squad(s) on hold here, {_quiet.Count} quieted; orders given {_issued}, fights handed to this copy {_engagedHere}; "
+             + $"saw us by themselves {_seenSaid}x (left at peace {_refusedSeen}x), told that they see us {_alerts}x, first strike after {(_struck > 0 ? _struckSumMs / 1000.0 / _struck : 0):0.0} s on average ({_struck}); "
              + $"authority rows heard {_folRows}, move sets copied {_folSets}; {_placed.Count} placed every frame (placings {_places}, skipped {_placeSkips}); clips sent {_clipsSent}, played {_clipsPlayed}, not found {_clipsMissing}; " + SamuraiAnimProbe.Status();
     }
 }

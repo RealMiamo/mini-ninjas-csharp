@@ -6,6 +6,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using MiniNinjas.Studio.IO;
 
 namespace MiniNinjas.Studio.Ava;
@@ -217,6 +218,7 @@ public partial class StudioWindow
             });
         }
         int tex = RestoreProjectTextures(root), layers = RestoreProjectLayers(root);
+        int sounds = await RestoreProjectSounds(root);
         RestoreModDetails(root);
         _levelDirty = false;
         RefreshLevelList();
@@ -231,6 +233,7 @@ public partial class StudioWindow
         if (props > 0) bits.Add($"{props} prop(s)");
         if (tex > 0) bits.Add($"{tex} reskin(s)");
         if (layers > 0) bits.Add($"{layers} model(s)");
+        if (sounds > 0) bits.Add($"{sounds} new sound(s)");
         Toast($"Opened {ProjTitle}: {string.Join(", ", bits)}" + (missing > 0 ? $" — {missing} use props this game's catalogue doesn't have." : "."));
         return true;
     }
@@ -263,7 +266,8 @@ public partial class StudioWindow
 
     int RestoreProjectTextures(JsonObject root)
     {
-        _slotCustom.Clear(); _slotCustomRgba.Clear();
+        RestoreUnmirrored((UnmirrorOffered ? root["unmirror"] as JsonArray ?? [] : []).Select(x => x?.ToString() ?? "").Where(s => MiniNinjas.Mods.Unmirror.WhoOf(s) is not null));
+        _slotCustom.Clear(); _slotCustomRgba.Clear(); _setAside.Clear();
         int n = 0;
         if (root["textures"] is not JsonObject tex) return 0;
         foreach (var (slot, node) in tex)
@@ -277,7 +281,7 @@ public partial class StudioWindow
 
     int RestoreProjectLayers(JsonObject root)
     {
-        _mLayers.Clear(); _selLayer = null;
+        _mLayers.Clear(); _selLayer = null; _baseShown.Clear();
         foreach (var node in root["layers"] as JsonArray ?? [])
         {
             if (node is not JsonObject j || j["geo"] is not JsonObject g) continue;
@@ -295,7 +299,19 @@ public partial class StudioWindow
                 Pos = [.. pos], Idx = idx, Uv = uv, TexPng = UriBytes(j["tex"]?.ToString()),
                 Off = V3(x["off"]), Rot = V3(x["rot"]), Pivot = V3(x["pivot"]), Scale = x["scale"] is JsonValue sv && sv.TryGetValue<double>(out var s) ? (float)s : 1f,
                 Visible = j["visible"]?.GetValue<bool>() != false,
+                KeepPack = j["keep_pack"]?.GetValue<bool>() != false, Ribbon = j["ribbon"]?.GetValue<bool>() == true,
             };
+            // its own bones (an FBX made on his skeleton): four a point
+            if (j["skin"] is JsonObject sk && sk["bones"] is JsonArray sb && sk["weights"] is JsonArray sw && sb.Count == pos.Count / 3 * 4 && sw.Count == sb.Count)
+            {
+                l2.Bones = [.. sb.Select(x => x is JsonValue xv && xv.TryGetValue<int>(out var i) ? i : 0)];
+                l2.Weights = [.. sw.Select(F)];
+            }
+            // where its own skeleton has his bones (null: none there); which skeleton it moves with (older projects: its own weights or his)
+            if (j["joints"] is JsonArray ja && ja.Count > 0 && ja.Count % 3 == 0)
+                l2.Joints = [.. ja.Select(x => x is JsonValue xv && xv.TryGetValue<double>(out var d) ? (float)d : float.NaN)];
+            l2.Rig = j["rig"]?.ToString() is "hiro" or "own" or "auto" ? j["rig"]!.ToString() : l2.Bones is not null ? "own" : "hiro";
+            if (l2.Rig == "own" && l2.Bones is null) l2.Rig = "hiro";
             _mLayers.Add(l2);
             UploadLayer(l2);
         }
@@ -482,7 +498,8 @@ public partial class StudioWindow
             File.Move(tmp, path, overwrite: true);
             _projRoot = root; _projPath = path; _levelDirty = false;
             ShowLevelState(); RefreshLevelList();
-            Toast($"Saved {Path.GetFileName(path)} — {_projLevels.Count} level(s), {_slotCustom.Count} reskin(s), {_mLayers.Count} model(s).");
+            AudioHeader();
+            Toast($"Saved {Path.GetFileName(path)} — {_projLevels.Count} level(s), {_slotCustom.Count} reskin(s), {_mLayers.Count} model(s)" + (_newSounds.Count > 0 ? $", {_newSounds.Count} new sound(s)." : "."));
         }
         catch (Exception e) { Toast("could not save: " + e.Message); App.Log("save project", e); }
     }
@@ -501,6 +518,10 @@ public partial class StudioWindow
         root["scene"] = scenes.Count > 0 ? (_projCur >= 0 ? scenes[_projCur] : scenes[0])!.DeepClone() : null;
         root["textures"] = ProjectTextures(root["textures"] as JsonObject);
         root["layers"] = ProjectLayers();
+        // the body slots drawn non-mirrored (their reskins, above, are sheets)
+        if (_unmirrored.Count > 0) root["unmirror"] = new JsonArray([.. _unmirrored.Order(StringComparer.Ordinal).Select(s => (JsonNode?)s)]); else root.Remove("unmirror");
+        // the new sounds (the Audio tab): the files they were made from, to be made again when it is opened
+        if (_newSounds.Count > 0) root["sounds"] = ProjectSounds(); else root.Remove("sounds");
         var d = _api.ModDetails();
         if (_modView is not null) d = new JsonObject { ["name"] = _modName.Text ?? "", ["author"] = _modAuthor.Text ?? "", ["version"] = _modVersion.Text ?? "1.0", ["description"] = _modDesc.Text ?? "" };
         var mod = root["mod"] as JsonObject ?? new JsonObject { ["scope"] = "__all" };
@@ -544,21 +565,31 @@ public partial class StudioWindow
                 ["xform"] = new JsonObject { ["scale"] = l.Scale, ["off"] = V(l.Off), ["rot"] = V(l.Rot), ["baseScale"] = l.Scale, ["pivot"] = V(l.Pivot) },
                 ["geo"] = new JsonObject { ["verts"] = verts, ["uvs"] = uvs, ["tris"] = new JsonArray(l.Idx.Select(x => (JsonNode?)x).ToArray()) },
                 ["tex"] = l.TexPng is { } p ? "data:image/png;base64," + Convert.ToBase64String(p) : null,
+                ["keep_pack"] = l.KeepPack, ["ribbon"] = l.Ribbon, ["rig"] = l.Rig,
+                ["joints"] = l.Joints is { } jt ? new JsonArray(jt.Select(x => float.IsNaN(x) ? null : (JsonNode?)Math.Round(x, 4)).ToArray()) : null,
+                ["skin"] = l.Bones is { } b && l.Weights is { } w ? new JsonObject
+                {
+                    ["bones"] = new JsonArray(b.Select(x => (JsonNode?)x).ToArray()),
+                    ["weights"] = new JsonArray(w.Select(x => (JsonNode?)Math.Round(x, 4)).ToArray()),
+                } : null,
             });
         }
         return arr;
     }
 
-    /// <summary>Unsaved project work before opening another: Save / Don't save / Cancel.</summary>
+    /// <summary>Unsaved project work before opening another (or starting a new one): Save / Don't save / Cancel.</summary>
+    /// <summary>Work that isn't saved (work done with no project file yet counts too: a model imported, a reskin, a new sound).</summary>
+    bool Unsaved() => _levelDirty && !(_projRoot is null && _mLayers.Count == 0 && _slotCustom.Count == 0 && _newSounds.Count == 0);
+
     async Task<bool> AskSaveFirst()
     {
-        if (!_levelDirty || _projRoot is null) return true;
+        if (!Unsaved()) return true;
         var tcs = new TaskCompletionSource<int>();
         var save = new Button { Content = "Save" }; save.Classes.Add("primary");
         var drop = new Button { Content = "Don't save" }; drop.Classes.Add("sbtn");
         var cancel = new Button { Content = "Cancel" }; cancel.Classes.Add("sbtn");
         save.Click += (_, _) => tcs.TrySetResult(1); drop.Click += (_, _) => tcs.TrySetResult(0); cancel.Click += (_, _) => tcs.TrySetResult(-1);
-        ShowDialog(SmallDialog("Unsaved changes", Hint($"{ProjTitle} has changes that are not saved."), Buttons(cancel, drop, save)));
+        ShowDialog(SmallDialog("Unsaved changes", Hint((_projPath is not null ? ProjTitle : "This project") + " has changes that are not saved. Save them first?"), Buttons(cancel, drop, save)));
         int r = await tcs.Task;
         CloseDialog();
         if (r < 0) return false;
@@ -566,12 +597,78 @@ public partial class StudioWindow
         return true;
     }
 
-    /// <summary>Open / Save project buttons for a mode's action bar.</summary>
+    bool _closeAsking;
+
+    /// <summary>
+    /// Closing the studio asks to save first (the author 2026-12-22: "also ask save changes when closing the studio"): the title
+    /// bar's X, Alt+F4, the taskbar's Close. A close from the code itself (the tests' own) doesn't ask; Restart after an
+    /// update asks through CloseAsking.
+    /// </summary>
+    void AskOnClose()
+    {
+        Closing += (_, e) =>
+        {
+            if (e.IsProgrammatic || !Unsaved()) return;
+            e.Cancel = true;
+            Dispatcher.UIThread.Post(() => _ = CloseAsking());
+        };
+    }
+
+    /// <summary>Close the studio once the unsaved work is saved or let go (Cancel keeps it open).</summary>
+    internal async Task<bool> CloseAsking()
+    {
+        if (_closeAsking) return false;
+        _closeAsking = true;
+        try { if (!await AskSaveFirst()) return false; }
+        catch (Exception e) { App.Log("close", e); return false; }
+        finally { _closeAsking = false; }
+        Close();
+        return true;
+    }
+
+    /// <summary>New / Open / Save project buttons for a mode's action bar.</summary>
     void ProjectActions()
     {
+        var neu = Tb("📄  New", () => _ = NewProject()); ToolTip.SetTip(neu, "Start a new, empty project (asks to save the changes first)");
         var open = Tb("📂  Open", () => _ = OpenProjectDialog()); ToolTip.SetTip(open, "Open a Mod Studio project (.mnstudio)");
         var save = Tb("💾  Save", () => _ = SaveProject()); ToolTip.SetTip(save, "Save the project (Ctrl+S)");
+        _actions.Children.Add(neu);
         _actions.Children.Add(open);
         _actions.Children.Add(save);
+    }
+
+    /// <summary>
+    /// A new, empty project (the author 2026-12-22: "a new file button besides save. then ask save changes if there is something
+    /// unsaved"): its levels, reskins, models and new sounds all gone, the mod's name and description cleared (the author stays).
+    /// </summary>
+    internal async Task NewProject()
+    {
+        try
+        {
+            if (!await AskSaveFirst()) return;
+            var empty = new JsonObject { ["format"] = "mn-mod-studio", ["version"] = 1 };
+            _levelView ??= BuildLevel();
+            _entityBasis = null;
+            _projLevels.Clear();
+            CloseLevel();
+            // the reskins off the views: back to the game's pictures
+            foreach (var slot in _slotCustom.Keys.ToList())
+            {
+                var orig = DecodePng(_slotOriginal.GetValueOrDefault(slot));
+                _mView.SetGroupTexture("target:", slot, orig?.Rgba, orig?.W ?? 0, orig?.H ?? 0);
+            }
+            RestoreProjectTextures(empty);
+            RestoreProjectLayers(empty);
+            await RestoreProjectSounds(empty);
+            _projRoot = empty; _projPath = null;
+            var author = _api.ModDetails()["author"]?.ToString() ?? "";
+            RestoreModDetails(new JsonObject { ["mod"] = new JsonObject { ["name"] = "my_mod", ["author"] = author, ["version"] = "1.0", ["description"] = "" } });
+            _levelDirty = false;
+            ShowTargetScene(); RefreshTargetPanel();
+            ShowLevelState(); RefreshLevelList(); AudioHeader();
+            if (_modView is not null) FillModSummary();
+            Toast("New project — empty. Save gives it a name.");
+        }
+        catch (Exception e) { Toast("could not start a new project: " + e.Message); App.Log("new project", e); }
     }
 }

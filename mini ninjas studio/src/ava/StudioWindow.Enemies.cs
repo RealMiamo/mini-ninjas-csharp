@@ -30,18 +30,18 @@ public partial class StudioWindow
         try
         {
             var rows = _api.CatalogueRows();
-            var hitOf = rows.ToDictionary(e => e.Id, e => e.Hit);
-            foreach (var o in outl) if (hitOf.TryGetValue(Str(o, "id"), out var h)) o["hit"] = h;
+            var byId = rows.ToDictionary(e => e.Id);
+            foreach (var o in outl) if (byId.TryGetValue(Str(o, "id"), out var h)) { o["hit"] = h.Hit; o["name"] = h.Label; }
             foreach (var e in rows)
             {
-                if (have.Contains(e.Id)) continue;
+                if (have.Contains(e.Id) || e.ModelOnly) continue;                  // (a model the builder can't place: Model Studio's alone)
                 // every asset is listed; engine shapes and characters are flagged, shown only in All assets
                 bool helper = e.Helper.Length > 0 || Catalogue.IsHelper(e), character = e.Character || Catalogue.IsCharacter(e);
                 outl.Add(new JsonObject
                 {
-                    ["id"] = e.Id, ["name"] = e.Name, ["tris"] = e.Tris, ["cat"] = true, ["hit"] = e.Hit,
+                    ["id"] = e.Id, ["name"] = e.Label, ["tris"] = e.Tris, ["cat"] = true, ["hit"] = e.Hit,
                     ["helper"] = helper ? (e.Helper.Length > 0 ? e.Helper : "engine helper") : null, ["character"] = character ? true : null,
-                    ["q"] = (e.Name + " " + string.Join(' ', e.Materials) + " " + string.Join(' ', e.Levels.Keys)).ToLowerInvariant(),
+                    ["q"] = (e.Label + " " + e.Name + " " + string.Join(' ', e.Materials) + " " + string.Join(' ', e.Levels.Keys)).ToLowerInvariant(),
                 });
             }
         }

@@ -31,6 +31,10 @@ internal sealed class CrosshairPage
     readonly Action _changed;                   // the pictures up in the strip
     string _ninja = "hiro";
     string _look = Crosshair.Game;              // whatever is being made: Whose(_ninja)'s
+    // ⚠ NOTHING IS SAVED BEFORE THE PAGE HAS SHOWN ONE. Show saves the one it leaves first, and the first time that was
+    // this "game" above: every launcher start put the game's own crosshair over the one picked (the author 2026-12-21: "i want
+    // the crosshair selected too be saved even after launcher closes"; skins.db ended on aim global = game).
+    bool _shown;
     static byte[]? _game;                       // the game's own picture
     static bool _gameAsked;
 
@@ -123,6 +127,7 @@ internal sealed class CrosshairPage
         Save();
         _ninja = ninja;
         _look = _all.Look(_all.Whose(ninja));
+        _shown = true;
         Switch();
         Tiles();
         Fill();
@@ -424,6 +429,7 @@ internal sealed class CrosshairPage
     void Save()
     {
         _save.Stop();
+        if (!_shown) return;
         var whose = _all.Whose(_ninja);
         try
         {

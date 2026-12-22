@@ -4,6 +4,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
+using MiniNinjas.Mods;
 using MiniNinjas.Studio.IO;
 
 namespace MiniNinjas.Studio.Ava;
@@ -29,6 +30,26 @@ public partial class StudioWindow
     /// <summary>A slot's replacement (PNG) -- what a reskin would ship.</summary>
     readonly Dictionary<string, byte[]> _slotCustom = [];
     readonly Dictionary<string, (byte[] Rgba, int W, int H)> _slotCustomRgba = [];
+
+    /// <summary>
+    /// Body slots drawn NON-MIRRORED (<see cref="Unmirror"/>): each side has its own half of the picture -- the top their left,
+    /// the bottom their right turned over -- instead of both sides wearing the same places. Their meshes are shown cut down the
+    /// middle, and their picture is a sheet (twice as tall as the game's; squashed to the game's size when it ships).
+    /// </summary>
+    readonly HashSet<string> _unmirrored = [];
+    /// <summary>
+    /// ⚠ STILL A TEST (the author 2026-12-23: "non mirrored version is only a test", "needs more cooking"): a release build
+    /// (<c>-p:ShipBuild=true</c>) offers no Non-mirrored box and opens no project with it on.
+    /// </summary>
+#if SHIP_BUILD
+    static readonly bool UnmirrorOffered = false;
+#else
+    static readonly bool UnmirrorOffered = true;
+#endif
+    /// <summary>The game's picture of a slot as a sheet (PNG), made once (read off the worker too).</summary>
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte[]> _sheetPng = new();
+    /// <summary>A sheet set aside when its slot went back to mirrored (the one it became), so turning it on again gets it back.</summary>
+    readonly Dictionary<string, (byte[] Sheet, byte[] Became)> _setAside = [];
 
     static string TargetKey(string target) => "target:" + target;
 
@@ -67,22 +88,58 @@ public partial class StudioWindow
             if (ticket != _targetLoad) return;
             frame = fi;
         }
-        ShowTargetScene(frame);
+        _mView.Face(t.Group != "Gear");
+        ShowTargetScene(frame);           // (its skeleton too: ShowTargetBones)
         var size = info.Max - info.Min;
         _sVerts.Text = "—";
         _sTris.Text = $"{info.Tris:N0}";
         _sSize.Text = $"{size.X / 100:0.00} × {size.Y / 100:0.00} × {size.Z / 100:0.00} m";
         _sArchive.Text = t.Group == "Gear" ? "gear" : "character";
         ShowTargetDetails(t, info);
+        if (!_targetBones.ContainsKey(key)) _ = LoadTargetBones(t, ticket, info);
+    }
+
+    readonly Dictionary<string, CharBone[]> _targetBones = [];
+
+    /// <summary>A target's skeleton, read after the target is on show (it takes the whole level to find).</summary>
+    async Task LoadTargetBones(PyTarget t, int ticket, SceneView.MeshInfo info)
+    {
+        try
+        {
+            var levels = ModelLevels(); var assets = AssetsHere;
+            var m = await Task.Run(() => GameModels.Target(assets, levels, t));
+            if (m is null) return;
+            _targetBones[t.Key] = m.Bones;
+            if (ticket != _targetLoad || _target != t.Key) return;
+            ShowTargetBones();
+            RefreshTargetPanel();
+        }
+        catch (Exception e) { App.Log("target bones", e); }
     }
 
     /// <summary>A target's mesh in the view (cached), with any replacement textures already on it.</summary>
     async Task<SceneView.MeshInfo?> LoadTarget(PyTarget t)
     {
         var key = TargetKey(t.Key);
+        // the ninjas are being read from the game right now (the first start, or a newer studio): what is on disk is the old one
+        if (!_mView.HasMesh(key) && _gameDataTask is { } reading) { Status(viewer: "reading the game…"); await reading; }
         bool fresh = !_mView.HasMesh(key);
         var png = new Dictionary<string, byte[]>();
-        var info = await LoadParts(_mView, key, () => _api.TargetParts(t.Key), fresh ? png : null);
+        var sides = _unmirrored.ToHashSet();
+        var games = new System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>();
+        var info = await LoadParts(_mView, key, () =>
+        {
+            var parts = _api.TargetParts(t.Key);
+            if (parts is null || sides.Count == 0) return parts;
+            // non-mirrored: cut down the middle as the launcher cuts the game's, wearing the game's picture as a sheet
+            return [.. parts.Select(p =>
+            {
+                if (!sides.Contains(p.Group)) return p;
+                if (p.Png is { } g) games.TryAdd(p.Group, g);
+                return UnmirrorParts.Cut(p, p.Part >= 0 && UnmirrorParts.Stiff(p.Part)) with { Png = SheetOfGame(p.Group, p.Png) ?? p.Png };
+            })];
+        }, fresh ? png : null);
+        foreach (var (slot, p) in games) _slotOriginal.TryAdd(slot, p);
         foreach (var (slot, p) in png) _slotOriginal.TryAdd(slot, p);
         if (info is not null && fresh)
             foreach (var slot in info.Groups)
@@ -141,6 +198,8 @@ public partial class StudioWindow
                 ToolTip.SetTip(card, t.Label);
                 string k = t.Key;
                 card.Click += async (_, _) => { if (k != _target) await SetTargetSafe(k); };
+                var tt = t;
+                ExportOnRightClick(card, () => [TargetItem(tt)]);
                 wrap.Children.Add(card);
             }
             _targetBox.Children.Add(wrap);
@@ -166,19 +225,25 @@ public partial class StudioWindow
             _mDetails.Children.Add(WithTop(w, 6));
         }
         _mDetails.Children.Add(WithTop(Hint($"{info.Tris:N0} triangles · {_sSize.Text}"), 8));
+        var export = Sbtn("Export as FBX…");
+        export.Click += async (_, _) => await ExportSafe([TargetItem(t)]);
+        _mDetails.Children.Add(WithTop(export, 8));
+        _mDetails.Children.Add(WithTop(Hint("The game's model with its skeleton and the textures it wears here" + (_mLayers.Any(l => l.Target == t.Key) ? " — without the models you imported onto it." : ".")), 7));
 
         LayersSection(t);
 
         _mDetails.Children.Add(Lab("Texture slots", 18));
         if (info.Groups.Count == 0) _mDetails.Children.Add(Hint("This target has no textures."));
         foreach (var slot in info.Groups) _mDetails.Children.Add(SlotRow(t, slot));
-        _mDetails.Children.Add(WithTop(Hint("Import a picture onto a slot to reskin it — it shows on every target that uses the slot. A reskin keeps the slot's size and UV layout, so start from the saved original."), 10));
+        _mDetails.Children.Add(WithTop(Hint("Import a picture onto a slot to reskin it — it shows on every target that uses the slot. A reskin keeps the slot's size and UV layout, so start from the saved original."
+            + (UnmirrorOffered && info.Groups.Any(g => Unmirror.WhoOf(g) is not null) ? " The game paints a ninja's two sides from the same places on the picture, so writing on one side reads backwards on the other: turn on Non-mirrored to give each side its own half." : "")), 10));
+        if (_targetBones.TryGetValue(t.Key, out var bones) && bones.Length > 0) _mDetails.Children.Add(_mBones!.Panel());
     }
 
     Control SlotRow(PyTarget t, string slot)
     {
         bool custom = _slotCustom.TryGetValue(slot, out var cpng);
-        var png = custom ? cpng : _slotOriginal.GetValueOrDefault(slot);
+        var png = custom ? cpng : OriginalPng(slot);
         Bitmap? bmp = null;
         try { if (png is not null) { using var ms = new MemoryStream(png); bmp = new Bitmap(ms); } } catch { bmp = null; }
 
@@ -209,6 +274,18 @@ public partial class StudioWindow
             Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
             Children = { new TextBlock { Text = GroupName(t.Short, slot), FontSize = 12.5, FontWeight = FontWeight.SemiBold }, new TextBlock { Text = state.Text + size, FontSize = 10.5, Foreground = state.Foreground }, buttons },
         };
+        if (UnmirrorOffered && Unmirror.WhoOf(slot) is not null)
+        {
+            // NON-MIRRORED: each side its own half of the picture (launcher 2.8 and newer)
+            bool on = _unmirrored.Contains(slot);
+            var box = new CheckBox { Content = "Non-mirrored", IsChecked = on, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0) };
+            ToolTip.SetTip(box, "Each side of the ninja gets its own half of the picture, so writing and patterns read the right way on both.\n"
+                              + "Top half = their left side. Bottom half = their right side, turned over so it reads the right way.\n"
+                              + "Each half has half the height of detail. Needs launcher 2.8 or newer.");
+            box.IsCheckedChanged += (_, _) => SetUnmirrored(slot, box.IsChecked == true);
+            text.Children.Add(box);
+            if (on) text.Children.Add(new TextBlock { Text = "top = their left · bottom = their right, turned over", FontSize = 10, Foreground = Brush.Parse("#9C8C74"), TextWrapping = TextWrapping.Wrap });
+        }
         ToolTip.SetTip(thumb, slot);
         DockPanel.SetDock(thumb, Dock.Left);
         return new DockPanel { Margin = new Thickness(0, 0, 0, 10), Children = { thumb, text } };
@@ -225,8 +302,15 @@ public partial class StudioWindow
             });
             if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path) return;
             var bytes = await File.ReadAllBytesAsync(path);
+            bool made = false;
+            if (_unmirrored.Contains(slot) && DecodePng(ToPng(bytes)) is { } d && GameSize(slot) is { } gs && !Unmirror.IsSheet(d.W, d.H, gs.W, gs.H))
+            {
+                // painted for the game (one side's layout): on both halves, so it looks as it did until the bottom is painted
+                bytes = MiniNinjas.Mods.Png.Encode(Unmirror.Sheet(ToRgba(d)));
+                made = true;
+            }
             ApplySlotTexture(slot, bytes);
-            Toast($"{GroupName(t.Short, slot)} reskinned with {Path.GetFileName(path)}");
+            Toast($"{GroupName(t.Short, slot)} reskinned with {Path.GetFileName(path)}" + (made ? " — it was the game's shape, so it is on both halves now: paint the bottom half for their right side" : ""));
         }
         catch (Exception e) { Toast("could not use that picture: " + e.Message); App.Log("ImportSlotTexture", e); }
     }
@@ -253,7 +337,7 @@ public partial class StudioWindow
         _slotCustom.Remove(slot);
         _slotCustomRgba.Remove(slot);
         _levelDirty = true;
-        var orig = DecodePng(_slotOriginal.GetValueOrDefault(slot));
+        var orig = DecodePng(OriginalPng(slot));
         _mView.SetGroupTexture("target:", slot, orig?.Rgba, orig?.W ?? 0, orig?.H ?? 0);
         Toast($"{GroupName(t.Short, slot)} is back to the game's texture");
         RefreshTargetPanel();
@@ -264,6 +348,78 @@ public partial class StudioWindow
         BuildTargetCards();
         if (_target is { } k && PyStudio.Targets.FirstOrDefault(x => x.Key == k) is { } t && _mView.Info(TargetKey(k)) is { } info)
             ShowTargetDetails(t, info);
+    }
+
+    // ── non-mirrored ────────────────────────────────────────────────────────────────────────
+
+    /// <summary>What a slot shows when it has no reskin: the game's picture, or its sheet when the slot is non-mirrored.</summary>
+    byte[]? OriginalPng(string slot)
+    {
+        var game = _slotOriginal.GetValueOrDefault(slot);
+        return _unmirrored.Contains(slot) ? SheetOfGame(slot, game) ?? game : game;
+    }
+
+    /// <summary>The game's picture of a slot as a sheet: on both halves, the bottom turned over -- it looks just as the game's.</summary>
+    byte[]? SheetOfGame(string slot, byte[]? game)
+    {
+        if (game is null) return null;
+        if (_sheetPng.TryGetValue(slot, out var s)) return s;
+        if (DecodePng(game) is not { } d) return null;
+        return _sheetPng[slot] = MiniNinjas.Mods.Png.Encode(Unmirror.Sheet(ToRgba(d)));
+    }
+
+    /// <summary>The size of the game's picture of a slot, once a target with it has been shown.</summary>
+    (int W, int H)? GameSize(string slot) => DecodePng(_slotOriginal.GetValueOrDefault(slot)) is { } d ? (d.W, d.H) : null;
+
+    static MiniNinjas.Mods.Rgba ToRgba((byte[] Rgba, int W, int H) d)
+    {
+        var r = new MiniNinjas.Mods.Rgba(d.W, d.H);
+        d.Rgba.AsSpan(0, Math.Min(d.Rgba.Length, r.Pixels.Length)).CopyTo(r.Pixels);
+        return r;
+    }
+
+    /// <summary>A project's non-mirrored slots (none for a new one): the meshes whose drawing changes are read again.</summary>
+    void RestoreUnmirrored(IEnumerable<string> slots)
+    {
+        var want = slots.ToHashSet();
+        if (want.SetEquals(_unmirrored)) return;
+        var changed = want.Concat(_unmirrored).Where(s => want.Contains(s) != _unmirrored.Contains(s)).ToHashSet();
+        _unmirrored.Clear(); _unmirrored.UnionWith(want);
+        foreach (var t in PyStudio.Targets)
+            if (_mView.Info(TargetKey(t.Key)) is { } i && i.Groups.Any(changed.Contains)) _mView.Forget(TargetKey(t.Key));
+        if (_target is { } k) _ = SetTargetSafe(k);
+    }
+
+    /// <summary>Turn a body slot's non-mirrored drawing on or off: its reskin goes with it, and its meshes are read again.</summary>
+    void SetUnmirrored(string slot, bool on)
+    {
+        if (on == _unmirrored.Contains(slot)) return;
+        if (on) _unmirrored.Add(slot); else _unmirrored.Remove(slot);
+        _levelDirty = true;
+        string note = "";
+        if (_slotCustom.TryGetValue(slot, out var cur) && DecodePng(cur) is { } d)
+        {
+            byte[] next;
+            if (on)
+            {
+                if (_setAside.Remove(slot, out var kept) && kept.Became.AsSpan().SequenceEqual(cur)) { next = kept.Sheet; note = " — your sheet is back"; }
+                else if (GameSize(slot) is { } gs && Unmirror.IsSheet(d.W, d.H, gs.W, gs.H)) next = cur;
+                else { next = MiniNinjas.Mods.Png.Encode(Unmirror.Sheet(ToRgba(d))); note = " — your picture is on both halves: paint the bottom half for their right side"; }
+            }
+            else
+            {
+                next = MiniNinjas.Mods.Png.Encode(Unmirror.Top(ToRgba(d)));
+                _setAside[slot] = (cur, next);
+                note = " — your picture's top half (their left) is used on both sides now; turn it back on to get the bottom half back";
+            }
+            if (DecodePng(next) is { } nd) { _slotCustom[slot] = next; _slotCustomRgba[slot] = nd; }
+        }
+        // every loaded target with the slot is read again (cut down the middle, or whole); the one on show at once
+        foreach (var t in PyStudio.Targets)
+            if (_mView.Info(TargetKey(t.Key)) is { } i && i.Groups.Contains(slot)) _mView.Forget(TargetKey(t.Key));
+        Toast($"{GroupName("", slot)} ({slot}) is {(on ? "non-mirrored" : "mirrored, as in the game")}{note}");
+        if (_target is { } k) _ = SetTargetSafe(k);
+        else RefreshTargetPanel();
     }
 
     async Task SavePng(string suggested, byte[] png)

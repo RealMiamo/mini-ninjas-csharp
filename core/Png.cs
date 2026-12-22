@@ -53,6 +53,69 @@ public sealed class Rgba(int width, int height)
         }
         return dst;
     }
+
+    /// <summary>
+    /// The picture for a thing the game draws see-through (Suzume's hat sign): alpha 0 where it is clear, and every texel in
+    /// the color of the nearest solid one, so that neither the filtering nor the smaller mips darken the edge.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ A PICTURE WITH NO ALPHA IS CLEAR WHERE IT IS BLACK. That is how the game's own sign looks saved without its alpha (its
+    /// clear texels are black ones), and how mods paint theirs (Obsidian: a purple sign on black). The author 2026-12-21: "we need too
+    /// remove the black outline where it should be transparent". A texel between the sign and the black (the same color as
+    /// the brightest texel next to it, only darker) is as see-through as it is dark, and takes that texel's color: a soft
+    /// edge leaves no dark rim, and a design in several colors keeps them.
+    /// </remarks>
+    public Rgba CutOut()
+    {
+        int n = Width * Height;
+        var px = Pixels;
+        var dst = new Rgba(Width, Height);
+        var o = dst.Pixels;
+        bool opaque = true;
+        for (int i = 3; i < px.Length; i += 4) if (px[i] < 255) { opaque = false; break; }
+        var bright = new int[n];
+        for (int i = 0; i < n; i++) bright[i] = Math.Max(px[i * 4], Math.Max(px[i * 4 + 1], px[i * 4 + 2]));
+        var from = new int[n];                  // whose color it has
+        var alpha = new byte[n];
+        for (int i = 0; i < n; i++) { from[i] = i; alpha[i] = px[i * 4 + 3]; }
+        if (opaque)
+            for (int i = 0; i < n; i++)
+            {
+                if (bright[i] <= 12) { alpha[i] = 0; continue; }
+                // the brightest texel two around it
+                int x = i % Width, y = i / Width, best = i;
+                for (int yy = Math.Max(0, y - 2); yy <= Math.Min(Height - 1, y + 2); yy++)
+                    for (int xx = Math.Max(0, x - 2); xx <= Math.Min(Width - 1, x + 2); xx++)
+                        if (bright[yy * Width + xx] > bright[best]) best = yy * Width + xx;
+                float k = bright[i] / (float)bright[best];
+                bool darker = k < 0.97f;
+                for (int c = 0; c < 3 && darker; c++)
+                    darker = MathF.Abs(px[i * 4 + c] / (float)bright[i] - px[best * 4 + c] / (float)bright[best]) < 0.25f;
+                if (darker) { from[i] = best; alpha[i] = (byte)(k * 255); }
+            }
+        var solid = new bool[n];
+        for (int i = 0; i < n; i++) solid[i] = alpha[i] >= 128;
+
+        // every texel's nearest solid texel, one ring at a time
+        var near = new int[n];
+        Array.Fill(near, -1);
+        var ring = new Queue<int>();
+        for (int i = 0; i < n; i++) if (solid[i]) { near[i] = i; ring.Enqueue(i); }
+        if (ring.Count == 0) { Array.Copy(px, o, px.Length); return dst; }
+        while (ring.Count > 0)
+        {
+            int i = ring.Dequeue(), x = i % Width, y = i / Width;
+            foreach (int j in (ReadOnlySpan<int>)[x > 0 ? i - 1 : -1, x < Width - 1 ? i + 1 : -1, y > 0 ? i - Width : -1, y < Height - 1 ? i + Width : -1])
+                if (j >= 0 && near[j] < 0) { near[j] = near[i]; ring.Enqueue(j); }
+        }
+        for (int i = 0; i < n; i++)
+        {
+            int s = from[solid[i] ? i : near[i]];
+            o[i * 4] = px[s * 4]; o[i * 4 + 1] = px[s * 4 + 1]; o[i * 4 + 2] = px[s * 4 + 2];
+            o[i * 4 + 3] = alpha[i];
+        }
+        return dst;
+    }
 }
 
 /// <summary>

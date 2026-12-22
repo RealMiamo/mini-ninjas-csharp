@@ -57,6 +57,8 @@ internal static class Binds
         ["semicolon"] = 0xba, ["lbracket"] = 0xdb, ["rbracket"] = 0xdd,
         // the JS console's own names for these
         ["del"] = 0x2e, ["numplus"] = 0x6b, ["numminus"] = 0x6d, ["nummul"] = 0x6a, ["numdiv"] = 0x6f,
+        // the mouse's middle button and its side buttons (the left and right ones are the game's)
+        ["mouse3"] = 0x04, ["mouse4"] = 0x05, ["mouse5"] = 0x06,
     };
 
     /// <summary>The JS console's RESERVED_VK: binding these would take the console's own keys.</summary>
@@ -92,7 +94,7 @@ internal static class Binds
     {
         var vk = KeyToVk(key);
         if (vk is null)
-            return (false, $"unknown key '{key}'  (letters, digits, f1-f12, num0-num9, pageup, home, ...)");
+            return (false, $"unknown key '{key}'  (letters, digits, f1-f12, num0-num9, pageup, home, mouse3-mouse5, ...)");
         if (_reserved.TryGetValue(vk.Value, out var why)) return (false, "key reserved: " + why);
 
         var b = new Bind();

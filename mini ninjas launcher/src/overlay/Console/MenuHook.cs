@@ -157,6 +157,8 @@ internal static unsafe class MenuHook
                 // a new level builds its own objects, and the previous level's pointers are freed
                 Mp.MpBodies.LevelChanged(n);
                 Mp.P2Body.LevelChanged();
+                PotionInHand.Forget();
+                FlaskItems.Forget();
             }
 
             // ⚠ A CUSTOM LEVEL'S NAME IS ANSWERED WHOEVER ASKED, including the idle demo. The

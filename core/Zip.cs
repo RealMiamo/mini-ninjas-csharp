@@ -169,6 +169,12 @@ public static class Zip
 
         // the ninjas' things that mods change here, each made its own first (the mods all together, so just once)
         int which = replace.Values.Aggregate(0, (a, o) => a | o.Own);
+        // ⚠ A POTION OF ITS OWN CHANGES FIVE FILES TOGETHER, and a .gms showing a model the .prm has not got is a crash: when
+        // another mod puts a whole file of its own in place of one of them, the potions stay as they were
+        if ((which & OwnItems.PotionBits) != 0
+            && !OwnItems.PotionFiles.All(end => entries.Find(e => e.Name.EndsWith(end, StringComparison.OrdinalIgnoreCase)) is { } f
+                                                && replace.TryGetValue(f.Name, out var o) && !o.IsWholeContent && (o.Own & OwnItems.PotionBits) != 0))
+            which &= ~OwnItems.PotionBits;
         var read = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         byte[] Stock(ZipEntry e) => read.Remove(e.Name, out var had) ? had : ReadEntry(inFs, e);
         var own = OwnItems.Build(ending =>

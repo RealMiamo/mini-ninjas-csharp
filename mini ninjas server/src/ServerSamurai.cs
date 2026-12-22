@@ -36,7 +36,14 @@ public sealed class SamuraiWorld
     public const double Spacing = 90;
 
     /// <summary>A player this close is noticed from any side; out to NoticeFar only in front.</summary>
+    /// <remarks>
+    /// ⚠ THIS IS THE SERVER'S OWN GUESS, and it cannot see walls, so it stays short. The game's samurai
+    /// see 2000 ahead (its settings +0x164): the copies report what a samurai's own eyes have ("esee",
+    /// <see cref="Sees"/>), and that is noticing too, however far.
+    /// </remarks>
     public const double NoticeNear = 350, NoticeFar = 1000, NoticeHalfAngleCos = 0.5;   // 60 degrees each side
+    /// <summary>A copy's "this samurai sees my player" counts for this long (it is said ten times a second).</summary>
+    public const double EyesFresh = 0.5;
     /// <summary>Close enough to fight: the target's copy takes the samurai over.</summary>
     public const double EngageRange = 300;
     /// <summary>
@@ -51,8 +58,11 @@ public sealed class SamuraiWorld
     public const double RetargetCloser = 400, RetargetNear = 550, RetargetEvery = 3;
     /// <summary>A samurai this close to the player with fewer samurai on them may be moved over to them.</summary>
     public const double RebalanceNear = 1200;
-    /// <summary>A target further than this for LoseAfter seconds is given up.</summary>
-    public const double LoseRange = 2200, LoseAfter = 4;
+    /// <summary>
+    /// A target further than this for LoseAfter seconds is given up. (It was 2200, with noticing at 1000
+    /// at most; a samurai that notices at 2000 by its own eyes would have given up almost at once.)
+    /// </summary>
+    public const double LoseRange = 3200, LoseAfter = 4;
     /// <summary>
     /// A samurai that has run this far from WHERE ITS CHASE BEGAN gives up (it would chase across the map).
     /// </summary>
@@ -95,6 +105,7 @@ public sealed class SamuraiWorld
         public double Ax, Ay, Az;               // where its chase began (the leash is from here)
         public bool Anchored;                   // Ax.. are set (it has chased since it was last at its post)
         public double ReturnBy;                 // walking back: at its post by then, or it is at peace anyway
+        public Dictionary<int, double>? SeenBy; // player -> when its own eyes last had them (their copy says so)
         public bool Dead;
         public long Squad;
     }
@@ -148,6 +159,8 @@ public sealed class SamuraiWorld
     public int HiddenUnseen, HiddenNotPicked;
     private static readonly HashSet<int> NoneHidden = new();
     public int Notices, GiveUps, Rebalances, AuthSwitches;
+    /// <summary>Squads woken by a samurai's own eyes ("esee"), and by the server's own reckoning.</summary>
+    public int WokenByEyes, WokenByRange;
     /// <summary>Why it gave up: its target far for a while, the leash, its target gone; and walks back ended by time.</summary>
     public int GiveUpsLost, GiveUpsLeash, GiveUpsGone, ReturnTimeouts, Renotices;
     /// <summary>A squad's authority moves to a player this much nearer to it, once that has held this long.</summary>
@@ -272,6 +285,18 @@ public sealed class SamuraiWorld
         return ok;
     }
 
+    /// <summary>
+    /// Samurai at peace whose own eyes have this player, as the player's copy says ("esee"): the game's
+    /// own range, cone, walls and grass. Any copy may say it, about its own player only.
+    /// </summary>
+    public void Sees(int pid, IEnumerable<double> ids, double now)
+    {
+        if (HiddenPlayers.Contains(pid)) return;        // said of a hidden ninja: not seen, now or a moment later
+        foreach (var v in ids)
+            if (double.IsFinite(v) && _members.TryGetValue((long)v, out var m) && !m.Dead)
+                (m.SeenBy ??= new())[pid] = now;
+    }
+
     /// <summary>A samurai's health reached zero (the shared table): it is no one's to run any more.</summary>
     public void MarkDead(long id)
     {
@@ -324,9 +349,11 @@ public sealed class SamuraiWorld
             foreach (var m in sq.Members)
             {
                 if (m.Dead || !CanNotice(m)) continue;
-                int who = Notice(m, visible);
+                int who = ByEyes(m, visible, now);
+                bool eyes = who != 0;
+                if (!eyes) who = Notice(m, visible);
                 if (who == 0 && HiddenPlayers.Count > 0 && Notice(m, players) != 0) HiddenUnseen++;
-                if (who != 0) { spotted = who; break; }
+                if (who != 0) { spotted = who; if (eyes) WokenByEyes++; else WokenByRange++; break; }
             }
             if (spotted != 0)
                 foreach (var m in sq.Members)
@@ -339,8 +366,10 @@ public sealed class SamuraiWorld
                     // player in reach with the FEWEST samurai on them; the noticed one wins a tie. It was
                     // "only if another has two fewer", which gave 4 to the noticed player and 2 to the other.
                     int t = spotted;
+                    // seen from far off, a player a little further than the seen one is in reach too
+                    double reach = Math.Max(NoticeFar * 1.5, Dist(m, byPid[spotted]) + 500);
                     foreach (var p in players)
-                        if (p.Pid != t && Dist(m, p) < NoticeFar * 1.5 && load.GetValueOrDefault(p.Pid) < load.GetValueOrDefault(t))
+                        if (p.Pid != t && Dist(m, p) < reach && load.GetValueOrDefault(p.Pid) < load.GetValueOrDefault(t))
                         {
                             if (hid.Contains(p.Pid)) { HiddenNotPicked++; continue; }   // not seen: not split onto
                             t = p.Pid;
@@ -473,7 +502,17 @@ public sealed class SamuraiWorld
         foreach (var sq in Squads.Values) SyncAuth(sq);
     }
 
-    /// <summary>The player this samurai notices now, or 0.</summary>
+    /// <summary>The nearest player this samurai's own eyes have, as their copies say, or 0.</summary>
+    private static int ByEyes(Member m, List<(int Pid, double X, double Y, double Z)> players, double now)
+    {
+        if (m.SeenBy == null) return 0;
+        int best = 0; double bestD = LoseRange;                        // further off is an old position
+        foreach (var p in players)
+            if (m.SeenBy.TryGetValue(p.Pid, out var at) && now - at < EyesFresh && Dist(m, p) is var d && d < bestD) { best = p.Pid; bestD = d; }
+        return best;
+    }
+
+    /// <summary>The player this samurai notices now by the server's own reckoning, or 0.</summary>
     private static int Notice(Member m, List<(int Pid, double X, double Y, double Z)> players)
     {
         int best = 0; double bestD = double.MaxValue;
@@ -608,7 +647,7 @@ public sealed class SamuraiWorld
             }
             var pl = new JsonArray();
             foreach (var pid in SeenPlayers) pl.Add((JsonNode)pid);
-            list.Add(new JsonObject { ["t"] = "eord", ["lvl"] = Level, ["o"] = o, ["v"] = 3, ["pl"] = pl });
+            list.Add(new JsonObject { ["t"] = "eord", ["lvl"] = Level, ["o"] = o, ["v"] = 3, ["pl"] = pl, ["see"] = 1 });
             if (rows.Count == 0) break;
         }
         return list;
@@ -618,7 +657,7 @@ public sealed class SamuraiWorld
         $"level {Level}: {Squads.Count} squad(s), {_members.Count} samurai " +
         $"({_members.Values.Count(m => m.Mode == Mode.Chase)} chasing, {_members.Values.Count(m => m.Mode == Mode.Engage)} fighting, " +
         $"{_members.Values.Count(m => m.Mode == Mode.Return)} going back, {_members.Values.Count(m => m.Dead)} dead), " +
-        $"{Squads.Values.Count(s => s.Patrolling)} patrolling, {Squads.Values.Count(s => s.GameRuns)} run by the game; noticed {Notices} ({Renotices} while going back), " +
+        $"{Squads.Values.Count(s => s.Patrolling)} patrolling, {Squads.Values.Count(s => s.GameRuns)} run by the game; noticed {Notices} ({Renotices} while going back; squads woken by their own eyes {WokenByEyes}x, by the server's reckoning {WokenByRange}x), " +
         $"gave up {GiveUps} (target far {GiveUpsLost}, leash {GiveUpsLeash}, target gone {GiveUpsGone}), back by time {ReturnTimeouts}, rebalanced {Rebalances}; on players: " +
         string.Join(", ", _members.Values.Where(m => !m.Dead && m.Mode is Mode.Chase or Mode.Engage).GroupBy(m => m.Target).OrderBy(g => g.Key).Select(g => $"p{g.Key} x{g.Count()}")) +
         $"; run by: " + string.Join(", ", _members.Values.Where(m => !m.Dead).GroupBy(AuthOf).OrderBy(g => g.Key).Select(g => $"p{g.Key} x{g.Count()}")) +

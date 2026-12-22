@@ -13,6 +13,8 @@ public sealed class DrawMesh
     public Rgba? Tex;
     /// <summary>A colour for every point, that the picture is multiplied by. Empty: none.</summary>
     public Vector3[] Tint = [];
+    /// <summary>See-through where its picture is (alpha under half), as the game draws it: Suzume's hat sign (<see cref="ModCompiler.CutOutSlots"/>).</summary>
+    public bool Cut;
 
     /// <summary>Smooth normals, with the points that sit on the same spot sharing one (the game splits them at texture seams).</summary>
     public void MakeNormals()
@@ -149,14 +151,15 @@ public static class SoftRender
                         float z = wa * iz[a] + wb * iz[b] + wc * iz[c];
                         int o = y * W + x;
                         if (z <= zb[o]) continue;
-                        zb[o] = z;
-                        float r = 0.72f, g = 0.70f, bl = 0.67f;
+                        float r = 0.72f, g = 0.70f, bl = 0.67f, al = 1;
                         if (hasUv)
                         {
                             float u = (wa * m.Uv[a].X * iz[a] + wb * m.Uv[b].X * iz[b] + wc * m.Uv[c].X * iz[c]) / z;
                             float v = (wa * m.Uv[a].Y * iz[a] + wb * m.Uv[b].Y * iz[b] + wc * m.Uv[c].Y * iz[c]) / z;
-                            if (float.IsFinite(u) && float.IsFinite(v)) Sample(px!, tw, th, u, v, out r, out g, out bl);
+                            if (float.IsFinite(u) && float.IsFinite(v)) Sample(px!, tw, th, u, v, out r, out g, out bl, out al);
                         }
+                        if (m.Cut && al < 0.5f) continue;       // (clear: what is behind it shows)
+                        zb[o] = z;
                         if (tinted)
                         {
                             var k = wa * m.Tint[a] + wb * m.Tint[b] + wc * m.Tint[c];
@@ -207,7 +210,7 @@ public static class SoftRender
             }
     }
 
-    static void Sample(byte[] px, int w, int h, float u, float v, out float r, out float g, out float b)
+    static void Sample(byte[] px, int w, int h, float u, float v, out float r, out float g, out float b, out float al)
     {
         u -= MathF.Floor(u); v -= MathF.Floor(v);
         float x = u * w - 0.5f, y = v * h - 0.5f;
@@ -221,5 +224,6 @@ public static class SoftRender
         r = (px[a] * wa + px[bb] * wb + px[c] * wc + px[d] * wd) * k;
         g = (px[a + 1] * wa + px[bb + 1] * wb + px[c + 1] * wc + px[d + 1] * wd) * k;
         b = (px[a + 2] * wa + px[bb + 2] * wb + px[c + 2] * wc + px[d + 2] * wd) * k;
+        al = (px[a + 3] * wa + px[bb + 3] * wb + px[c + 3] * wc + px[d + 3] * wd) * k;
     }
 }

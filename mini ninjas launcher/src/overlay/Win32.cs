@@ -104,8 +104,22 @@ internal static class Win32
     public static void BeginTimePeriod()
     {
         if (_timePeriod) return;
-        try { timeBeginPeriod(1); _timePeriod = true; } catch { }
+        try
+        {
+            timeBeginPeriod(1);
+            _timePeriod = true;
+            // ⚠ WINDOWS 11 IGNORES THE WISH of a program whose window is covered or minimized: a second copy behind the
+            // first. ProcessPowerThrottling {version 1, control: IGNORE_TIMER_RESOLUTION, state: off}: not for us.
+            SetProcessInformation(GetCurrentProcess(), 4, [1, 4, 0], 12);
+        }
+        catch { }
     }
+
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessInformation(IntPtr process, int what, uint[] info, int size);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
 
     [DllImport("winmm.dll")]
     static extern uint timeBeginPeriod(uint ms);

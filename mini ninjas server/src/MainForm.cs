@@ -57,7 +57,7 @@ public sealed class MainForm : Form
     // traffic grows with the SQUARE of this number -- sixteen is about where one machine stops
     // coping. The window lets her choose; it does not pretend the choice is free.
     private readonly NumericUpDown _max = new() { Minimum = 1, Maximum = 100, Value = 4 };
-    private readonly NumericUpDown _tickHz = new() { Minimum = 5, Maximum = 60, Value = 20 };
+    private readonly NumericUpDown _tickHz = new() { Minimum = Protocol.MinTickHz, Maximum = Protocol.MaxTickHz, Value = 20 };
     private readonly Button _applyTick = new() { Text = "Change rate" };
     private readonly NumericUpDown _copies = new() { Minimum = 1, Maximum = 4, Value = 2 };
     private readonly Button _launch = new() { Text = "Launch copies" };
@@ -521,7 +521,7 @@ public sealed class MainForm : Form
             _name.Text = d.Name;
             _port.Value = Math.Clamp(d.LivePort, 0, 65535);
             _max.Value = Math.Clamp(d.Max, 1, Protocol.MaxPlayers);
-            _tickHz.Value = Math.Clamp(d.On ? d.Live!.Session.TickHz : d.Tick, 5, 60);
+            _tickHz.Value = Math.Clamp(d.On ? d.Live!.Session.TickHz : d.Tick, Protocol.MinTickHz, Protocol.MaxTickHz);
             // ⚠ A RUNNING server shows the level it is actually on, and the row is updated to
             // match. The ComboBox raises TextChanged after this method returns (the guard flag is
             // already cleared by then), so the live value gets written back into the row whether
@@ -962,7 +962,7 @@ public sealed class MainForm : Form
         if (o["max"] is { } m && int.TryParse(m.ToString(), out var mv))
             d.Max = Math.Clamp(mv, 1, Protocol.MaxPlayers);
         if (o["tick"] is { } t && int.TryParse(t.ToString(), out var tv))
-            d.Tick = Math.Clamp(tv, 5, 60);
+            d.Tick = Math.Clamp(tv, Protocol.MinTickHz, Protocol.MaxTickHz);
         if (o["level"] is { } l) d.Level = l.ToString();
         if (o["rules"] is { } ru) d.Rules = ru.ToString();
         // ⚠ not read back: heavy is off for every server until the server-side brain decides otherwise
