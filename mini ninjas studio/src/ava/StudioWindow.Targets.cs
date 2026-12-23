@@ -244,6 +244,9 @@ public partial class StudioWindow
     {
         bool custom = _slotCustom.TryGetValue(slot, out var cpng);
         var png = custom ? cpng : OriginalPng(slot);
+        // the game's own picture as this target wears it: Suzume's sign black on her, red on its own (PyStudio.BlackOn)
+        bool black = !custom && png is not null && OnWearer(t, slot);
+        if (black) try { png = PyStudio.Blacked(png!); } catch (InvalidDataException) { black = false; }
         Bitmap? bmp = null;
         try { if (png is not null) { using var ms = new MemoryStream(png); bmp = new Bitmap(ms); } } catch { bmp = null; }
 
@@ -264,7 +267,7 @@ public partial class StudioWindow
         var save = Sbtn("Save…"); ToolTip.SetTip(save, "Save this slot's texture as a PNG");
         var reset = Sbtn("Reset"); reset.IsVisible = custom; ToolTip.SetTip(reset, "Back to the game's texture");
         imp.Click += async (_, _) => await ImportSlotTexture(t, slot);
-        save.Click += async (_, _) => { if (png is not null) await SavePng(slot.Replace(' ', '_') + (custom ? "_custom" : "") + ".png", png); };
+        save.Click += async (_, _) => { if (png is not null) await SavePng(slot.Replace(' ', '_') + (custom ? "_custom" : black ? "_Black" : "") + ".png", png); };
         reset.Click += (_, _) => ResetSlot(t, slot);
         var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 0), Children = { imp, save, reset } };
         foreach (var b in buttons.Children) b.Margin = new Thickness(0, 0, 5, 0);
@@ -337,8 +340,7 @@ public partial class StudioWindow
         _slotCustom.Remove(slot);
         _slotCustomRgba.Remove(slot);
         _levelDirty = true;
-        var orig = DecodePng(OriginalPng(slot));
-        _mView.SetGroupTexture("target:", slot, orig?.Rgba, orig?.W ?? 0, orig?.H ?? 0);
+        ShowGamePicture(slot, OriginalPng(slot));
         Toast($"{GroupName(t.Short, slot)} is back to the game's texture");
         RefreshTargetPanel();
     }
@@ -358,6 +360,30 @@ public partial class StudioWindow
         var game = _slotOriginal.GetValueOrDefault(slot);
         return _unmirrored.Contains(slot) ? SheetOfGame(slot, game) ?? game : game;
     }
+
+    /// <summary>
+    /// A slot back to the game's picture on every target that shows it: black on the ninja who wears it where the game draws it
+    /// so (<see cref="PyStudio.BlackOn"/>: Suzume's own sign; on its own it is the picture's red).
+    /// </summary>
+    void ShowGamePicture(string slot, byte[]? png)
+    {
+        var orig = DecodePng(png);
+        _mView.SetGroupTexture("target:", slot, orig?.Rgba, orig?.W ?? 0, orig?.H ?? 0);
+        if (png is null || !PyStudio.BlackOn.ContainsKey(slot)) return;
+        (byte[] Rgba, int W, int H)? black = null;
+        foreach (var t in PyStudio.Targets)
+        {
+            var key = TargetKey(t.Key);
+            if (!_mView.HasMesh(key) || _mView.Info(key) is not { } info || !info.Groups.Contains(slot) || !OnWearer(t, slot)) continue;
+            try { black ??= DecodePng(PyStudio.Blacked(png)); }
+            catch (InvalidDataException) { return; }
+            if (black is { } b) _mView.SetGroupTexture(key, slot, b.Rgba, b.W, b.H);
+        }
+    }
+
+    /// <summary>Whether this target shows the slot on the ninja who wears it, where the game draws its own picture black (<see cref="PyStudio.BlackOn"/>).</summary>
+    bool OnWearer(PyTarget t, string slot) =>
+        PyStudio.BlackOn.TryGetValue(slot, out var wearer) && _mView.Info(TargetKey(t.Key)) is { } info && info.Groups.Contains(wearer);
 
     /// <summary>The game's picture of a slot as a sheet: on both halves, the bottom turned over -- it looks just as the game's.</summary>
     byte[]? SheetOfGame(string slot, byte[]? game)

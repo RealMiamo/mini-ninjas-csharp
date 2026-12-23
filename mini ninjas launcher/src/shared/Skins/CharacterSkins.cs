@@ -61,13 +61,20 @@ public static class CharacterSkins
     /// <param name="Head">The same for its head.</param>
     /// <param name="Tilt">How far its head looks down.</param>
     /// <param name="Keep">What of theirs stays on (by its material).</param>
-    sealed record Ninja(string Material, string Picture, string Animations, float Size, float Head, float Tilt, string[] Keep);
+    /// <param name="Level">A level they and their own animations are in (for a body a mod brings: <see cref="PictureOf"/>).</param>
+    sealed record Ninja(string Material, string Picture, string Animations, float Size, float Head, float Tilt, string[] Keep, string Level = "C01");
 
     static readonly Dictionary<string, Ninja> Ninjas = new()
     {
         ["futo"] = new("Characters/Ninja/Futo_01", "Characters/Ninja/Futo_01", "Futo", 1.15f, 1.15f, 0.2f, []),
         // Hiro: a child next to a villager (his head is a grown-up's, his body small), and his backpack stays on
         ["hiro"] = new("Characters/Ninja/Ninja01_All", "Characters/Ninja/MiniNinja01", "Ninja", 0.85f, 1f, 0f, ["Scroll"]),
+        // the others wear only bodies of a mod's own (Mod Studio, the author 2026-12-23), so only how they stand matters: all
+        // of them stand in C02 (the ninja village), with their own animations
+        ["suzume"] = new("Characters/Ninja/Suzume", "Characters/Ninja/Suzume", "Suzume", 1f, 1f, 0f, [], "C02"),
+        ["tora"] = new("Characters/Ninja/Tora", "Characters/Ninja/Tora", "Tora", 1f, 1f, 0f, [], "C02"),
+        ["kunoichi"] = new("Characters/Ninja/Kunoichi_01", "Characters/Ninja/Kunoichi_01", "NinjaGirl", 1f, 1f, 0f, [], "C02"),
+        ["shun"] = new("Characters/Ninja/Sniper", "Characters/Ninja/Sniper_01", "Sniper", 1f, 1f, 0f, [], "C02"),
     };
 
     // 2: the boat stays (a Tengu Futo sat on the water); Hiro's looks. 3: Ashida's and the Master's own faces.
@@ -113,8 +120,8 @@ public static class CharacterSkins
             try
             {
                 var ninja = Ninjas[who];
-                // (the level of the Master's look: the ninja and their own animations are in it)
-                var (prm, mat, _, anm) = Read(gamePath, "C01");
+                // (a level the ninja and their own animations are in)
+                var (prm, mat, _, anm) = Read(gamePath, ninja.Level);
                 var on = Character.Find(prm, mat, ninja.Material).First();
                 standing = on.Bones.Select(b => b.Name).SequenceEqual(skin.Bones) ? Standing(new AnmFile(anm), ninja.Animations, on, skin) : AsMade(skin);
             }

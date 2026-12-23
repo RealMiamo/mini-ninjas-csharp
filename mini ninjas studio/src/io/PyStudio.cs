@@ -10,7 +10,8 @@ namespace MiniNinjas.Studio.IO;
 /// </summary>
 /// <param name="Alpha">Per vertex 0..1 for a pass the game BLENDS by its vertex alpha (snow over bark: TRANS_ON_OPAQUE), else null.</param>
 /// <param name="Part">Which part of subjects.json it is (a ninja's), else -1.</param>
-public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut, float[]? Alpha = null, int Part = -1);
+/// <param name="GamePng">The game's own picture when <paramref name="Png"/> is drawn otherwise: black on the ninja who wears it (<see cref="PyStudio.BlackOn"/>).</param>
+public sealed record MeshPart(string Group, float[] Pos, int[] Idx, float[]? Uv, byte[]? Png, bool Cut, float[]? Alpha = null, int Part = -1, byte[]? GamePng = null);
 
 /// <summary>A named prop from the Python studio's entity catalogue (game assets/entities/&lt;id&gt;/).</summary>
 public sealed record PyEntity(string Id, string Name, int Tris, string Dir, float[]? Basis);
@@ -315,6 +316,18 @@ public static class PyStudio
     public static List<MeshPart>? TargetParts(string assetsDir, PyTarget t) =>
         ReadParts(assetsDir, (i, tex, part) => t.Parts.Contains(i));
 
+    /// <summary>
+    /// ⚠ A SLOT THE GAME DRAWS BLACK ON THE NINJA WHO WEARS IT, by its material, not its picture: Suzume's hat sign. Her own sign
+    /// (C02 vchunk 4235, the studio's) is drawn with "Characters/Ninja/HatSign_Black", the same picture as everybody's red
+    /// "HatSign_01" times (0, 0, 0, 1) (core OwnItems.CopyMaterial). So the game's own sign is black on her and red on its own,
+    /// her "Hat sign" gear (the author 12-23: "black when its displaying directly on her and red when its on the hat"). A picture put on
+    /// the slot keeps its colors, as in the game: the launcher gives her copy a white color. Slot -> the group of the ninja's body.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> BlackOn = new Dictionary<string, string>(StringComparer.Ordinal) { ["HatSign"] = "Suzume" };
+
+    /// <summary>A picture as the game draws it black (<see cref="BlackOn"/>): its alpha kept.</summary>
+    public static byte[] Blacked(byte[] png) => MiniNinjas.Mods.Png.Encode(MiniNinjas.Mods.Png.Decode(png).Blacked());
+
     /// <summary>The parts of subjects.json that <paramref name="keep"/> takes (index, texture, part).</summary>
     static List<MeshPart>? ReadParts(string assetsDir, Func<int, string, JsonElement, bool> keep)
     {
@@ -336,6 +349,23 @@ public static class PyStudio
                 }
                 return texPng[name] = b;
             }
+            // ⚠ A PICTURE WITH HOLES (Suzume's hat sign, the flute) IS A CUT-OUT: drawn solid, its holes showed as a black shape
+            // round the sign in the studio's view and in an exported model (the author 2026-12-23). The view leaves the holes out and the
+            // FBX says the picture's alpha is its see-through.
+            var holes = new Dictionary<string, bool>();
+            bool Holes(string name)
+            {
+                if (holes.TryGetValue(name, out var h)) return h;
+                h = false;
+                if (Tex(name) is { } png)
+                    try
+                    {
+                        var px = MiniNinjas.Mods.Png.Decode(png).Pixels;
+                        for (int i = 3; i < px.Length && !h; i += 4) h = px[i] < 128;
+                    }
+                    catch (InvalidDataException) { }
+                return holes[name] = h;
+            }
             var list = new List<MeshPart>();
             int index = -1;
             foreach (var part in root.GetProperty("model").GetProperty("parts").EnumerateArray())
@@ -354,8 +384,15 @@ public static class PyStudio
                     if (tr.ValueKind == JsonValueKind.Array) foreach (var i in tr.EnumerateArray()) idx.Add(i.GetInt32());
                     else idx.Add(tr.GetInt32());
                 }
-                list.Add(new MeshPart(tex, [.. pos], [.. idx], uv.Count == pos.Count / 3 * 2 ? [.. uv] : null, Tex(tex), false, Part: index));
+                list.Add(new MeshPart(tex, [.. pos], [.. idx], uv.Count == pos.Count / 3 * 2 ? [.. uv] : null, Tex(tex), Holes(tex), Part: index));
             }
+            // on the ninja who wears it (their body is among the parts), a slot the game draws black is black
+            foreach (var (slot, wearer) in BlackOn)
+                if (list.Any(p => p.Group == wearer))
+                    for (int i = 0; i < list.Count; i++)
+                        if (list[i].Group == slot && list[i].Png is { } game)
+                            try { list[i] = list[i] with { Png = Blacked(game), GamePng = game }; }
+                            catch (InvalidDataException) { }
             return list.Count > 0 ? list : null;
         }
         catch (Exception e) { LastError = e.GetType().Name + ": " + e.Message; return null; }

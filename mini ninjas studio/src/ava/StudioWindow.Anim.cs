@@ -169,8 +169,8 @@ public partial class StudioWindow
         _aNinjas.SelectionChanged += (_, _) => { if (_aNinjas.SelectedItem is ListBoxItem { Tag: string k }) _ = PickNinjaSafe(k); };
         _aClips.SelectionChanged += (_, _) => { int i = _aClips.SelectedIndex; if (i >= 0 && i < _aShown.Count) _ = PickClip(_aShown[i]); };
         _aSwordAt.SelectionChanged += (_, _) => PoseAt(CurrentFrame());
-        _aWear.IsCheckedChanged += (_, _) => { if (_aNinja == "hiro") _ = ShowCharacter("hiro"); };
-        ToolTip.SetTip(_aWear, "Hiro in the model you imported onto him in Model Studio, as the game will show him");
+        _aWear.IsCheckedChanged += (_, _) => { if (HiroBody.Named(_aNinja) is not null) _ = ShowCharacter(_aNinja); };
+        ToolTip.SetTip(_aWear, "The ninja in the model you imported onto them in Model Studio, as the game will show them");
         ToolTip.SetTip(_aSwordAt, "Where to show the sword while an animation plays");
         _aSearch.TextChanged += (_, _) => FillClips();
 
@@ -226,13 +226,13 @@ public partial class StudioWindow
         Status(viewer: "ready", selected: "—", right: "orbit camera");
         _aTimer.Start();
         // test hooks: --anim-ninja KEY, --anim-clip "name part", --anim-frame F (paused there)
-        // test hook: --anim-wear <fbx|obj>: Hiro wears that model (as if imported onto him in Model Studio)
-        if (Program.Arg("--anim-wear") is { } wear && File.Exists(wear) && !_mLayers.Any(l => HiroBody.IsBody(l.Target)))
-            try { await ImportModelFile(PyStudio.Targets.First(x => x.Key == "hirobody"), wear); } catch (Exception e) { App.Log("anim-wear", e); }
+        // test hook: --anim-wear <fbx|obj>: the --anim-ninja (else Hiro) wears that model (as if imported onto them in Model Studio)
+        if (Program.Arg("--anim-wear") is { } wear && File.Exists(wear) && HiroBody.Named(Program.Arg("--anim-ninja") ?? "hiro") is { } wn && BodyLayer(wn) is null)
+            try { await ImportModelFile(PyStudio.Targets.First(x => x.Key == wn.Targets[0]), wear); } catch (Exception e) { App.Log("anim-wear", e); }
         int first = Math.Max(0, Array.FindIndex(AnimSets, a => a.Key == Program.Arg("--anim-ninja")));
         if (_aNinjas.SelectedIndex < 0) _aNinjas.SelectedIndex = first;
         else if (_aSets is null) await PickNinjaSafe(_aNinja);            // (the game folder was not set the first time)
-        else { FillClips(); if (_aNinja == "hiro") await ShowCharacter("hiro"); }       // (his body may have changed in Model Studio)
+        else { FillClips(); if (HiroBody.Named(_aNinja) is not null) await ShowCharacter(_aNinja); }       // (their body may have changed in Model Studio)
         if (Program.Arg("--anim-clip") is { } cq)
         {
             for (int w = 0; w < 200 && !_rigged.ContainsKey(_aNinja); w++) await Task.Delay(100);
@@ -388,12 +388,12 @@ public partial class StudioWindow
             _rigged[key] = new Rigged(m, new CharRig(m.Bones, []));             // (a clip brings its own: OpenClips)
         }
         if (_aShownKey != mine) return;           // picked someone else meanwhile
-        // Hiro in a body of the user's own
-        if (key == "hiro" && _aWear.IsChecked == true && BodyLayer() is { } bl)
+        // the ninja in a body of the user's own
+        if (_aWear.IsChecked == true && HiroBody.Named(key) is { } bn && BodyLayer(bn) is { } bl)
         {
             string? worn = null;
-            try { worn = await WornBody(bl); }
-            catch (Exception e) { App.Log("anim body", e); Toast("Your model couldn't be put on him: " + e.Message); }
+            try { worn = await WornBody(bl, bn, key); }
+            catch (Exception e) { App.Log("anim body", e); Toast($"Your model couldn't be put on {bn.Name}: " + e.Message); }
             if (_aShownKey != mine) return;
             if (worn is not null) _aShownKey = mine = worn;
         }
@@ -405,24 +405,24 @@ public partial class StudioWindow
     }
 
     /// <summary>
-    /// Hiro in a model imported onto him (as the game will have him: his sword, holster and, if kept, backpack, and the
-    /// model on his bones), in the view; its key. Made again only when the model changed.
+    /// A ninja in a model imported onto them (as the game will have them: the model on their bones; Hiro keeps his sword,
+    /// holster and, if kept, backpack), in the view; its key. Made again only when the model changed.
     /// </summary>
-    async Task<string?> WornBody(Layer l)
+    async Task<string?> WornBody(Layer l, BodyNinja n, string anim)
     {
-        if (!_rigged.TryGetValue("hiro", out var rg) || await HimNow() is not { } him) return null;
-        string key = $"anim:hiro+{l.Id}.{l.Stamp}.{l.Matrix().GetHashCode()}.{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(l.TexPng)}";
+        if (!_rigged.TryGetValue(anim, out var rg) || await HimOf(n) is not { } him) return null;
+        string key = $"anim:{anim}+{l.Id}.{l.Stamp}.{l.Matrix().GetHashCode()}.{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(l.TexPng)}";
         if (_aBodies.ContainsKey(key) && _aView.Info(key) is not null) return key;
         foreach (var old in _aBodies.Keys.Where(k => k != key).ToList()) { _aView.Forget(old); _aBodies.Remove(old); }
-        var (uv0, png, pack) = (l.Uv, l.Uv is null ? null : l.TexPng, l.KeepPack);
+        var (uv0, png, pack, hiro) = (l.Uv, l.Uv is null ? null : l.TexPng, n.Pack && l.KeepPack, n.Who == "hiro");
         var m = await Task.Run(() =>
         {
             var (pos, idx, bones, w, _) = FitBody(l, him);
             var nrm = HiroBody.Normals(pos, idx);
             float[]? uv = null;
             if (uv0 is not null) { uv = (float[])uv0.Clone(); for (int i = 1; i < uv.Length; i += 2) uv[i] = 1f - uv[i]; }        // (the file's way up to the game's)
-            var parts = rg.Model.Parts.Where(p => p.Texture is HiroSword.Sword or HiroSword.Holster || (pack && p.Texture == "Pack")).ToList();
-            parts.Add(new ModelPart(l.Name, HiroBody.Material, pos, [.. nrm.SelectMany(v => new[] { v.X, v.Y, v.Z })], uv, idx, null, png, "Hiro", false, bones, w));
+            var parts = hiro ? rg.Model.Parts.Where(p => p.Texture is HiroSword.Sword or HiroSword.Holster || (pack && p.Texture == "Pack")).ToList() : [];
+            parts.Add(new ModelPart(l.Name, n.Material, pos, [.. nrm.SelectMany(v => new[] { v.X, v.Y, v.Z })], uv, idx, null, png, n.Slot, false, bones, w));
             return new ModelData(l.Name, parts, rg.Model.Bones);
         });
         _aBodies[key] = m;
@@ -538,7 +538,7 @@ public partial class StudioWindow
         _aDetails.Children.Clear();
         var s = PyStudio.Subjects.First(x => x.Key == _aNinja);
         _aDetails.Children.Add(Lab(s.Label));
-        if (_aClip is null) { _aDetails.Children.Add(WithTop(Hint("Pick an animation on the left."), 8)); Sword(); Bones(); return; }
+        if (_aClip is null) { _aDetails.Children.Add(WithTop(Hint("Pick an animation on the left."), 8)); Sword(); Body(); Bones(); return; }
         var (cat, variant) = Split(_aClip.Name);
         _aDetails.Children.Add(WithTop(Lab("Animation"), 12));
         _aDetails.Children.Add(new TextBlock { Text = variant, FontSize = 14, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
@@ -560,6 +560,7 @@ public partial class StudioWindow
         if (_aOther is { } legs && Math.Abs(legs - 1) > 0.01f)           // (a clip for the arms alone has no legs to compare)
             _aDetails.Children.Add(WithTop(Hint($"This one was made for a {(legs > 1 ? "smaller" : "bigger")} body, so it is fitted to {s.Label}'s own size here."), 12));
         Sword();
+        Body();
         Bones();
 
         void Sword()
@@ -568,12 +569,14 @@ public partial class StudioWindow
             _aDetails.Children.Add(Lab("Sword", 14));
             _aDetails.Children.Add(_aSwordAt);
             _aDetails.Children.Add(WithTop(_aSwordNow, 6));
-            if (BodyLayer() is { } bl)
-            {
-                _aDetails.Children.Add(Lab("His body", 14));
-                _aDetails.Children.Add(_aWear);
-                _aDetails.Children.Add(WithTop(Hint($"{bl.Name}, imported onto him in Model Studio."), 4));
-            }
+        }
+        void Body()
+        {
+            if (HiroBody.Named(_aNinja) is not { } n || !_rigged.ContainsKey(_aNinja) || BodyLayer(n) is not { } bl) return;
+            if (_aWear.Parent is Panel had) had.Children.Remove(_aWear);
+            _aDetails.Children.Add(Lab($"{n.Name}'s body", 14));
+            _aDetails.Children.Add(_aWear);
+            _aDetails.Children.Add(WithTop(Hint($"{bl.Name}, imported onto {n.Name} in Model Studio."), 4));
         }
         void Bones() { if (_rigged.ContainsKey(_aNinja)) _aDetails.Children.Add(_aBones!.Panel()); }
     }

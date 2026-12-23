@@ -150,6 +150,61 @@ static class Program
         }
         try { AutoRigTest(hiro, Of, outDir, said); }
         catch (Exception e) { said.Add("AUTORIG FAILED: " + e); }
+        foreach (var bn in MiniNinjas.Studio.IO.HiroBody.Ninjas.Where(x => x.Who != "hiro"))
+            try { OtherBodyTest(bn, levels, Of, outDir, said); }
+            catch (Exception e) { said.Add($"BODY {bn.Who} FAILED: " + e); }
+    }
+
+    /// <summary>Another ninja's body out as FBX and back in as their body: onto their bones, skinned, patched into C02 (where all of them are).</summary>
+    static void OtherBodyTest(MiniNinjas.Studio.IO.BodyNinja bn, Dictionary<string, string> levels, Func<string, MiniNinjas.Studio.IO.ModelData> of, string outDir, List<string> said)
+    {
+        var who = of(bn.Targets[0]);
+        var body = new MiniNinjas.Studio.IO.ModelData(who.Name, [.. who.Parts.Where(p => p.Texture == bn.Slot)], who.Bones);
+        var fbx = Path.Combine(outDir, bn.Who + "_only.fbx");
+        MiniNinjas.Studio.IO.FbxFile.Write(body, fbx, Path.Combine(outDir, "textures_" + bn.Who));
+        var m = MiniNinjas.Studio.IO.FbxRead.Read(fbx);
+        var placed = MiniNinjas.Studio.IO.HiroBody.FromFbx(m, who.Bones);
+        int n = placed.Pos.Length / 3;
+        var bones = placed.Bones ?? new int[n * 4]; var w = placed.Weights ?? new float[n * 4];
+        var src = MiniNinjas.Studio.IO.HiroBody.Source(who, bn.Slot);
+        var cb = new int[n * 4]; var cw = new float[n * 4];
+        MiniNinjas.Studio.IO.HiroBody.CopyWeights(placed.Pos, cb, cw, src, onlyEmpty: false);
+        int same = 0; for (int i = 0; i < n; i++) if (cb[i * 4] == bones[i * 4]) same++;
+        MiniNinjas.Studio.IO.HiroBody.CopyWeights(placed.Pos, bones, w, src, onlyEmpty: true);
+        var (uv, pic) = MiniNinjas.Studio.IO.HiroBody.OnePicture(m, b => { try { return MiniNinjas.Mods.Png.Decode(b); } catch { return null; } });
+        var skin = MiniNinjas.Studio.IO.HiroBody.Skin(bn, placed.Pos, m.Idx, uv, pic, bones, w, who.Bones, null, false, false, out var note);
+        var bytes = skin.Bytes();
+        var back = MiniNinjas.Mods.CharacterSkin.Load(bytes);
+        File.WriteAllBytes(Path.Combine(outDir, bn.Who + ".skin"), bytes);
+        File.WriteAllBytes(Path.Combine(outDir, bn.Who + "_sheet.png"), MiniNinjas.Mods.Png.Encode(back.Picture));
+        var him = new AR.Him(who, bn.Slot);
+        // the skin's UVs against the game's own at the same spot, and its sheet against their picture (a flip or a squash shows)
+        var gp = body.Parts.SelectMany(p => Enumerable.Range(0, p.Pos.Length / 3).Select(i => (P: new System.Numerics.Vector3(p.Pos[i * 3], p.Pos[i * 3 + 1], p.Pos[i * 3 + 2]), U: p.Uv is null ? default : new System.Numerics.Vector2(p.Uv[i * 2], p.Uv[i * 2 + 1])))).ToArray();
+        int uvSame = 0, sn = back.Points.Length / 52;
+        for (int i = 0; i < sn; i++)
+        {
+            var d = back.Points.AsSpan(i * 52);
+            var q = new System.Numerics.Vector3(BitConverter.ToSingle(d), BitConverter.ToSingle(d[4..]), BitConverter.ToSingle(d[8..]));
+            var su = new System.Numerics.Vector2(BitConverter.ToSingle(d[36..]), BitConverter.ToSingle(d[40..]));
+            float best = gp.Min(g => System.Numerics.Vector3.DistanceSquared(g.P, q));
+            // (a seam: one spot with two UVs, either may be this one)
+            if (gp.Any(g => System.Numerics.Vector3.DistanceSquared(g.P, q) <= best + 1e-4f && System.Numerics.Vector2.Distance(g.U, su) < 0.003f)) uvSame++;
+        }
+        var game = MiniNinjas.Mods.Png.Decode(body.Parts.First(p => p.Png is not null).Png!);
+        long off = 0;
+        if (game.Width == back.Picture.Width && game.Height == back.Picture.Height)
+            for (int i = 0; i < game.Pixels.Length; i += 4) for (int c = 0; c < 3; c++) off += Math.Abs(game.Pixels[i + c] - back.Picture.Pixels[i + c]);
+        said.Add($"  {bn.Who} UVs the game's own at the same spot: {uvSame} of {sn}; sheet vs their picture {game.Width}x{game.Height}: " + (game.Width == back.Picture.Width && game.Height == back.Picture.Height ? $"mean diff {off / (double)(game.Pixels.Length / 4 * 3):0.00}" : "other size"));
+        said.Add($"BODY {bn.Who}: {who.Bones.Length} bones, source {src.P.Length} points; read back {n} points, {m.Idx.Length / 3} tris, {m.Bones.Count} bones; "
+                 + $"placed {placed.Matched} matched, off {placed.Off:0.000}, not theirs [{string.Join(",", placed.NotHis)}]; copied weights agree {same} of {n}; "
+                 + $"picture {(pic is null ? "none" : $"{pic.Width}x{pic.Height}")}; skin {bytes.Length} B, sheet {back.Picture.Width}x{back.Picture.Height}, "
+                 + $"material {back.Material}, picture name {back.PictureName}, own {(back.Own is null ? "none" : "yes")}, no tie {back.NoTie}, keep [{string.Join(",", back.Keep)}] {note}; autorig height {him.Marks.H:0.0}");
+        string lv = levels.Keys.FirstOrDefault(k => k.StartsWith("C02_")) ?? "";
+        if (!levels.TryGetValue(lv, out var zip)) { said.Add("  C02: not found"); return; }
+        var g = MiniNinjas.Studio.IO.GameLevel.Open(zip);
+        var log = new List<string>();
+        var edits = MiniNinjas.Mods.CharacterSwap.Patch(g.Prm, g.Mat, back, log.Add);
+        said.Add($"  {lv}: {edits.Length} chunks changed ({edits.Count(e => e.Data.Length > 0 && e.Data.All(x => x == 0))} emptied)" + string.Concat(log.Take(14).Select(x => Environment.NewLine + "    " + x)));
     }
 
     static readonly string[] MainBones = ["PELVIS", "SPINE", "SPINE_1", "NECK", "HEAD", "LEFT_CLAVICLE", "LEFT_UPPER_ARM", "LEFT_FOREARM", "LEFT_HAND",

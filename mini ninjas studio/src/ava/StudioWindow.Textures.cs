@@ -78,7 +78,8 @@ public partial class StudioWindow
         if (keepPng is not null)
         {
             keepPng.Clear();
-            foreach (var p in parts.Value.src) if (p.Png is { } png && p.Group.Length > 0) keepPng.TryAdd(p.Group, png);
+            // (the game's own picture, not the black one Suzume wears her sign in: PyStudio.BlackOn)
+            foreach (var p in parts.Value.src) if ((p.GamePng ?? p.Png) is { } png && p.Group.Length > 0) keepPng.TryAdd(p.Group, png);
         }
         return view.HasMesh(key) ? view.Info(key) : view.AddParts(key, parts.Value.list);
     }

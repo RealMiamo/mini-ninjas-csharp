@@ -17,6 +17,17 @@ public sealed class Rgba(int width, int height)
     }
 
     /// <summary>
+    /// A copy drawn black, its alpha kept: what the game shows of a picture whose material multiplies it by (0, 0, 0, 1),
+    /// as Suzume's own hat sign's does ("Characters/Ninja/HatSign_Black", see <see cref="OwnItems"/>).
+    /// </summary>
+    public Rgba Blacked()
+    {
+        var o = new Rgba(Width, Height);
+        for (int i = 3; i < Pixels.Length; i += 4) o.Pixels[i] = Pixels[i];
+        return o;
+    }
+
+    /// <summary>
     /// Box-average downscale (and nearest on the way up).
     /// <para>
     /// ⚠ NOT byte-identical to the Python baker, which resizes through PIL's LANCZOS. No

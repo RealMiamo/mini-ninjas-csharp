@@ -29,8 +29,9 @@ public static class SubjectsBuild
     /// <summary>Goes up when the recipe or the way it is read changes, so that a file made before is made again (2: the rope on
     /// Hiro's back and the knot behind his head, which had two of their axes swapped; 3: his sword and its holster where the game
     /// puts them; 4: the rope and the head ribbon where the level file hangs them -- they are cloth, each in a group of its own with
-    /// an offset, and not straight on the bone).</summary>
-    const int Made = 4;
+    /// an offset, and not straight on the bone; 5: a picture with holes -- Suzume's hat sign, the flute -- has the colour of the
+    /// nearest solid texel in its holes, not black).</summary>
+    const int Made = 5;
 
     /// <summary>Is the file here, and made by this version?</summary>
     public static bool Current(string assetsDir)
@@ -295,6 +296,15 @@ public static class SubjectsBuild
                 int ls0 = Math.Max(1, (w + 3) / 4) * Math.Max(1, (h + 3) / 4) * e.Bpb;
                 int start = e.Ps + 4, len = Math.Max(0, Math.Min(ls0, data.Length - start));
                 var rgba = DxtExact(data.AsSpan(start, len).ToArray(), w, h, e.Dxt5, punch.Contains(e.Name));
+                // ⚠ ITS HOLES ARE BLACK, AND A VIEW THAT SMOOTHS THE PICTURE MIXES THAT INTO THE EDGE: a black outline round Suzume's
+                // hat sign in the studio's view and in every program that opens the exported model (the author 2026-12-23). Its holes
+                // take the colour of the nearest solid texel (still see-through), as the launcher does for the game (Rgba.CutOut).
+                if (punch.Contains(e.Name) && HasHoles(rgba))
+                {
+                    var img = new MiniNinjas.Mods.Rgba(w, h);
+                    rgba.CopyTo(img.Pixels, 0);
+                    rgba = img.CutOut().Pixels;
+                }
                 outp[e.Name] = "data:image/png;base64," + Convert.ToBase64String(Catalogue.Png(rgba, w, h));
             }
         }
@@ -335,6 +345,12 @@ public static class SubjectsBuild
             else if (Math.Abs(avail - Chain(16)) <= 64) outp.Add(new(nm, w, h, true, ps, 16));
         }
         return outp;
+    }
+
+    static bool HasHoles(byte[] rgba)
+    {
+        for (int i = 3; i < rgba.Length; i += 4) if (rgba[i] < 255) return true;
+        return false;
     }
 
     static (int, int, int) C565(int c)

@@ -654,8 +654,7 @@ public partial class StudioWindow
             // the reskins off the views: back to the game's pictures
             foreach (var slot in _slotCustom.Keys.ToList())
             {
-                var orig = DecodePng(_slotOriginal.GetValueOrDefault(slot));
-                _mView.SetGroupTexture("target:", slot, orig?.Rgba, orig?.W ?? 0, orig?.H ?? 0);
+                ShowGamePicture(slot, _slotOriginal.GetValueOrDefault(slot));
             }
             RestoreProjectTextures(empty);
             RestoreProjectLayers(empty);

@@ -122,14 +122,18 @@ public partial class StudioWindow
                 Children = { new TextBlock { Text = glyph, Width = 22, Foreground = Brush.Parse(colour) }, new TextBlock { Text = text, FontSize = 12.5, TextWrapping = TextWrapping.Wrap } },
             });
         }
+        var bodies = BodyLayers();
+        // (a ninja whose body is a model of your own wears its picture: their slot's reskin only colours Hiro's ribbon, else nothing)
+        bool Bodied(string slot) => bodies.Any(b => b.Ninja.Slot == slot);
         foreach (var slot in _slotCustom.Keys.OrderBy(s => s))
         {
+            if (Bodied(slot) && slot != "Hiro") { Line("ℹ", $"{GroupName("", slot)} reskin: left out — the body is your own model, which has its own picture", "#9C8C74"); continue; }
             if (ModExport.SlotSupported(slot)) { Line("▨", $"Reskin · {GroupName("", slot)} ({slot})", "#4FA085"); n++; }
             else Line("⚠", $"{slot}: the launcher can't reskin this slot yet — left out", "#D69A34");
         }
         foreach (var slot in _unmirrored.Order(StringComparer.Ordinal))
         {
-            if (slot == "Hiro" && BodyLayer() is not null) { Line("ℹ", "Hiro non-mirrored: left out — his body is your own model, which has its own picture", "#9C8C74"); continue; }
+            if (Bodied(slot)) { Line("ℹ", $"{GroupName("", slot)} non-mirrored: left out — the body is your own model, which has its own picture", "#9C8C74"); continue; }
             Line("◐", $"Non-mirrored · {GroupName("", slot)} ({slot})" + (_slotCustom.ContainsKey(slot) ? " — each side its own half of your picture" : " — no reskin yet: the game's picture on both halves, so it looks as before"), "#4FA085");
             n++;
         }
@@ -140,13 +144,15 @@ public partial class StudioWindow
             Line("◆", $"Model · {label} ← {m.Source}" + (m.TexPng is not null ? " (with its texture)" : ""), "#F3A488");
             n++;
         }
-        if (BodyLayer() is { } bl)
+        foreach (var (bn, bl) in bodies)
         {
-            Line("人", $"Hiro's body ← {bl.Name}" + (bl.Rig switch { "own" => " (its own skeleton, fitted onto his)", "auto" => " (a generated skeleton, fitted onto his)", _ => " (his skeleton)" }) + (bl.KeepPack ? ", backpack on" : "") + (bl.Ribbon ? ", ribbon on" : ""), "#F3A488");
+            string who = bn.Name;
+            Line("人", $"{who}'s body ← {bl.Name}" + (bl.Rig switch { "own" => $" (its own skeleton, fitted onto {who}'s)", "auto" => $" (a generated skeleton, fitted onto {who}'s)", _ => $" ({who}'s skeleton)" })
+                       + (bn.Pack && bl.KeepPack ? ", backpack on" : "") + (bn.Ribbon && bl.Ribbon ? ", ribbon on" : ""), "#F3A488");
             n++;
-            int more = _mLayers.Count(l => HiroBody.IsBody(l.Target)) - 1;
-            if (more > 0) Line("ℹ", $"{more + 1} models on Hiro: only one ships (the selected one, else the newest shown)", "#9C8C74");
-            if (_slotCustom.ContainsKey("Hiro")) Line("ℹ", "Your Hiro reskin is used for his ribbon only: the body wears your model's picture", "#9C8C74");
+            int more = BodyLayersOf(bn).Count - 1;
+            if (more > 0) Line("ℹ", $"{more + 1} models on {who}: only one ships (the selected one, else the newest shown)", "#9C8C74");
+            if (bn.Ribbon && _slotCustom.ContainsKey(bn.Slot)) Line("ℹ", $"Your {who} reskin is used for the ribbon only: the body wears your model's picture", "#9C8C74");
         }
         foreach (var l in _mLayers.Where(l => !ModExport.MeshTargets.Contains(l.Target) && !HiroBody.IsBody(l.Target)))
         {
@@ -164,8 +170,8 @@ public partial class StudioWindow
             _modSummary.Children.Add(Hint("No reskins, models or sounds — the project's levels (below) are the mod."));
         else if (n == 0)
             _modSummary.Children.Add(Hint("Nothing yet — in Model Studio, pick a ninja, then import a picture onto a texture slot or a model onto a target. Or in Audio, drop a sound file on one of the game's sounds."));
-        if (_newSounds.Count > 0 || BodyLayer() is not null)
-            _modSummary.Children.Add(WithTop(Hint((_newSounds.Count > 0 && BodyLayer() is not null ? "New sounds and a body" : _newSounds.Count > 0 ? "New sounds" : "A body of your own") + " need launcher 2.8 or newer: an older one leaves them out."), 4));
+        if (_newSounds.Count > 0 || bodies.Count > 0)
+            _modSummary.Children.Add(WithTop(Hint((_newSounds.Count > 0 && bodies.Count > 0 ? "New sounds and bodies" : _newSounds.Count > 0 ? "New sounds" : bodies.Count > 1 ? "Bodies of your own" : "A body of your own") + " need launcher 2.8 or newer: an older one leaves them out."), 4));
         if (_unmirrored.Count > 0)
             _modSummary.Children.Add(WithTop(Hint("Non-mirrored ninjas need launcher 2.8 or newer: the mod asks for it."), 4));
     }
@@ -189,18 +195,19 @@ public partial class StudioWindow
             var meshes = CollectMeshExports();
             var sounds = CollectSoundExports();
             SetHint(_modResult, "Exporting…", "");
-            // his body (Hiro's slot reskin then only colours the ribbon: it is in the body's sheet)
-            var (body, bodyNote) = await CollectBodyExport();
-            if (body is not null) textures.Remove("Hiro");
+            // the ninjas' bodies (a slot reskin of one of them then goes: Hiro's only colours his ribbon, in the body's sheet; the others'
+            // would paint over the body's own picture, which has the same name)
+            var (bodies, bodyNote) = await CollectBodyExports();
+            foreach (var b in bodies) if (HiroBody.Named(b.Who) is { } bn) textures.Remove(bn.Slot);
             // ⚠ read the boxes HERE: a control touched from the worker throws "Call from invalid thread"
             var path = zipPath;
             string ver = (_modVersion.Text ?? "1.0").Trim(), author = (_modAuthor.Text ?? "").Trim(), desc = (_modDesc.Text ?? "").Trim();
             SetHint(_modResult, "Exporting…", "");
             var (levels, project, levelNotes) = await LevelsForExport();
-            // non-mirrored ninjas, by the launcher's names (not Hiro when his body is a model of your own: it has its own picture)
-            var unmirror = _unmirrored.Select(MiniNinjas.Mods.Unmirror.WhoOf).OfType<string>().Where(w => !(w == "hiro" && body is not null)).ToList();
-            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes, levels, project, sounds, body is null ? null : [body], unmirror));
-            if (bodyNote.Length > 0) what += " (Hiro's body: " + bodyNote + ")";
+            // non-mirrored ninjas, by the launcher's names (not one whose body is a model of your own: it has its own picture)
+            var unmirror = _unmirrored.Select(MiniNinjas.Mods.Unmirror.WhoOf).OfType<string>().Where(w => bodies.All(b => b.Who != w)).ToList();
+            var what = await Task.Run(() => ModExport.Write(path, name, ver, author, desc, textures, meshes, levels, project, sounds, bodies.Count == 0 ? null : bodies, unmirror));
+            if (bodyNote.Length > 0) what += " (" + bodyNote + ")";
             var kb = new FileInfo(path).Length / 1024.0;
             SetHint(_modResult, $"{(existed ? "Replaced" : "Wrote")} {Path.GetFileName(path)} ({kb:0} KB) — {what}. Enable it in the launcher's Mods tab."
                                 + (levelNotes.Count > 0 ? " ⚠ Not baked (shipped as source): " + string.Join("; ", levelNotes) : ""), levelNotes.Count > 0 ? "warn" : "ok");

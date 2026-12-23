@@ -3,13 +3,26 @@ using MiniNinjas.Mods;
 
 namespace MiniNinjas.Studio.IO;
 
+/// <summary>A ninja who can take a body of someone's own (<see cref="HiroBody"/>).</summary>
+/// <param name="Who">The launcher's name for them (<c>changes.characters.&lt;who&gt;</c>).</param>
+/// <param name="Targets">The studio's targets a model on which becomes their body (the first: the one read for their skeleton).</param>
+/// <param name="Material">Their body's material: what the launcher finds them by in a level.</param>
+/// <param name="Picture">Their picture's name, which the look's sheet takes the place of.</param>
+/// <param name="Slot">The texture slot of their body's parts (a studio part's group).</param>
+/// <param name="Pack">They have a backpack that can stay on (Hiro's scroll).</param>
+/// <param name="Ribbon">They have a cloth ribbon drawn with their picture (Hiro's headband): their picture keeps a column of the sheet for it.</param>
+/// <param name="Carries">What of theirs is in their own model, which a body of someone's own takes the place of (a hint).</param>
+public sealed record BodyNinja(string Who, string Name, string[] Targets, string Material, string Picture, string Slot,
+                               bool Pack = false, bool Ribbon = false, string Carries = "");
+
 /// <summary>
-/// A model of someone's own as HIRO'S BODY: put on his skeleton, given his bones' weights, and packed the way the launcher puts
-/// a look on him (<see cref="CharacterSkin"/>, the same as the phone game's outfits) -- in every level, moving with every one of
-/// his animations.
+/// A model of someone's own as A NINJA'S BODY: put on their skeleton, given their bones' weights, and packed the way the launcher
+/// puts a look on them (<see cref="CharacterSkin"/>, the same as the phone game's outfits) -- in every level, moving with every one
+/// of their animations.
 /// </summary>
 /// <remarks>
-/// (the author 2026-12-22: "let people add custom models for hiro".)
+/// (the author 2026-12-22: "let people add custom models for hiro"; 12-23: "add the ability too add custom models for the rest of the
+/// ninjas now". Every ninja's skeleton has Hiro's bone names, give or take a few, so all of this goes for each.)
 /// <list type="bullet">
 /// <item><b>An FBX with his bones</b> (best: the studio's own export of Hiro, changed in Blender and saved as FBX again) keeps
 /// its own weights. It is put where his skeleton is by its bones: the turn, size and place that take the file's bones onto his
@@ -27,14 +40,35 @@ static class HiroBody
     public const string Material = "Characters/Ninja/Ninja01_All", Picture = "Characters/Ninja/MiniNinja01";
     /// <summary>Where it goes in a mod.</summary>
     public const string Arc = "assets/characters/hiro.skin";
-    /// <summary>The targets a model on which becomes his body.</summary>
-    public static readonly string[] Targets = ["hirobody", "hiro"];
-    public static bool IsBody(string target) => Targets.Contains(target);
+
+    /// <summary>
+    /// The ninjas, as the levels have them (C02 has them all: their body's material, its picture, their skeleton of Hiro's names).
+    /// ⚠ A body of someone's own takes the place of EVERYTHING of theirs but the boat (<see cref="CharacterSwap.Patch"/>): Tora's
+    /// claws are in his body's own model, Shun's quiver in his, so a model for them has to bring its own.
+    /// </summary>
+    public static readonly BodyNinja[] Ninjas =
+    [
+        new("hiro", "Hiro", ["hirobody", "hiro"], Material, Picture, "Hiro", Pack: true, Ribbon: true),
+        new("futo", "Futo", ["futobody"], "Characters/Ninja/Futo_01", "Characters/Ninja/Futo_01", "Futo"),
+        new("suzume", "Suzume", ["suzumebody"], "Characters/Ninja/Suzume", "Characters/Ninja/Suzume", "Suzume", Carries: "the sign on Suzume's hat"),
+        new("tora", "Tora", ["torabody"], "Characters/Ninja/Tora", "Characters/Ninja/Tora", "Tora", Carries: "Tora's claws"),
+        new("kunoichi", "Kunoichi", ["kunoichibody"], "Characters/Ninja/Kunoichi_01", "Characters/Ninja/Kunoichi_01", "Kunoichi"),
+        new("shun", "Shun", ["shunbody"], "Characters/Ninja/Sniper", "Characters/Ninja/Sniper_01", "Shun", Carries: "Shun's quiver"),
+    ];
+
+    /// <summary>The ninja a model on this target becomes the body of, or null.</summary>
+    public static BodyNinja? Of(string target) => Ninjas.FirstOrDefault(n => n.Targets.Contains(target));
+    /// <summary>The ninja the launcher calls <paramref name="who"/>, or null.</summary>
+    public static BodyNinja? Named(string who) => Ninjas.FirstOrDefault(n => n.Who == who);
+    public static bool IsBody(string target) => Of(target) is not null;
 
     public const int MaxTris = ModCompiler.MaxTris;
+    /// <summary>Hiro's sheet: his model's picture on the left three quarters, his own on the right quarter (his ribbon's).</summary>
     const int SheetW = 1024, SheetH = 512;
     /// <summary>Where his own picture is on the sheet (x, y, width, height, 0..1).</summary>
     static readonly float[] Column = [0.75f, 0, 0.25f, 1];
+    /// <summary>The others': the model's picture is all of it, as big as theirs is in the game (1024 wide, 512 high).</summary>
+    const int WholeW = 1024, WholeH = 512;
 
     /// <summary>Which of his bones a name is (any case; a program's prefix such as "mixamorig:" or "Armature|" left off), or -1.</summary>
     public static int BoneOf(CharBone[] bones, string name)
@@ -213,12 +247,13 @@ static class HiroBody
     /// The points his own body is made of, with their bones: where the weights of a model without its own come from. A face's
     /// bones and the eyes' are the head's (a nose that winks would be no good).
     /// </summary>
-    public static (Vector3[] P, int[] B, float[] W) Source(ModelData hiro)
+    /// <param name="slot">The texture slot of their body's parts (<see cref="BodyNinja.Slot"/>).</param>
+    public static (Vector3[] P, int[] B, float[] W) Source(ModelData hiro, string slot = "Hiro")
     {
         int head = Array.FindIndex(hiro.Bones, b => b.Name == "HEAD");
         var face = hiro.Bones.Select((b, i) => head >= 0 && (b.Name.StartsWith("fa_", StringComparison.OrdinalIgnoreCase) || b.Name.Contains("EYE", StringComparison.OrdinalIgnoreCase)) ? head : i).ToArray();
         var p = new List<Vector3>(); var bs = new List<int>(); var ws = new List<float>();
-        foreach (var part in hiro.Parts.Where(x => x.Texture == "Hiro" && x.Bones is not null && x.Weights is not null))
+        foreach (var part in hiro.Parts.Where(x => x.Texture == slot && x.Bones is not null && x.Weights is not null))
             for (int i = 0; i < part.Pos.Length / 3; i++)
             {
                 p.Add(new(part.Pos[i * 3], part.Pos[i * 3 + 1], part.Pos[i * 3 + 2]));
@@ -367,15 +402,25 @@ static class HiroBody
     // ── packed for the launcher ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The look the launcher puts on him. Points in his space (the target's), UVs as the file has them (origin bottom left),
-    /// four of his bones a point with weights adding up to one.
+    /// The look the launcher puts on Hiro (the one under, for him).
     /// </summary>
-    /// <param name="his">His own picture (for the column on the right: his ribbon is drawn with it).</param>
-    /// <param name="keepPack">His backpack stays on.</param>
-    /// <param name="ribbon">The cloth ribbon on his head stays on.</param>
     public static CharacterSkin Skin(float[] pos, int[] idx, float[]? uv, Rgba? picture, int[] bones, float[] w, CharBone[] hiro, Rgba his,
+                                     bool keepPack, bool ribbon, out string note) =>
+        Skin(Ninjas[0], pos, idx, uv, picture, bones, w, hiro, his, keepPack, ribbon, out note);
+
+    /// <summary>
+    /// The look the launcher puts on a ninja. Points in their space (the target's), UVs as the file has them (origin bottom left),
+    /// four of their bones a point with weights adding up to one.
+    /// </summary>
+    /// <param name="hiro">Their skeleton.</param>
+    /// <param name="his">Their own picture, for a ninja with a ribbon (<see cref="BodyNinja.Ribbon"/>: on the sheet's right column, which it is drawn with).</param>
+    /// <param name="keepPack">Their backpack stays on (<see cref="BodyNinja.Pack"/>).</param>
+    /// <param name="ribbon">Their cloth ribbon stays on (<see cref="BodyNinja.Ribbon"/>).</param>
+    public static CharacterSkin Skin(BodyNinja who, float[] pos, int[] idx, float[]? uv, Rgba? picture, int[] bones, float[] w, CharBone[] hiro, Rgba? his,
                                      bool keepPack, bool ribbon, out string note)
     {
+        // (the part of the sheet the model's picture is on, across: Hiro's left three quarters, the others' all of it)
+        float across = who.Ribbon ? Column[0] : 1;
         note = "";
         if (idx.Length / 3 > MaxTris || pos.Length / 3 >= 65535)
         {
@@ -402,24 +447,36 @@ static class HiroBody
             Character.PutDir(d[28..], nrm[i]);
             d[32] = d[33] = d[34] = d[35] = 0xff;
             float u = uv is null ? 0.5f : Math.Clamp(uv[i * 2], 0, 1), v = uv is null ? 0.5f : Math.Clamp(uv[i * 2 + 1], 0, 1);
-            BitConverter.TryWriteBytes(d[36..], u * Column[0]);
+            BitConverter.TryWriteBytes(d[36..], u * across);
             BitConverter.TryWriteBytes(d[40..], 1 - v);
             Character.PutDir(d[44..], tan[i]);
             Character.PutDir(d[48..], Vector3.Cross(nrm[i], tan[i]));
         }
-        var sheet = new Rgba(SheetW, SheetH);
-        int left = (int)(SheetW * Column[0]);
-        var body = (picture ?? Grey()).Resize(left, SheetH);
-        var own = his.Resize(SheetW - left, SheetH);
-        for (int y = 0; y < SheetH; y++)
+        Rgba sheet;
+        if (who.Ribbon)
         {
-            Array.Copy(body.Pixels, y * left * 4, sheet.Pixels, y * SheetW * 4, left * 4);
-            Array.Copy(own.Pixels, y * own.Width * 4, sheet.Pixels, (y * SheetW + left) * 4, own.Width * 4);
+            sheet = new Rgba(SheetW, SheetH);
+            int left = (int)(SheetW * Column[0]);
+            var body = (picture ?? Grey()).Resize(left, SheetH);
+            var own = (his ?? new Rgba(4, 4)).Resize(SheetW - left, SheetH);
+            for (int y = 0; y < SheetH; y++)
+            {
+                Array.Copy(body.Pixels, y * left * 4, sheet.Pixels, y * SheetW * 4, left * 4);
+                Array.Copy(own.Pixels, y * own.Width * 4, sheet.Pixels, (y * SheetW + left) * 4, own.Width * 4);
+            }
+        }
+        else
+        {
+            // (a copy: Resize gives back the very picture when it is that size already, and the line under writes in it)
+            var body = (picture ?? Grey()).Resize(WholeW, WholeH);
+            sheet = new Rgba(WholeW, WholeH);
+            body.Pixels.CopyTo(sheet.Pixels, 0);
         }
         for (int i = 3; i < sheet.Pixels.Length; i += 4) sheet.Pixels[i] = 255;       // (a ninja's material has no see-through)
         return new CharacterSkin
         {
-            Material = Material, PictureName = Picture, Keep = keepPack ? ["Scroll"] : [], Own = Column, NoTie = !ribbon, Fine = true,
+            Material = who.Material, PictureName = who.Picture, Keep = who.Pack && keepPack ? ["Scroll"] : [],
+            Own = who.Ribbon ? Column : null, NoTie = who.Ribbon && !ribbon, Fine = true,
             Bones = [.. hiro.Select(b => b.Name)], Points = pts, Triangles = idx, Picture = sheet,
         };
     }

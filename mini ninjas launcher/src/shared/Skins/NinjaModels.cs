@@ -212,8 +212,15 @@ public sealed class NinjaModels
         var pic = tex ?? Textures.GetValueOrDefault(slot);
         // (Suzume's hat sign: see-through where it is clear, or black on a picture with no alpha, as in the game)
         bool cut = ModCompiler.CutOutSlots.Contains(slot);
-        return new DrawMesh { Pos = m.Pos, Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = cut && pic is not null ? CutOf.GetValue(pic, p => p.CutOut()) : pic, Cut = cut };
+        var shown = cut && pic is not null ? CutOf.GetValue(pic, p => p.CutOut()) : pic;
+        // (the game's own sign is BLACK on Suzume, by its material; a skin's keeps its colors, as in the game: PyStudio.BlackOn.
+        //  Only her body shows the sign here.)
+        if (tex is null && shown is not null && PyStudio.BlackOn.ContainsKey(slot)) shown = BlackOf.GetValue(shown, p => p.Blacked());
+        return new DrawMesh { Pos = m.Pos, Nrm = m.Nrm, Uv = m.Uv, Idx = m.Idx, Tex = shown, Cut = cut };
     }
+
+    /// <summary>The game's pictures drawn black, made once each.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Rgba, Rgba> BlackOf = new();
 
     /// <summary>The game's pictures as sheets, made once each.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Rgba, Rgba> SheetOf = new();

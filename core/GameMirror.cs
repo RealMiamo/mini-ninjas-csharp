@@ -31,6 +31,7 @@ public static class GameMirror
         {
             var rel = Path.GetRelativePath(src, s);
             var key = rel.Replace(Path.DirectorySeparatorChar, '/');
+            if (WrittenByTheConsole(key)) continue;
             var d = Path.Combine(dst, rel);
             var fi = new FileInfo(s);
             var di = new FileInfo(d);
@@ -82,6 +83,20 @@ public static class GameMirror
         if (total > 0) progress?.Invoke(total, total);
         return (copied, invalidated);
     }
+
+    /// <summary>
+    /// What the in-game console writes beside the game while it plays (its log, its notes): the copy's own, never the install's.
+    /// </summary>
+    /// <remarks>
+    /// ⚠ AN overlay.log LEFT IN THE INSTALL (2026-12-16, a game started from there) WAS COPIED OVER THE COPY'S AT EVERY LAUNCH:
+    /// it differs, as any log does. So the log only ever held the last game, and on 2026-12-23 the snow piles the author had put down
+    /// in several levels (not saved) could not be read back from it. Only files at the top of the game folder.
+    /// </remarks>
+    public static bool WrittenByTheConsole(string key) =>
+        !key.Contains('/') && (key.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                               || key.StartsWith("overlay", StringComparison.OrdinalIgnoreCase)
+                               || key.StartsWith("p2_", StringComparison.OrdinalIgnoreCase)
+                               || key.StartsWith("samurai_dump", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Stop before starting, with a sentence, rather than half way with the disk full.</summary>
     static void NeedSpace(string dst, long need)

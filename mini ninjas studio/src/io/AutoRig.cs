@@ -25,7 +25,10 @@ static class AutoRig
 {
     // ── him ─────────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Hiro, as the rigging needs him: his skeleton, which way he faces, his landmarks, and his weighted points.</summary>
+    /// <summary>
+    /// A ninja (Hiro first of all), as the rigging needs them: their skeleton, which way they face, their landmarks, and their weighted
+    /// points. Every ninja's skeleton has his bone names, give or take a few (the author 12-23: custom models for the rest of the ninjas).
+    /// </summary>
     public sealed class Him
     {
         public readonly CharBone[] Bones;
@@ -34,7 +37,8 @@ static class AutoRig
         public readonly Marks Marks;
         public readonly (Vector3[] P, int[] B, float[] W) Source;
 
-        public Him(ModelData hiro)
+        /// <param name="slot">The texture slot of their body's parts (<see cref="BodyNinja.Slot"/>).</param>
+        public Him(ModelData hiro, string slot = "Hiro")
         {
             Bones = hiro.Bones;
             J = [.. Bones.Select(b => b.World.Translation)];
@@ -43,13 +47,13 @@ static class AutoRig
             var toes = Flat(At("LEFT_TOE") - At("LEFT_FOOT") + At("RIGHT_TOE") - At("RIGHT_FOOT"), Vector3.UnitZ);
             Front = Flat(toes - Left * Vector3.Dot(toes, Left), Vector3.Cross(Left, Vector3.UnitY));
             var pos = new List<float>(); var idx = new List<int>();
-            foreach (var p in hiro.Parts.Where(p => p.Texture == "Hiro"))
+            foreach (var p in hiro.Parts.Where(p => p.Texture == slot))
             {
                 int at = pos.Count / 3;
                 pos.AddRange(p.Pos); idx.AddRange(p.Idx.Select(i => i + at));
             }
             Marks = Detect([.. pos], [.. idx], Left, Front, null);
-            Source = HiroBody.Source(hiro);
+            Source = HiroBody.Source(hiro, slot);
         }
     }
 

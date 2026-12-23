@@ -22,13 +22,18 @@ namespace MiniNinjas.Overlay.Console;
 /// nearest out again. With the Snowballs mod on, each time a level is loaded its saved piles are there, full. They are put
 /// down without their ground (WorldDraw.Thing.On null): WorldDraw looks for it when the player comes near.
 /// </para>
+/// <para>
+/// BUILT-IN SPOTS (the author 12-23, her piles in C10_WinterRange): <see cref="BuiltInSpots"/> come with the Snowballs mod, for
+/// everyone, beside the ones in snow_spots.txt (a saved spot within <see cref="SameSpot"/> of a built-in one is that one).
+/// `unsave` can't take them out. To add more: `snowpile save` in the game, then copy the lines of snow_spots.txt here.
+/// </para>
 /// </remarks>
 internal static unsafe class SnowPile
 {
     const float Near = 140, NearUp = 130;           // centimetres; the pile itself is 130 wide
     const uint ENGINE = 0x863810;                   // -> +0xa8 -> the scene; +0xd0 of that: the game is paused (its menu is open)
 
-    sealed class Pile { public int Left = 3; public bool Saved; public required WorldDraw.Thing Thing; }
+    sealed class Pile { public int Left = 3; public bool Saved, BuiltIn; public required WorldDraw.Thing Thing; }
 
     static readonly List<Pile> _piles = [];
     static WorldDraw.Search? _looking;
@@ -151,6 +156,54 @@ internal static unsafe class SnowPile
 
     static IntPtr _spotsFor;                        // the player the level's saved piles were put down for
 
+    /// <summary>Spots that come with the Snowballs mod (as lines of snow_spots.txt): the author's, 2026-12-23.</summary>
+    /// <remarks>C10: worked out from her overlay.log ("snow pile: at", its slope, and where she stood: the snowballs' side faces there).
+    /// C12, C13 (both), C14: her snow_spots.txt as `snowpile save` wrote it (25 piles in 5 levels).</remarks>
+    static readonly string[] BuiltInLines =
+    [
+        "C10_WinterRange\t145.0 1278.0 20155.0\t0.0000 1.0000 0.0000\t-0.9991 0.0000 0.0424",
+        "C10_WinterRange\t1622.0 1278.0 18888.0\t0.0000 1.0000 0.0000\t-0.9999 0.0000 0.0101",
+        "C10_WinterRange\t6080.0 1355.0 14158.0\t0.0199 0.9974 0.0698\t-0.9990 0.0170 0.0424",
+        "C10_WinterRange\t6030.0 3294.0 7040.0\t0.1675 0.9851 -0.0394\t-0.6854 0.1451 0.7136",
+        "C10_WinterRange\t1765.0 4802.0 4019.0\t0.1289 0.9915 0.0198\t0.9138 -0.1265 0.3859",
+        "C10_WinterRange\t7.0 4925.0 960.0\t0.0400 0.9988 -0.0300\t-0.9979 0.0414 0.0496",
+        "C10_WinterRange\t1977.0 4826.0 391.0\t-0.0400 0.9992 0.0100\t0.7592 0.0239 0.6504",
+        "C14_Final_Approach\t2204.0 -1190.8 -7100.1\t0.0184 0.9633 -0.2678\t-0.3881 0.2537 0.8860",
+        "C14_Final_Approach\t1147.2 -873.9 -4651.7\t0.0479 0.9880 -0.1467\t-0.9687 0.0818 0.2342",
+        "C14_Final_Approach\t2636.3 3596.1 5294.1\t-0.0000 1.0000 -0.0000\t-0.8252 -0.0000 0.5649",
+        "C12_SnowCanyon\t43622.4 -154962.1 -136791.7\t0.0645 0.9979 0.0001\t-0.9186 0.0593 0.3908",
+        "C12_SnowCanyon\t51391.8 -154896.9 -132982.9\t0.0456 0.9959 -0.0778\t-0.9293 0.0709 0.3624",
+        "C13_The_Big_Jump\t47795.9 -11606.4 4690.6\t0.1258 0.9831 -0.1331\t-0.6950 0.1831 0.6953",
+        "C13_The_Big_Jump\t101726.9 -26533.2 1691.1\t0.2349 0.9718 -0.0213\t-0.9410 0.2219 -0.2556",
+        "C13_The_Big_Jump\t103948.0 -26002.2 1917.1\t0.0497 0.9806 -0.1894\t-0.8771 0.1335 0.4613",
+        "C13_The_Big_Jump\t93022.2 -27620.8 -2511.3\t0.0000 1.0000 0.0000\t0.7195 0.0000 -0.6944",
+        "C13_Volcanos_Shadow\t-53694.5 9552.4 10846.6\t-0.0864 0.9961 -0.0150\t0.9472 0.0868 0.3087",
+        "C13_Volcanos_Shadow\t-53361.7 9609.6 11364.2\t-0.1676 0.9849 -0.0433\t0.4202 0.1111 0.9006",
+        "C13_Volcanos_Shadow\t-36593.7 3890.9 11937.1\t0.0128 0.9992 0.0390\t-0.6241 -0.0225 0.7810",
+        "C13_Volcanos_Shadow\t-19538.5 -511.8 5973.2\t0.1095 0.9919 -0.0640\t0.6142 -0.0169 0.7890",
+        "C13_Volcanos_Shadow\t5721.7 -7653.0 12752.0\t-0.0880 0.9956 -0.0318\t0.9958 0.0888 0.0234",
+        "C13_Volcanos_Shadow\t1979.5 -8773.0 11673.8\t0.0874 0.9956 0.0337\t0.1292 -0.0449 0.9906",
+        "C13_Volcanos_Shadow\t10065.1 -8944.6 7759.5\t0.0139 0.9997 -0.0202\t-0.8063 0.0232 0.5911",
+        "C13_Volcanos_Shadow\t23981.9 -9597.6 5223.8\t0.0181 0.9998 -0.0124\t0.3482 0.0053 0.9374",
+        "C13_Volcanos_Shadow\t38986.6 -10429.7 5459.5\t0.0510 0.9761 0.2113\t0.8031 -0.1659 0.5723",
+    ];
+
+    static List<Spot>? _builtIn;
+    static List<Spot> BuiltInSpots => _builtIn ??= ParseSpots(BuiltInLines, "built-in spots");
+
+    /// <summary>The level's spots: the built-in ones, and the player's own that are not one of those.</summary>
+    static List<Spot> SpotsOf(string level, out int builtIn)
+    {
+        var all = BuiltInSpots.Where(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase)).ToList();
+        builtIn = all.Count;
+        foreach (var s in ReadSpots())
+            if (s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && !IsBuiltIn(level, s.At)) all.Add(s);
+        return all;
+    }
+
+    static bool IsBuiltIn(string level, F3 at) =>
+        BuiltInSpots.Exists(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && Flat(s.At, at) < SameSpot && MathF.Abs(s.At.Y - at.Y) < NearUp);
+
     /// <summary>Another level (another player): its saved piles are put down, full.</summary>
     static void Spots()
     {
@@ -159,36 +212,36 @@ internal static unsafe class SnowPile
         if (pl == _spotsFor) return;
         _spotsFor = pl;
         if (pl == IntPtr.Zero || LevelName() is not { } level) return;
-        var mine = ReadSpots().Where(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase)).ToList();
+        var mine = SpotsOf(level, out int builtIn);
         if (mine.Count == 0) return;
         if (!WorldDraw.Want() || WorldDraw.Failed) { Win32.Log($"snow pile: {mine.Count} saved pile(s) of {level}, but they can't be shown in this game"); return; }
         if (pl != _player) Forget();                // (what was put down before is gone with its level)
         _player = pl; _gone = 0;
-        foreach (var s in mine) Lay(s);
-        Win32.Log($"snow pile: {mine.Count} saved pile(s) of {level} put down (they are drawn once their ground is near)");
+        for (int i = 0; i < mine.Count; i++) Lay(mine[i], i < builtIn);
+        Win32.Log($"snow pile: {mine.Count} saved pile(s) of {level} put down ({builtIn} built in; they are drawn once their ground is near)");
     }
 
     /// <summary>A saved pile, without its ground: WorldDraw looks for that when the player comes near (as for a pile whose ground went).</summary>
-    static void Lay(Spot s)
+    static void Lay(Spot s, bool builtIn)
     {
         var t = new WorldDraw.Thing { Model = 3, At = s.At, X = s.Right, Y = s.Up, Z = F3.Cross(s.Right, s.Up) };
         WorldDraw.Add(t);
-        _piles.Add(new Pile { Thing = t, Saved = true });
+        _piles.Add(new Pile { Thing = t, Saved = true, BuiltIn = builtIn });
     }
 
     /// <summary>`snowpile list`: every pile here, where it is, and whether it is saved.</summary>
     static void List()
     {
         var level = LevelName();
-        int saved = level is null ? 0 : ReadSpots().Count(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase));
-        DevConsole.Log($"{level ?? "this level (its name is not known)"}: {_piles.Count} snow pile(s) here, {saved} saved in {SpotsPath}");
+        int builtIn = 0, saved = level is null ? 0 : SpotsOf(level, out builtIn).Count - builtIn;
+        DevConsole.Log($"{level ?? "this level (its name is not known)"}: {_piles.Count} snow pile(s) here, {(builtIn > 0 ? $"{builtIn} built in, " : "")}{saved} saved in {SpotsPath}");
         bool me = GameApi.WorldPos(out var x, out var y, out var z);
         int i = 0;
         foreach (var p in _piles)
         {
             var at = p.Thing.At;
             string far = me ? $", {new F3(at.X - x, at.Y - y, at.Z - z).Length() / 100:0.0} m from you" : "";
-            var line = string.Create(CultureInfo.InvariantCulture, $"  {++i}. {(p.Saved ? "saved" : "not saved")}  at {at.X:0} {at.Y:0} {at.Z:0}{far}  ({p.Left} left{(p.Thing.Drawn ? "" : ", not drawn yet")})");
+            var line = string.Create(CultureInfo.InvariantCulture, $"  {++i}. {(p.BuiltIn ? "built in" : p.Saved ? "saved" : "not saved")}  at {at.X:0} {at.Y:0} {at.Z:0}{far}  ({p.Left} left{(p.Thing.Drawn ? "" : ", not drawn yet")})");
             DevConsole.Log(line);
             Win32.Log($"snow pile list {level}:{line}");
         }
@@ -204,13 +257,13 @@ internal static unsafe class SnowPile
         foreach (var p in _piles.Where(p => !p.Saved))
         {
             var t = p.Thing;
-            if (all.Exists(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && Flat(s.At, t.At) < SameSpot && MathF.Abs(s.At.Y - t.At.Y) < NearUp)) had++;
+            if (IsBuiltIn(level, t.At) || all.Exists(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && Flat(s.At, t.At) < SameSpot && MathF.Abs(s.At.Y - t.At.Y) < NearUp)) had++;
             else { all.Add(new Spot(level, t.At, t.Y, t.X)); added++; }
             p.Saved = true;
         }
         if (added + had == 0) { DevConsole.Log("there is no snow pile you put down here to save (`snowpile` puts one down)"); return; }
         if (added > 0 && !WriteSpots(all)) return;
-        int now = all.Count(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase));
+        int now = SpotsOf(level, out _).Count;
         DevConsole.Log($"{added} snow pile(s) saved for {level}{(had > 0 ? $" ({had} were saved already)" : "")}: {now} in this level now, each time it is loaded with the Snowballs mod on");
         Win32.Log($"snow pile: {added} saved for {level}, {now} there now ({SpotsPath})");
     }
@@ -226,11 +279,18 @@ internal static unsafe class SnowPile
         foreach (var s in all)
             if (s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && (s.At - me).Length() < Beside && (best is null || (s.At - me).Length() < (best.At - me).Length()))
                 best = s;
+        // (a built-in one nearer than the nearest of the player's own: that is the one meant, and it can't go)
+        foreach (var s in BuiltInSpots)
+            if (s.Level.Equals(level, StringComparison.OrdinalIgnoreCase) && (s.At - me).Length() < Math.Min(Beside, best is null ? Beside : (best.At - me).Length()))
+            {
+                DevConsole.Log($"the snow pile {(s.At - me).Length() / 100:0.0} m from you comes with the Snowballs mod: it can't be taken out");
+                return;
+            }
         if (best is null) { DevConsole.Log($"no saved snow pile within {Beside / 100:0} m of you (`snowpile list` shows where they are)"); return; }
         all.Remove(best);
         if (!WriteSpots(all)) return;
-        foreach (var p in _piles.Where(p => p.Saved && Flat(p.Thing.At, best.At) < SameSpot).ToList()) Drop(p);
-        int left = all.Count(s => s.Level.Equals(level, StringComparison.OrdinalIgnoreCase));
+        foreach (var p in _piles.Where(p => p.Saved && !p.BuiltIn && Flat(p.Thing.At, best.At) < SameSpot).ToList()) Drop(p);
+        int left = SpotsOf(level, out _).Count;
         DevConsole.Log($"the saved snow pile {(best.At - me).Length() / 100:0.0} m from you is out of {level} ({left} saved there now)");
         Win32.Log($"snow pile: unsaved {best.At.X:0},{best.At.Y:0},{best.At.Z:0} of {level}, {left} there now");
     }
@@ -271,23 +331,28 @@ internal static unsafe class SnowPile
 
     static List<Spot> ReadSpots()
     {
+        try { return File.Exists(SpotsPath) ? ParseSpots(File.ReadAllLines(SpotsPath), "snow_spots.txt") : []; }
+        catch (Exception e) { Win32.Log("snow pile: snow_spots.txt: " + e.Message); return []; }
+    }
+
+    static List<Spot> ParseSpots(IEnumerable<string> lines, string from)
+    {
         var all = new List<Spot>();
         try
         {
-            if (!File.Exists(SpotsPath)) return all;
             var n = new float[9];
-            foreach (var line in File.ReadAllLines(SpotsPath))
+            foreach (var line in lines)
             {
                 var w = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (w.Length < 10 || w[0].StartsWith('#')) continue;
                 bool ok = true;
                 for (int i = 0; i < 9 && ok; i++) ok = float.TryParse(w[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out n[i]) && float.IsFinite(n[i]);
                 F3 up = new(n[3], n[4], n[5]), right = new(n[6], n[7], n[8]);
-                if (!ok || up.Length() < 0.5f || right.Length() < 0.5f) { Win32.Log("snow pile: snow_spots.txt: a line not understood: " + line); continue; }
+                if (!ok || up.Length() < 0.5f || right.Length() < 0.5f) { Win32.Log($"snow pile: {from}: a line not understood: " + line); continue; }
                 all.Add(new Spot(w[0], new(n[0], n[1], n[2]), F3.Normalize(up), F3.Normalize(right)));
             }
         }
-        catch (Exception e) { Win32.Log("snow pile: snow_spots.txt: " + e.Message); }
+        catch (Exception e) { Win32.Log($"snow pile: {from}: " + e.Message); }
         return all;
     }
 

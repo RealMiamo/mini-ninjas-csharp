@@ -709,7 +709,9 @@ static class GameModels
                     if (w is not null) w = UnmirrorParts.Pick(w, c.From, 4);
                 }
             }
-            parts.Add(new ModelPart(label, mesh.Group, pos, nrm, uv, tris, null, png, mesh.Group, mesh.Cut, bones, w));
+            // (Suzume's own sign, black on her as in the game, goes out as a picture of its own: PyStudio.BlackOn)
+            var picture = mesh.GamePng is not null && ReferenceEquals(png, mesh.Png) ? mesh.Group + "_Black" : mesh.Group;
+            parts.Add(new ModelPart(label, mesh.Group, pos, nrm, uv, tris, null, png, picture, mesh.Cut, bones, w));
         }
         return new ModelData(t.Label, parts, main?.Bones ?? []);
     }
